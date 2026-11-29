@@ -85,6 +85,17 @@ The index files add indexes and migration records without changing application r
 The base migration also creates these indexes.
 These files build indexes without `CONCURRENTLY`; plan a separate concurrent build for large live tables.
 
+The Splitsies rename changes the name in system-written activity and notification text.
+Apply it to an existing database after the rename deploys:
+
+```sh
+pnpm migrate:notifications
+pnpm migrate:apply scripts/migrations/20261129_splitsies_stored_text.sql --expect-change activity --expect-change notifications
+```
+
+The first command replaces the notification trigger text for new rows.
+The second rewrites only the system-written sentences in existing rows.
+
 ## Guarded SQL runner
 
 `pnpm migrate:apply <file.sql>` snapshots existing tables that the SQL directly writes.

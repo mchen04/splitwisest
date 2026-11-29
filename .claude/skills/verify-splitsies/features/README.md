@@ -1,4 +1,4 @@
-# Splitwisest verification map
+# Splitsies verification map
 
 This map describes the real web app's expense and balance behavior.
 Read the selected recipe before running it.

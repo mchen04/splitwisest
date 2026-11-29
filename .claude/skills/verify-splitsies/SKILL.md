@@ -1,9 +1,9 @@
 ---
 name: verify-splitsies
-description: Verify Splitwisest's real web expense forms, splits, custom units, balances, and read performance with local PostgreSQL, WebKit, and Chromium. Use after money, unit, or balance changes, or when reproducing split and balance bugs.
+description: Verify Splitsies's real web expense forms, splits, custom units, balances, and read performance with local PostgreSQL, WebKit, and Chromium. Use after money, unit, or balance changes, or when reproducing split and balance bugs.
 ---
 
-# Verify Splitwisest
+# Verify Splitsies
 
 Run from this checkout's root. Read [the feature map](features/README.md) and the selected feature first.
 The primary surface is the Next.js web app. HTTP and SQL reads confirm its stored results.
