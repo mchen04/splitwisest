@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { computeGroupObligation, groupObligationCreatePayload, groupObligationDelta, GroupObligationBody, GroupObligationCreateBody, parseGroupMoney } from "../group-obligation-math";
+import { computeGroupObligation, groupObligationCreatePayload, groupObligationDelta, parseGroupMoney } from "../group-obligation-math";
+import { GroupObligationBody, GroupObligationCreateBody } from "../group-obligation-schema";
 
 const members = new Set([1, 2, 3, 4]);
 const equal = (...ids: number[]) => ({ method: "equal" as const, participants: ids.map((userId) => ({ userId })) });

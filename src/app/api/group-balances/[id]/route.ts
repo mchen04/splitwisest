@@ -3,7 +3,8 @@ import { NextRequest, NextResponse } from "next/server";
 import { ApiError, badRequest, handler, notFound } from "@/lib/api";
 import { requireUser } from "@/lib/auth";
 import { loadGroupObligation, updateGroupObligation, deleteGroupObligation } from "@/lib/group-obligations";
-import { GROUP_BALANCE_RECORD_CONFLICT, GroupObligationBody } from "@/lib/group-obligation-math";
+import { GROUP_BALANCE_RECORD_CONFLICT } from "@/lib/group-obligation-math";
+import { GroupObligationBody } from "@/lib/group-obligation-schema";
 import { VersionToken } from "@/lib/versions";
 
 type Ctx = { params: Promise<{ id: string }> };

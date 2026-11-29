@@ -5,7 +5,7 @@ import { badRequest, forbidden, handler, notFound } from "@/lib/api";
 import { AuthError, markSessionOwner, requireSessionToken, requireUser } from "@/lib/auth";
 import { parseGroupId, requireGroupMember } from "@/lib/groups";
 import { createGroupObligation } from "@/lib/group-obligations";
-import { GroupObligationCreateBody } from "@/lib/group-obligation-math";
+import { GroupObligationCreateBody } from "@/lib/group-obligation-schema";
 import { versionToken } from "@/lib/versions";
 
 type Ctx = { params: Promise<{ id: string }> };
