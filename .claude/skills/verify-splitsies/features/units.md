@@ -87,15 +87,15 @@ Run stale-cache injection, account isolation, and the negative control against a
 ```sh
 SPLITWISEST_BROWSER_URL=http://localhost:3391 \
 PLAYWRIGHT_BROWSERS_PATH="$HOME/Library/Caches/ms-playwright" \
-node .claude/skills/verify-splitwisest/scripts/verify-units-cache.mjs inject
+node .claude/skills/verify-splitsies/scripts/verify-units-cache.mjs inject
 
 SPLITWISEST_BROWSER_URL=http://localhost:3391 \
 PLAYWRIGHT_BROWSERS_PATH="$HOME/Library/Caches/ms-playwright" \
-node .claude/skills/verify-splitwisest/scripts/verify-units-cache.mjs isolation
+node .claude/skills/verify-splitsies/scripts/verify-units-cache.mjs isolation
 
 SPLITWISEST_BROWSER_URL=https://localhost:3311 \
 PLAYWRIGHT_BROWSERS_PATH="$HOME/Library/Caches/ms-playwright" \
-node .claude/skills/verify-splitwisest/scripts/verify-units-cache.mjs negative
+node .claude/skills/verify-splitsies/scripts/verify-units-cache.mjs negative
 ```
 
 `inject` seeds a build-less v1 group detail and requires a fresh `/api/groups/:id` request, a rendered group, and a signed-in session.

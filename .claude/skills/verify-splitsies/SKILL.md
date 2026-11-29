@@ -1,5 +1,5 @@
 ---
-name: verify-splitwisest
+name: verify-splitsies
 description: Verify Splitwisest's real web expense forms, splits, custom units, balances, and read performance with local PostgreSQL, WebKit, and Chromium. Use after money, unit, or balance changes, or when reproducing split and balance bugs.
 ---
 
@@ -17,7 +17,7 @@ The helper finds Docker inside `/Applications/Docker.app` when needed.
 
 ```sh
 export SPLITWISEST_CHROMIUM_PATH="$HOME/Library/Caches/ms-playwright/chromium_headless_shell-1248/chrome-headless-shell-mac-arm64/chrome-headless-shell"
-.claude/skills/verify-splitwisest/scripts/control.mjs launch
+.claude/skills/verify-splitsies/scripts/control.mjs launch
 ```
 
 Launch runs `pnpm db:local`, creates `splitwisest_money_qa` if absent, and applies base and notification migrations there.
@@ -36,7 +36,7 @@ The helper stores its server PID and process start time outside the repo.
 ## Doctor
 
 ```sh
-.claude/skills/verify-splitwisest/scripts/control.mjs doctor
+.claude/skills/verify-splitsies/scripts/control.mjs doctor
 ```
 
 This read-only check verifies the recorded process, expected `/api/version`, dedicated database, and required schema.
@@ -46,8 +46,8 @@ Drive also proves the app and SQL target match using a temporary session that it
 ## Drive
 
 ```sh
-.claude/skills/verify-splitwisest/scripts/control.mjs drive shares
-.claude/skills/verify-splitwisest/scripts/control.mjs drive all
+.claude/skills/verify-splitsies/scripts/control.mjs drive shares
+.claude/skills/verify-splitsies/scripts/control.mjs drive all
 ```
 
 `shares` runs USD and JPY creation, balances, unchanged edits, changed totals, reloads, and equal blank weights.
@@ -66,7 +66,7 @@ Do not replace those writes with API expense creation or internal setters when p
 
 ```sh
 PLAYWRIGHT_BROWSERS_PATH=<task-owned folder with the lockfile WebKit> \
-.claude/skills/verify-splitwisest/scripts/control.mjs drive units
+.claude/skills/verify-splitsies/scripts/control.mjs drive units
 ```
 
 `units` runs `scripts/verify-units.ts` against the API and SQL, then `scripts/verify-units-ui.mjs` in WebKit.
@@ -102,12 +102,12 @@ Measure money and unit reads with a fixed seed, the same machine, and the same c
 ```sh
 export DATABASE_URL=postgres://postgres:postgres@127.0.0.1:<pg port>/splitwisest_bench
 export NEON_LOCAL_PROXY=http://127.0.0.1:<proxy port>/sql SPLITWISEST_BENCH_DIR=<folder outside git>
-pnpm exec tsx .claude/skills/verify-splitwisest/scripts/bench.mts seed
-pnpm exec tsx .claude/skills/verify-splitwisest/scripts/bench.mts seed-units
-node .claude/skills/verify-splitwisest/scripts/sql-relay.mjs 54545 "$NEON_LOCAL_PROXY" &
+pnpm exec tsx .claude/skills/verify-splitsies/scripts/bench.mts seed
+pnpm exec tsx .claude/skills/verify-splitsies/scripts/bench.mts seed-units
+node .claude/skills/verify-splitsies/scripts/sql-relay.mjs 54545 "$NEON_LOCAL_PROXY" &
 SPLITWISEST_BASE_URL=http://127.0.0.1:<port> SPLITWISEST_BENCH_RELAY=http://127.0.0.1:54545 \
-  pnpm exec tsx .claude/skills/verify-splitwisest/scripts/bench.mts measure --label <side> --phase warm --reps 30
-pnpm exec tsx .claude/skills/verify-splitwisest/scripts/bench.mts sql --label <side>
+  pnpm exec tsx .claude/skills/verify-splitsies/scripts/bench.mts measure --label <side> --phase warm --reps 30
+pnpm exec tsx .claude/skills/verify-splitsies/scripts/bench.mts sql --label <side>
 ```
 
 `seed` writes 10,500 money expenses across six groups. Run `seed-units` only on a separate copy, because it adds unit rows.
@@ -126,7 +126,7 @@ It verifies those rows are gone and writes the cleanup result into the proof fil
 Always run this command after a successful or failed attempt:
 
 ```sh
-.claude/skills/verify-splitwisest/scripts/control.mjs cleanup
+.claude/skills/verify-splitsies/scripts/control.mjs cleanup
 ```
 
 Cleanup stops only the recorded process group after checking its PID and start time.

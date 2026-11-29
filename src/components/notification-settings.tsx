@@ -10,7 +10,7 @@ import { Button, Card, CardHeader, ErrorNote, HeaderLink } from "./ui";
 const STATUS_TEXT: Record<DevicePushStatus, string> = {
   on: "Notifications are on for this device.", off: "Notifications are off for this device.",
   install: "On iPhone or iPad, use Safari → Share → Add to Home Screen. Open that app, then turn on notifications.",
-  denied: "Notifications are blocked. Allow SplitWisest notifications in your browser or device settings, then return here.",
+  denied: "Notifications are blocked. Allow Splitsies notifications in your browser or device settings, then return here.",
   unsupported: "This browser cannot receive push notifications. Your notification inbox still works.",
   unavailable: "Phone notifications are not available for this account yet. Your notification inbox still works.",
   development: "Use the hosted app to turn on notifications. This development preview supports the inbox only.",
@@ -85,7 +85,7 @@ export function NotificationSettingsCard() {
     <div className="space-y-3 px-4 py-3">
       <div className="space-y-3">
         <p className="text-body text-ink-soft" role="status">{device ? STATUS_TEXT[device.status] : "Checking this device…"}</p>
-        <p className="text-meta text-ink-faint">Alerts hide names, messages, and amounts. Open SplitWisest to see the details.</p>
+        <p className="text-meta text-ink-faint">Alerts hide names, messages, and amounts. Open Splitsies to see the details.</p>
         {device?.status === "off" && data?.publicKey && me && <Button disabled={busy} onClick={() => {
           // act calls work synchronously, so Safari still sees the user's tap.
           void act(() => enablePush(data.publicKey!, me.id), "Notifications are on for this device.");

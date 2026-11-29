@@ -922,7 +922,7 @@ async function deactivateRecurringIfSnapshotStillInvalid(
     )
     INSERT INTO activity(group_id, actor_id, type, summary, data)
     SELECT ${groupId}, created_by, 'recurring.paused',
-      'SplitWisest paused a recurring expense because a participant is no longer in the group',
+      'Splitsies paused a recurring expense because a participant is no longer in the group',
       '{"actionText":"paused a recurring expense because a participant is no longer in the group"}'::jsonb
     FROM paused`,
   ]);
@@ -994,7 +994,7 @@ export async function materializeRecurring(groupId: number) {
             unitId: r.unit_id === null ? null : Number(r.unit_id),
           },
           {
-            activity: { actorName: "SplitWisest", type: "expense.recurring", actionText: `added the recurring expense "${snapshot.title}"` },
+            activity: { actorName: "Splitsies", type: "expense.recurring", actionText: `added the recurring expense "${snapshot.title}"` },
             recurring: {
               id: snapshot.id,
               currentDate: current,

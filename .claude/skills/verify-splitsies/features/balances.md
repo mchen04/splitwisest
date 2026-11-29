@@ -21,7 +21,7 @@ Preconditions:
 - Launch and doctor pass. Ann pays the only expense in the newly seeded group.
 - Ben and Cat each have one share; Ann has two.
 
-- **Run.** Execute `.claude/skills/verify-splitwisest/scripts/control.mjs drive shares`.
+- **Run.** Execute `.claude/skills/verify-splitsies/scripts/control.mjs drive shares`.
 - **Open.** After saving USD 40, select the `Balances` tab.
 - **Debts.** `Record payment: Ben pays Ann` and `Record payment: Cat pays Ann` each sit in a $10 row.
 - **Net values.** The group API and `group_balance_rows` SQL function return Ann +2000, Ben -1000, and Cat -1000 cents.

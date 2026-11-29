@@ -17,8 +17,8 @@ const instrument = Instrument_Sans({
 
 export const metadata: Metadata = {
   title: {
-    default: "SplitWisest | Split smarter",
-    template: "%s | SplitWisest",
+    default: "Splitsies | Split smarter",
+    template: "%s | Splitsies",
   },
   description: "Track shared expenses with your friends — who paid, who owes, settled offline.",
   manifest: "/manifest.json",
@@ -30,7 +30,7 @@ export const metadata: Metadata = {
   appleWebApp: {
     capable: true,
     statusBarStyle: "default",
-    title: "SplitWisest",
+    title: "Splitsies",
   },
 };
 

@@ -19,7 +19,7 @@ Preconditions:
 
 - Launch and doctor pass. The command creates USD and JPY groups and three members.
 
-- **Run.** Execute `.claude/skills/verify-splitwisest/scripts/control.mjs drive all`.
+- **Run.** Execute `.claude/skills/verify-splitsies/scripts/control.mjs drive all`.
 - **Enter a bill.** The JPY form uses `Add item`, `Item 1 name`, and `Item 1 amount`. Cat receives an item of 101 yen.
 - **Add adjustments.** Check `Tax` and `Tip`; fill `Tax rate` with 7.25 and `Tip rate` with 20.
 - **Save.** The total is 128 yen. Stored tax is 700 internal cents and tip is 2000 internal cents.

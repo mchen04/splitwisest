@@ -20,7 +20,7 @@ describe("notification service worker", () => {
     const w = worker(); let pending: Promise<unknown> | undefined;
     w.listeners.get("push")!({ data: { json: () => { throw new Error("malformed"); } }, waitUntil: (p: Promise<unknown>) => { pending = p; } });
     await pending;
-    expect(w.showNotification).toHaveBeenCalledWith("SplitWisest", expect.objectContaining({ body: "You have new activity. Open SplitWisest to view it.", data: { url: "/notifications" } }));
+    expect(w.showNotification).toHaveBeenCalledWith("Splitsies", expect.objectContaining({ body: "You have new activity. Open Splitsies to view it.", data: { url: "/notifications" } }));
   });
   it("ignores sensitive body text and gives retries the same notification tag", async () => {
     const w = worker(); const payload = { notificationId: 4, url: "/notifications/4", body: "Private bill: $400", title: "Private person" };

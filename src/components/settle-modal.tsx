@@ -171,8 +171,8 @@ export function SettleModal({
         />
         <p className="text-meta text-ink-faint">
           {activeUnit
-            ? `Records ${activeUnit.name} paid back outside SplitWisest. Money balances do not change.`
-            : "Records a payment made outside SplitWisest, such as cash or a bank transfer. No money moves."}
+            ? `Records ${activeUnit.name} paid back outside Splitsies. Money balances do not change.`
+            : "Records a payment made outside Splitsies, such as cash or a bank transfer. No money moves."}
         </p>
         <ErrorNote message={error} />
         <div className="flex min-w-0 justify-end gap-2">

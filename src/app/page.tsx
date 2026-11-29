@@ -96,7 +96,7 @@ export default function Dashboard() {
   const currencies = Object.entries(netByCur).filter(([, v]) => v !== 0);
   const singleCur = obligationCurrencies.size === 1 ? [...obligationCurrencies][0] : null;
   const withBalances = sortByUrgency((friends ?? []).filter((f) => f.obligations.some((o) => o.netCents !== 0)));
-  const activityPeek = (activity ?? []).filter((a) => !/joined the group|are now friends|created the group|joined SplitWisest/i.test(a.summary));
+  const activityPeek = (activity ?? []).filter((a) => !/joined the group|are now friends|created the group|joined Splitsies/i.test(a.summary));
 
   return (
     <AppShell title="Home">
