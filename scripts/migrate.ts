@@ -394,6 +394,7 @@ async function main() {
         JOIN expenses e ON e.id = es.expense_id
         JOIN groups g ON g.id = e.group_id
         WHERE e.group_id = target_group_id AND e.unit_id IS NULL
+          AND (e.converted_cents <> e.amount_cents OR g.currency IN ('JPY','KRW'))
       ),
       owed_ranked AS (
         SELECT
@@ -405,6 +406,14 @@ async function main() {
       ),
       owed AS (
         SELECT user_id, SUM(amount_cents)::bigint AS amount_cents FROM (
+          SELECT es.user_id, es.share_cents AS amount_cents
+          FROM expense_shares es
+          JOIN expenses e ON e.id = es.expense_id
+          JOIN groups g ON g.id = e.group_id
+          WHERE e.group_id = target_group_id AND e.unit_id IS NULL
+            AND e.converted_cents = e.amount_cents
+            AND g.currency NOT IN ('JPY','KRW')
+          UNION ALL
           SELECT user_id,
             ((floor_units + CASE WHEN rr <= leftover THEN 1 ELSE 0 END) * unit_step)::bigint AS amount_cents
           FROM owed_ranked

@@ -85,6 +85,16 @@ The index files add indexes and migration records without changing application r
 The base migration also creates these indexes.
 These files build indexes without `CONCURRENTLY`; plan a separate concurrent build for large live tables.
 
+`20261129_group_balance_fast_path.sql` replaces `group_balance_rows` with a faster form that returns the same rows.
+Expenses whose converted amount equals their amount, outside JPY and KRW groups, now skip the remainder allocation.
+Apply it to an existing database at any time; old and new code both work with either form:
+
+```sh
+pnpm migrate:apply scripts/migrations/20261129_group_balance_fast_path.sql
+```
+
+To roll back, apply the `group_balance_rows` definition from `20261114_group_units.sql` again.
+
 The Splitsies rename changes the name in system-written activity and notification text.
 Apply it to an existing database after the rename deploys:
 
