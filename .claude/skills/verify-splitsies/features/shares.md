@@ -23,7 +23,7 @@ Preconditions:
 - Launch and doctor pass. Drive creates three fresh members and two groups.
 - No earlier expense contributes to these groups' balances.
 
-- **Create.** Run `.claude/skills/verify-splitwisest/scripts/control.mjs drive shares`. The group journey opens `button[aria-label="Add expense"]`, then selects `radio[name="Shares"]` through `getByRole`, checks Ann, Ben, and Cat, then fills `Shares for Ann` with `2`.
+- **Create.** Run `.claude/skills/verify-splitsies/scripts/control.mjs drive shares`. The group journey opens `button[aria-label="Add expense"]`, then selects `radio[name="Shares"]` through `getByRole`, checks Ann, Ben, and Cat, then fills `Shares for Ann` with `2`.
 - **Preview.** The USD dialog shows `40.00`, two empty inputs with placeholder `1`, and `4 total shares`.
 - **Save.** The form's `Add expense` button saves 2000/1000/1000 cents. Raw weights are 2/1/1.
 - **Round.** The JPY journey saves 101 yen as 51/25/25 yen. Every stored amount is divisible by 100 internal cents.

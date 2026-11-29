@@ -17,7 +17,7 @@ export async function createSignupAccount({
   joinGroupId: number | null;
 }): Promise<number> {
   const inviteCode = newInviteCode();
-  const joinedSummary = `${displayName} joined SplitWisest`;
+  const joinedSummary = `${displayName} joined Splitsies`;
   if (inviterId) {
     const rows = await sql`
       WITH RECURSIVE u AS (
@@ -41,7 +41,7 @@ export async function createSignupAccount({
       ),
       a AS (
         INSERT INTO activity (group_id, actor_id, type, summary, data)
-        SELECT null, u.id, 'user.joined', ${joinedSummary}, ${JSON.stringify({ actionText: "joined SplitWisest", visibleUserIds: [String(inviterId)] })}::jsonb
+        SELECT null, u.id, 'user.joined', ${joinedSummary}, ${JSON.stringify({ actionText: "joined Splitsies", visibleUserIds: [String(inviterId)] })}::jsonb
         FROM u
         RETURNING 1
       )
@@ -115,7 +115,7 @@ export async function createSignupAccount({
       ),
       ua AS (
         INSERT INTO activity (group_id, actor_id, type, summary, data)
-        SELECT null, u.id, 'user.joined', ${joinedSummary}, ${JSON.stringify({ actionText: "joined SplitWisest" })}::jsonb
+        SELECT null, u.id, 'user.joined', ${joinedSummary}, ${JSON.stringify({ actionText: "joined Splitsies" })}::jsonb
         FROM u CROSS JOIN locked_members
         RETURNING 1
       )
@@ -135,7 +135,7 @@ export async function createSignupAccount({
     ),
     a AS (
       INSERT INTO activity (group_id, actor_id, type, summary, data)
-      SELECT null, id, 'user.joined', ${joinedSummary}, ${JSON.stringify({ actionText: "joined SplitWisest" })}::jsonb
+      SELECT null, id, 'user.joined', ${joinedSummary}, ${JSON.stringify({ actionText: "joined Splitsies" })}::jsonb
       FROM u
       RETURNING 1
     )

@@ -117,7 +117,7 @@ BEGIN
     WHEN 'settlement.deleted' THEN 'Payment deleted' WHEN 'group.joined' THEN 'Group member joined'
     WHEN 'group.renamed' THEN 'Group renamed' WHEN 'group.member_removed' THEN 'Group membership changed'
     WHEN 'friend.added' THEN 'Friend request accepted' WHEN 'friend.removed' THEN 'Friend removed'
-    WHEN 'user.joined' THEN 'Your friend joined SplitWisest'
+    WHEN 'user.joined' THEN 'Your friend joined Splitsies'
   END;
   IF heading IS NULL THEN RETURN NEW; END IF;
   IF NEW.group_id IS NOT NULL THEN

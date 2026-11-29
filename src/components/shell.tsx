@@ -202,7 +202,7 @@ export function AppShell({ title, children }: { title?: string; children: ReactN
           <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-accent text-on-accent">
             <Wallet className="h-4 w-4" />
           </span>
-          <span className="font-wordmark text-title font-semibold tracking-tight">SplitWisest</span>
+          <span className="font-wordmark text-title font-semibold tracking-tight">Splitsies</span>
         </Link>
         <div className="px-3 pb-2">
           <button

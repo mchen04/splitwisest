@@ -49,9 +49,9 @@ export async function sendPush(
   // Keep names, message text, and all financial details off the lock screen.
   const request = webpush.generateRequestDetails({ endpoint: subscription.endpoint, keys: {
     p256dh: subscription.p256dh, auth: subscription.auth,
-  } }, JSON.stringify({ ...payload, title: "SplitWisest", body: payload.test
+  } }, JSON.stringify({ ...payload, title: "Splitsies", body: payload.test
     ? "Open this test notification to confirm tap-through."
-    : "You have new activity. Open SplitWisest to view it." }), {
+    : "You have new activity. Open Splitsies to view it." }), {
     vapidDetails: keys, TTL: 24 * 60 * 60, urgency: "normal",
     topic: `notification-${payload.notificationId}`,
   });

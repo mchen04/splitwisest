@@ -318,9 +318,9 @@ self.addEventListener("push", (event) => {
     if (data && typeof data === "object") payload = data;
   } catch { /* A malformed payload still gets a visible, private fallback. */ }
   const id = Number(payload.notificationId);
-  event.waitUntil(self.registration.showNotification("SplitWisest", {
+  event.waitUntil(self.registration.showNotification("Splitsies", {
     body: payload.test === true ? "Open this test notification to confirm tap-through."
-      : "You have new activity. Open SplitWisest to view it.",
+      : "You have new activity. Open Splitsies to view it.",
     icon: "/icon-192.png", badge: "/icon-192.png",
     tag: Number.isSafeInteger(id) && id > 0 ? `notification-${id}` : "splitwisest-activity",
     data: { url: pushPath(payload.url) },

@@ -77,7 +77,7 @@ export async function devicePushStatus(publicKey: string | null): Promise<{ stat
 
 export async function enablePush(publicKey: string, userId: number): Promise<number> {
   if (process.env.NODE_ENV === "development") throw new Error("Use the hosted app to turn on notifications.");
-  if (pushSupport() !== "supported") throw new Error("Install SplitWisest or use a supported browser first.");
+  if (pushSupport() !== "supported") throw new Error("Install Splitsies or use a supported browser first.");
   // Safari requires this call in the tap handler, before a network request or worker wait.
   const permission = await Notification.requestPermission();
   if (permission !== "granted") throw new Error(permission === "denied"

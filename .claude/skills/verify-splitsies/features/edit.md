@@ -20,7 +20,7 @@ Preconditions:
 
 - Launch and doctor pass. The command first saves a Shares expense through the group form.
 
-- **Run.** Execute `.claude/skills/verify-splitwisest/scripts/control.mjs drive shares`.
+- **Run.** Execute `.claude/skills/verify-splitsies/scripts/control.mjs drive shares`.
 - **Open.** The command clicks `View USD proportional shares`, then `Edit`.
 - **Read.** The `Edit expense` dialog shows `Shares for Ann` as 2 and Ben and Cat as 1.
 - **Save unchanged.** Click `Save changes`, reload, and reopen. Stored cents remain 2000/1000/1000 and inputs remain 2/1/1.

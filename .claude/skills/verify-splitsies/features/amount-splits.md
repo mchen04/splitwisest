@@ -20,7 +20,7 @@ Preconditions:
 
 - Launch and doctor pass. The command creates Ann, Ben, Cat, and a USD group.
 
-- **Run.** Execute `.claude/skills/verify-splitwisest/scripts/control.mjs drive all`.
+- **Run.** Execute `.claude/skills/verify-splitsies/scripts/control.mjs drive all`.
 - **Percentages.** The harness fills the amount with 10 and selects Ben and Cat. `Percentages for Ben` is 50 and `Percentages for Cat` is 50.0009. `Add expense` must be disabled.
 - **Valid percentages.** Changing Cat to 50 enables saving; this check cancels without saving.
 - **Exact amounts.** `Exact amounts for Cat` is 6.67 and `Exact amounts for Ben` is `3,33`. The saved shares are 667 and 333 cents.

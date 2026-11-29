@@ -11,7 +11,7 @@ export function AuthFrame({ children }: { children: React.ReactNode }) {
             <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-accent text-on-accent">
               <Wallet className="h-5 w-5" />
             </span>
-            <span className="font-wordmark text-title font-semibold tracking-tight">SplitWisest</span>
+            <span className="font-wordmark text-title font-semibold tracking-tight">Splitsies</span>
           </div>
           <p className="text-pretty px-2 text-center text-body text-ink-soft [text-wrap:balance]">
             A private shared-expense ledger for friends — see who owes whom and settle up offline.

@@ -1,5 +1,5 @@
 -- Scoped, one-time schema migration for general group balances.
--- Apply only to the verified Splitwisest neondb database before this code is deployed.
+-- Apply only to the verified Splitsies neondb database before this code is deployed.
 -- The transaction rolls back all changes if any statement fails.
 BEGIN;
 CREATE TABLE IF NOT EXISTS group_obligations (

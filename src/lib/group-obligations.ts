@@ -2,7 +2,8 @@ import { sql } from "./db";
 import { badRequest, notFound, forbidden } from "./api";
 import { loadGroupMemberIds } from "./balances";
 import { activityData } from "./activity";
-import { computeGroupObligation, groupObligationCreatePayload, GroupObligationCreateInput, GroupObligationInput, SavedGroupObligation, GROUP_BALANCE_RECORD_CONFLICT } from "./group-obligation-math";
+import { computeGroupObligation, groupObligationCreatePayload, SavedGroupObligation, GROUP_BALANCE_RECORD_CONFLICT } from "./group-obligation-math";
+import type { GroupObligationCreateInput, GroupObligationInput } from "./group-obligation-schema";
 
 function allocationsJson(input: GroupObligationInput, computed: ReturnType<typeof computeGroupObligation>) {
   return JSON.stringify((["owes", "receives"] as const).flatMap((side) => {

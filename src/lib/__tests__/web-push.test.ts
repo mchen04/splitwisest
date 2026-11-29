@@ -31,8 +31,8 @@ describe("Web Push transport", () => {
       expect(init?.redirect).toBe("error");
       expect(init?.signal).toBeInstanceOf(AbortSignal);
       const decoded = decrypt(init?.body as Uint8Array);
-      expect(decoded).toEqual({ notificationId: 12, url: "/notifications/12", test: false, title: "SplitWisest",
-        body: "You have new activity. Open SplitWisest to view it." });
+      expect(decoded).toEqual({ notificationId: 12, url: "/notifications/12", test: false, title: "Splitsies",
+        body: "You have new activity. Open Splitsies to view it." });
       return new Response(null, { status: 201 });
     });
     await expect(sendPush(subscription, { notificationId: 12, url: "/notifications/12", test: false }, vapid, send))

@@ -191,7 +191,7 @@ function DirectSettleForm({
           lockCurrency={Boolean(obligation)}
           showAmount={!obligation}
         />
-        <p className="text-meta text-ink-faint">Records a payment made outside SplitWisest, such as cash or a bank transfer. No money moves.</p>
+        <p className="text-meta text-ink-faint">Records a payment made outside Splitsies, such as cash or a bank transfer. No money moves.</p>
         <ErrorNote message={error} />
         <div className="flex justify-end gap-2">
           <Button type="button" variant="secondary" onClick={onClose}>Cancel</Button>
