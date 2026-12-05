@@ -36,21 +36,26 @@ function buildPageQuery(
       p.display_name AS payer_name, c.name AS category_name,
       e.unit_id, gu.name AS unit_name,
       (SELECT COUNT(*) FROM attachments a WHERE a.expense_id = e.id) AS attachment_count,
-      (SELECT json_agg(json_build_object('userId', a.user_id, 'shareCents', a.share_cents,
-        'convertedShareCents', a.converted_share_cents))
-        FROM (
-          SELECT es.user_id, es.share_cents,
-            ((div(es.share_cents::numeric * e.converted_cents,
-              e.amount_cents::numeric * CASE WHEN e.unit_id IS NULL AND g.currency IN ('JPY', 'KRW') THEN 100::bigint ELSE 1::bigint END)
-              + CASE WHEN row_number() OVER (
-                    ORDER BY mod(es.share_cents::numeric * e.converted_cents,
-                      e.amount_cents::numeric * CASE WHEN e.unit_id IS NULL AND g.currency IN ('JPY', 'KRW') THEN 100::bigint ELSE 1::bigint END) DESC, es.user_id)
-                  <= e.converted_cents / CASE WHEN e.unit_id IS NULL AND g.currency IN ('JPY', 'KRW') THEN 100::bigint ELSE 1::bigint END
-                    - sum(div(es.share_cents::numeric * e.converted_cents,
-                      e.amount_cents::numeric * CASE WHEN e.unit_id IS NULL AND g.currency IN ('JPY', 'KRW') THEN 100::bigint ELSE 1::bigint END)) OVER ()
-                THEN 1 ELSE 0 END) * CASE WHEN e.unit_id IS NULL AND g.currency IN ('JPY', 'KRW') THEN 100::bigint ELSE 1::bigint END)::bigint AS converted_share_cents
-          FROM expense_shares es WHERE es.expense_id = e.id
-        ) a) AS shares
+      CASE WHEN e.converted_cents = e.amount_cents AND (e.unit_id IS NOT NULL OR g.currency NOT IN ('JPY', 'KRW'))
+        THEN (SELECT json_agg(json_build_object('userId', es.user_id, 'shareCents', es.share_cents,
+          'convertedShareCents', es.share_cents))
+          FROM expense_shares es WHERE es.expense_id = e.id)
+        ELSE (SELECT json_agg(json_build_object('userId', a.user_id, 'shareCents', a.share_cents,
+          'convertedShareCents', a.converted_share_cents))
+          FROM (
+            SELECT es.user_id, es.share_cents,
+              ((div(es.share_cents::numeric * e.converted_cents,
+                e.amount_cents::numeric * CASE WHEN e.unit_id IS NULL AND g.currency IN ('JPY', 'KRW') THEN 100::bigint ELSE 1::bigint END)
+                + CASE WHEN row_number() OVER (
+                      ORDER BY mod(es.share_cents::numeric * e.converted_cents,
+                        e.amount_cents::numeric * CASE WHEN e.unit_id IS NULL AND g.currency IN ('JPY', 'KRW') THEN 100::bigint ELSE 1::bigint END) DESC, es.user_id)
+                    <= e.converted_cents / CASE WHEN e.unit_id IS NULL AND g.currency IN ('JPY', 'KRW') THEN 100::bigint ELSE 1::bigint END
+                      - sum(div(es.share_cents::numeric * e.converted_cents,
+                        e.amount_cents::numeric * CASE WHEN e.unit_id IS NULL AND g.currency IN ('JPY', 'KRW') THEN 100::bigint ELSE 1::bigint END)) OVER ()
+                  THEN 1 ELSE 0 END) * CASE WHEN e.unit_id IS NULL AND g.currency IN ('JPY', 'KRW') THEN 100::bigint ELSE 1::bigint END)::bigint AS converted_share_cents
+            FROM expense_shares es WHERE es.expense_id = e.id
+          ) a)
+      END AS shares
     FROM expenses e
     JOIN groups g ON g.id = e.group_id
     JOIN users p ON p.id = e.payer_id
