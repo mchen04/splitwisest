@@ -1,10 +1,16 @@
 import { privateHandler, privateJson } from "@/app/api/_lib/private-json";
+import { readSession } from "@/app/api/_lib/read-session";
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { sql } from "@/lib/db";
 import { handler, badRequest } from "@/lib/api";
 import { requireUser } from "@/lib/auth";
-import { friendObligations, netObligations } from "@/lib/balances";
+import {
+  buildFriendObligations,
+  directSettlementsQuery,
+  friendGroupRowsQuery,
+  netObligations,
+} from "@/lib/balances";
 import { assertAuthRateLimit, clearAuthRateLimit } from "@/lib/rate-limit";
 import {
   canRequestFriendById,
@@ -13,37 +19,32 @@ import {
 } from "@/lib/relationships";
 
 export const GET = privateHandler(async (req?: NextRequest) => {
-  const user = await requireUser();
-  // These four reads only depend on user.id and are mutually independent —
-  // run them as a single parallel level rather than four serial round-trips.
-  // (Pending requests in both directions let the UI show accept/decline on
-  // incoming and a "requested" state on outgoing.)
-  const [[rows, incoming, outgoing], balances] = await Promise.all([
-    sql.transaction((tx) => [
-    tx`
+  const { user, rows: [rows, incoming, outgoing, groupRows, directRows] } = await readSession((userId) => [
+    sql`
     SELECT u.id, u.display_name, u.username,
       (SELECT COALESCE(MAX(m.id), 0) FROM messages m
         WHERE m.channel = 'dm'
-          AND m.sender_id <> ${user.id}
-          AND m.dm_a = LEAST(u.id, ${user.id})
-          AND m.dm_b = GREATEST(u.id, ${user.id})) AS last_message_id,
+          AND m.sender_id <> ${userId}
+          AND m.dm_a = LEAST(u.id, ${userId})
+          AND m.dm_b = GREATEST(u.id, ${userId})) AS last_message_id,
       COALESCE((SELECT rs.last_id FROM read_state rs
-        WHERE rs.user_id = ${user.id} AND rs.scope = 'msg:dm:' || u.id), 0) AS read_message_id
+        WHERE rs.user_id = ${userId} AND rs.scope = 'msg:dm:' || u.id), 0) AS read_message_id
     FROM friendships f
-    JOIN users u ON u.id = CASE WHEN f.user_a = ${user.id} THEN f.user_b ELSE f.user_a END
-    WHERE f.user_a = ${user.id} OR f.user_b = ${user.id}
+    JOIN users u ON u.id = CASE WHEN f.user_a = ${userId} THEN f.user_b ELSE f.user_a END
+    WHERE f.user_a = ${userId} OR f.user_b = ${userId}
     ORDER BY u.display_name LIMIT 1000`,
-    tx`
+    sql`
     SELECT fr.id, u.id AS user_id, u.display_name, u.username, fr.created_at
     FROM friend_requests fr JOIN users u ON u.id = fr.from_id
-    WHERE fr.to_id = ${user.id} ORDER BY fr.id DESC LIMIT 500`,
-    tx`
+    WHERE fr.to_id = ${userId} ORDER BY fr.id DESC LIMIT 500`,
+    sql`
     SELECT fr.id, u.id AS user_id, u.display_name, u.username, fr.created_at
     FROM friend_requests fr JOIN users u ON u.id = fr.to_id
-    WHERE fr.from_id = ${user.id} ORDER BY fr.id DESC LIMIT 500`,
-    ], { isolationLevel: "RepeatableRead", readOnly: true }),
-    friendObligations(user.id),
+    WHERE fr.from_id = ${userId} ORDER BY fr.id DESC LIMIT 500`,
+    friendGroupRowsQuery(userId, null),
+    directSettlementsQuery(userId, null),
   ]);
+  const balances = buildFriendObligations(groupRows, directRows, user.id, null);
 
   return privateJson(req, {
     friends: rows.map((f) => ({
