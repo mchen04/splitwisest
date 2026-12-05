@@ -467,6 +467,8 @@ describe("message evidence links", () => {
     const page = await loadConversationMessages(4, 7, 1, 50);
     expect(page.messages[0].body).toBe(WITHHELD_DEBT_BODY);
     expect(page.messages[0].links.map((link) => link.kind)).toEqual(["balances"]);
+    expect(page.messages[0].links.some((link) => link.href.includes("payment="))).toBe(false);
+    expect(page.messages[0].body).not.toContain("Repayment (2026-12-02)");
     const statement = (db.sql.mock.calls[2][0] as TemplateStringsArray).join("?");
     expect(statement).toContain("settlements");
     expect(statement).toContain("group_members");
@@ -489,6 +491,8 @@ describe("message evidence links", () => {
     db.sql.mockResolvedValueOnce([]);
     const page = await loadConversationMessages(4, 7, 1, 50);
     expect(page.messages[0].body).toBe(WITHHELD_DEBT_BODY);
+    expect(page.messages[0].links.some((link) => link.href.includes("adjustment="))).toBe(false);
+    expect(page.messages[0].body).not.toContain("Adjustment: Trip");
     const statement = (db.sql.mock.calls[1][0] as TemplateStringsArray).join("?");
     expect(statement).toContain("group_obligations");
     expect(statement).toContain("group_members");

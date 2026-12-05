@@ -236,23 +236,33 @@ export async function maybeCompactConversation(args: {
   });
   const summaryJson = JSON.stringify(summary);
   const throughMessageId = Number(older[older.length - 1].id);
-  const version = (latest?.version ?? 0) + 1;
-  const inserted = await sql`
-    INSERT INTO ai_chat_compactions
-      (conversation_id, version, through_message_id, summary_json, summary_chars, source_message_count, source_chars)
-    VALUES (
-      ${args.conversationId}, ${version}, ${throughMessageId}, ${summaryJson}::jsonb,
-      ${summaryJson.length}, ${older.length}, ${olderChars}
-    )
-    ON CONFLICT (conversation_id, version) DO NOTHING
-    RETURNING id, version, through_message_id, summary_json, summary_chars,
-      source_message_count, source_chars, created_at`;
+  const latestVersion = latest?.version ?? 0;
+  const [, insertRows] = await sql.transaction((tx) => [
+    tx`SELECT pg_advisory_xact_lock(${COMPACTION_LOCK_KEY}::int, ${args.conversationId}::int)`,
+    tx`
+      WITH cur AS (
+        SELECT version, through_message_id FROM ai_chat_compactions
+        WHERE conversation_id = ${args.conversationId}
+        ORDER BY version DESC
+        LIMIT 1
+      )
+      INSERT INTO ai_chat_compactions
+        (conversation_id, version, through_message_id, summary_json, summary_chars, source_message_count, source_chars)
+      SELECT ${args.conversationId}, COALESCE((SELECT version FROM cur), 0) + 1, ${throughMessageId},
+        ${summaryJson}::jsonb, ${summaryJson.length}, ${older.length}, ${olderChars}
+      WHERE COALESCE((SELECT version FROM cur), 0) = ${latestVersion}
+        AND ${throughMessageId} > COALESCE((SELECT through_message_id FROM cur), 0)
+      ON CONFLICT (conversation_id, version) DO NOTHING
+      RETURNING id, version, through_message_id, summary_json, summary_chars,
+        source_message_count, source_chars, created_at`,
+  ]);
+  const inserted = (insertRows ?? []) as Record<string, unknown>[];
   if (inserted.length === 0) {
     const refreshed = await loadLatestCompaction(args.conversationId);
     return { latest: refreshed ?? latest, compactedThisTurn: false, overheadMs: Date.now() - startedAt };
   }
   return {
-    latest: mapCompaction(inserted[0] as Record<string, unknown>),
+    latest: mapCompaction(inserted[0]),
     compactedThisTurn: true,
     overheadMs: Date.now() - startedAt,
   };

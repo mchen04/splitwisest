@@ -21,6 +21,15 @@ const Body = z.object({
 
 export const GET = privateHandler(async (req: NextRequest, { params }: Ctx) => {
   const limit = Math.min(Math.max(Number(req.nextUrl.searchParams.get("limit")) || 50, 1), 200);
+  const rawId = req.nextUrl.searchParams.get("id");
+  const requestedId = rawId === null ? null : Number(rawId);
+  const settlementId = requestedId !== null && Number.isSafeInteger(requestedId) && requestedId > 0
+    ? requestedId
+    : null;
+  if (rawId !== null && settlementId === null) {
+    await readGroup((await params).id);
+    return privateJson(req, { hasMore: false, settlements: [] });
+  }
   const { rows: [rows] } = await readGroup((await params).id, (groupId) => [sql`
     SELECT s.id, s.payer_id, s.recipient_id, s.amount_cents, s.currency, s.converted_cents,
       s.unit_id, gu.name AS unit_name,
@@ -30,7 +39,9 @@ export const GET = privateHandler(async (req: NextRequest, { params }: Ctx) => {
     FROM settlements s
     LEFT JOIN group_units gu ON gu.id = s.unit_id
     JOIN users p ON p.id = s.payer_id JOIN users r ON r.id = s.recipient_id
-    WHERE s.group_id = ${groupId} ORDER BY s.settled_date DESC, s.id DESC LIMIT ${limit + 1}`]);
+    WHERE s.group_id = ${groupId}
+      AND (${settlementId}::bigint IS NULL OR s.id = ${settlementId})
+    ORDER BY s.settled_date DESC, s.id DESC LIMIT ${limit + 1}`]);
   const hasMore = rows.length > limit;
   const page = hasMore ? rows.slice(0, limit) : rows;
   return privateJson(req, {

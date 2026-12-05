@@ -374,7 +374,14 @@ describe("canonical computation details", () => {
     expect(result.adjustments).toEqual([
       { id: 8, title: "Adjustment", kind: "one_to_one", viewerCents: 300, counterpartyCents: -300 },
     ]);
-    expect(result.links.some((link) => link.href === "/groups/7?tab=balances")).toBe(true);
+    const adjustmentLink = result.links.find((link) => link.kind === "adjustment");
+    expect(adjustmentLink).toEqual({
+      kind: "adjustment",
+      label: "Adjustment: Adjustment",
+      href: "/groups/7?tab=balances&adjustment=8",
+      recordId: 8,
+    });
+    expect(result.links.find((link) => link.kind === "balances")?.href).toBe("/groups/7?tab=balances");
   });
 
   it("requires ordinary visibility on every evidence lookup", async () => {
@@ -404,7 +411,16 @@ describe("canonical computation details", () => {
       { userId: 2, displayName: "Ben", netCents: 0 },
     ]);
     db.sql
-      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([
+        {
+          id: 5, title: "Dinner", amount_cents: 1000, converted_cents: 1000, currency: "USD",
+          expense_date: "2026-12-01", payer_id: 1, split_method: "equal", user_id: 1, share_cents: 500,
+        },
+        {
+          id: 5, title: "Dinner", amount_cents: 1000, converted_cents: 1000, currency: "USD",
+          expense_date: "2026-12-01", payer_id: 1, split_method: "equal", user_id: 2, share_cents: 500,
+        },
+      ])
       .mockResolvedValueOnce([
         { id: 8, payer_id: 1, recipient_id: 2, converted_cents: 250, settled_date: "2026-12-02" },
         { id: 9, payer_id: 2, recipient_id: 1, converted_cents: 100, settled_date: "2026-12-02" },
@@ -419,7 +435,12 @@ describe("canonical computation details", () => {
     });
     const repaymentLinks = result.links.filter((link) => link.kind === "repayment");
     expect(repaymentLinks.map((link) => link.recordId)).toEqual([8, 9]);
-    expect(repaymentLinks.every((link) => link.href === "/groups/7?tab=balances")).toBe(true);
+    expect(repaymentLinks.map((link) => link.href)).toEqual([
+      "/groups/7?tab=balances&payment=8",
+      "/groups/7?tab=balances&payment=9",
+    ]);
+    expect(result.links.find((link) => link.kind === "expense")?.href).toBe("/groups/7?expense=5");
+    expect(result.links.find((link) => link.kind === "balances")?.href).toBe("/groups/7?tab=balances");
     expect(result.links.filter((link) => link.recordId === null).map((link) => link.kind)).toEqual(["balances"]);
   });
 

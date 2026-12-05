@@ -29,13 +29,15 @@ type Tx = (strings: TemplateStringsArray, ...values: unknown[]) => Promise<unkno
 
 function installTransaction(responses: unknown[][]) {
   const queue = [...responses];
-  const recorded: string[] = [];
-  const tx: Tx = (strings) => {
-    recorded.push(strings.join("?"));
+  const statements: string[] = [];
+  const values: unknown[][] = [];
+  const tx: Tx = (strings, ...args) => {
+    statements.push(strings.join("?"));
+    values.push(args);
     return Promise.resolve(queue.shift() ?? []);
   };
   db.transaction.mockImplementation((fn: (inner: Tx) => Promise<unknown>[]) => Promise.all(fn(tx)));
-  return recorded;
+  return { statements, values };
 }
 
 function compactionRow(version: number, through: number, summary: Record<string, unknown> = {}) {
@@ -200,7 +202,7 @@ describe("summary construction", () => {
 
 describe("automatic compaction", () => {
   it("leaves short threads alone", async () => {
-    const recorded = installTransaction([
+    const { statements } = installTransaction([
       [],
       [],
       [
@@ -218,11 +220,12 @@ describe("automatic compaction", () => {
     expect(result.compactedThisTurn).toBe(false);
     expect(result.latest).toBeNull();
     expect(db.sql).not.toHaveBeenCalled();
-    expect(recorded.some((statement) => statement.includes("pg_advisory_xact_lock"))).toBe(true);
+    expect(statements.some((statement) => statement.includes("pg_advisory_xact_lock"))).toBe(true);
+    expect(db.transaction).toHaveBeenCalledTimes(1);
   });
 
   it("persists a versioned summary of only the older messages", async () => {
-    const recorded = installTransaction([
+    const { statements, values } = installTransaction([
       [],
       [],
       [
@@ -232,8 +235,9 @@ describe("automatic compaction", () => {
         { id: 4, role: "assistant", body: "recent", chars: 6 },
         { id: 5, role: "user", body: "recent", chars: 6 },
       ],
+      [],
+      [compactionRow(1, 3)],
     ]);
-    db.sql.mockResolvedValueOnce([compactionRow(1, 3)]);
     const result = await maybeCompactConversation({
       conversationId: 4,
       currentUserMessageId: 6,
@@ -243,18 +247,24 @@ describe("automatic compaction", () => {
     });
     expect(result.compactedThisTurn).toBe(true);
     expect(result.latest).toMatchObject({ version: 1, throughMessageId: 3 });
-    const insertValues = db.sql.mock.calls[0].slice(1) as unknown[];
+    expect(db.transaction).toHaveBeenCalledTimes(2);
+    const insertValues = values[4];
     const summaryJson = insertValues.find((value) => typeof value === "string" && value.includes("schemaVersion")) as string;
     expect(summaryJson).toBeTruthy();
     expect(summaryJson).not.toContain("12.34");
     expect(summaryJson).not.toContain("$5");
     expect(summaryJson).toContain("debt_explanation");
-    expect(recorded.join("\n")).not.toContain("DELETE");
-    expect(recorded.join("\n")).not.toContain("UPDATE ai_chat_messages");
+    const insertStatement = statements[4];
+    expect(statements[3]).toContain("pg_advisory_xact_lock");
+    expect(values[3]).toEqual([781161, 4]);
+    expect(insertStatement).toContain("COALESCE((SELECT version FROM cur), 0) =");
+    expect(insertStatement).toContain("ON CONFLICT (conversation_id, version) DO NOTHING");
+    expect(statements.join("\n")).not.toContain("DELETE");
+    expect(statements.join("\n")).not.toContain("UPDATE ai_chat_messages");
   });
 
   it("increments the version after an existing compaction", async () => {
-    installTransaction([
+    const { values } = installTransaction([
       [],
       [compactionRow(2, 10)],
       [
@@ -263,8 +273,9 @@ describe("automatic compaction", () => {
         { id: 13, role: "user", body: "c", chars: 1 },
         { id: 14, role: "assistant", body: "d", chars: 1 },
       ],
+      [],
+      [compactionRow(3, 12)],
     ]);
-    db.sql.mockResolvedValueOnce([compactionRow(3, 12)]);
     const result = await maybeCompactConversation({
       conversationId: 4,
       currentUserMessageId: 15,
@@ -275,7 +286,7 @@ describe("automatic compaction", () => {
     expect(result.compactedThisTurn).toBe(true);
     expect(result.latest?.version).toBe(3);
     expect(result.latest?.throughMessageId).toBe(12);
-    expect(db.sql.mock.calls[0].slice(1)).toContain(3);
+    expect(values[4]).toContain(2);
   });
 
   it("is idempotent when a concurrent turn already wrote the version", async () => {
@@ -288,8 +299,9 @@ describe("automatic compaction", () => {
         { id: 3, role: "user", body: "c", chars: 1 },
         { id: 4, role: "assistant", body: "d", chars: 1 },
       ],
+      [],
+      [],
     ]);
-    db.sql.mockResolvedValueOnce([]);
     db.sql.mockResolvedValueOnce([compactionRow(1, 2)]);
     const result = await maybeCompactConversation({
       conversationId: 4,
@@ -300,6 +312,34 @@ describe("automatic compaction", () => {
     });
     expect(result.compactedThisTurn).toBe(false);
     expect(result.latest?.version).toBe(1);
+    expect(result.latest?.throughMessageId).toBe(2);
+  });
+
+  it("returns the winner when another turn compacts during the transition", async () => {
+    const { values } = installTransaction([
+      [],
+      [compactionRow(1, 2)],
+      [
+        { id: 3, role: "user", body: "a", chars: 1 },
+        { id: 4, role: "assistant", body: "b", chars: 1 },
+        { id: 5, role: "user", body: "c", chars: 1 },
+        { id: 6, role: "assistant", body: "d", chars: 1 },
+      ],
+      [],
+      [],
+    ]);
+    db.sql.mockResolvedValueOnce([compactionRow(2, 5)]);
+    const result = await maybeCompactConversation({
+      conversationId: 4,
+      currentUserMessageId: 7,
+      viewerId: 1,
+      groupName: "Eaters",
+      members,
+    });
+    expect(result.compactedThisTurn).toBe(false);
+    expect(result.latest).toMatchObject({ version: 2, throughMessageId: 5 });
+    expect(values[4]).toContain(1);
+    expect(values[4]).toContain(4);
   });
 });
 

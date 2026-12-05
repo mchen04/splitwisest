@@ -524,10 +524,20 @@ export async function computeCanonicalDebtExplanation(args: {
     });
   }
   for (const repayment of repayments) {
-    addLink({ kind: "repayment", label: `Repayment (${repayment.date})`, href: balancesHref, recordId: repayment.id });
+    addLink({
+      kind: "repayment",
+      label: `Repayment (${repayment.date})`,
+      href: `/groups/${args.groupId}?tab=balances&payment=${repayment.id}`,
+      recordId: repayment.id,
+    });
   }
   for (const adjustment of adjustments) {
-    addLink({ kind: "adjustment", label: `Adjustment: ${adjustment.title}`, href: balancesHref, recordId: adjustment.id });
+    addLink({
+      kind: "adjustment",
+      label: `Adjustment: ${adjustment.title}`,
+      href: `/groups/${args.groupId}?tab=balances&adjustment=${adjustment.id}`,
+      recordId: adjustment.id,
+    });
   }
   addLink({ kind: "balances", label: "Group balances", href: balancesHref, recordId: null });
 
