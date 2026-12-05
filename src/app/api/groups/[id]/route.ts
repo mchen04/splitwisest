@@ -17,10 +17,10 @@ export const GET = privateHandler(async (req: NextRequest, { params }: Ctx) => {
   let group = await requireGroupViewerVersions((await params).id, true);
   const groupId = group.id;
 
-  // materializeRecurring writes (must run first); members + balances are then
-  // independent reads — run them as one parallel level over the Neon driver.
-  await materializeRecurring(groupId);
-  if (group.versions.recurringDue) group = await requireGroupViewerVersions(String(groupId), true);
+  if (group.versions.recurringDue) {
+    await materializeRecurring(groupId);
+    group = await requireGroupViewerVersions(String(groupId), true);
+  }
   const { members, balances } = group;
   const suggestions = suggestSettlements(balances);
   const memberIds = members.map((member) => member.id);

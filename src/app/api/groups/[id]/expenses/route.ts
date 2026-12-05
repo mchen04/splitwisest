@@ -8,34 +8,96 @@ import { createExpenseWithActivity, ExpenseBody, materializeRecurring } from "@/
 import { finishGroupExpensePage, groupExpensePage } from "@/lib/group-expense-page";
 import { parseGroupId, requireGroupMember } from "@/lib/groups";
 import { versionToken } from "@/lib/versions";
-import { currencyStep } from "@/lib/currencies";
 
 type Ctx = { params: Promise<{ id: string }> };
 
-export const GET = privateHandler(async (req: NextRequest, { params }: Ctx) => {
-  const { group, recurringDue } = await readGroup((await params).id);
-  const groupId = group.id;
-  const step = currencyStep(group.currency);
-  if (recurringDue) await materializeRecurring(groupId);
+function buildCompleteQuery(groupId: ReturnType<typeof sql> | number) {
+  return sql`
+    SELECT e.converted_cents, e.expense_date, p.display_name AS payer_name,
+      c.name AS category_name, e.unit_id, gu.name AS unit_name
+    FROM expenses e
+    JOIN users p ON p.id = e.payer_id
+    LEFT JOIN categories c ON c.id = e.category_id
+    LEFT JOIN group_units gu ON gu.id = e.unit_id
+    WHERE e.group_id = ${groupId}`;
+}
 
+function buildPageQuery(
+  groupId: ReturnType<typeof sql> | number,
+  filters: { text: string | null; categoryId: number | null; payerId: number | null; from: string | null; to: string | null },
+  limit: number,
+  offset: number,
+) {
+  const { text, categoryId, payerId, from, to } = filters;
+  return sql`
+    SELECT e.id, e.title, e.amount_cents, e.currency, e.converted_cents, e.expense_date,
+      e.payer_id,
+      to_char(e.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS updated_at_token,
+      p.display_name AS payer_name, c.name AS category_name,
+      e.unit_id, gu.name AS unit_name,
+      (SELECT COUNT(*) FROM attachments a WHERE a.expense_id = e.id) AS attachment_count,
+      CASE WHEN e.converted_cents = e.amount_cents AND (e.unit_id IS NOT NULL OR g.currency NOT IN ('JPY', 'KRW'))
+        THEN (SELECT json_agg(json_build_object('userId', es.user_id, 'shareCents', es.share_cents,
+          'convertedShareCents', es.share_cents))
+          FROM expense_shares es WHERE es.expense_id = e.id)
+        ELSE (SELECT json_agg(json_build_object('userId', a.user_id, 'shareCents', a.share_cents,
+          'convertedShareCents', a.converted_share_cents))
+          FROM (
+            SELECT es.user_id, es.share_cents,
+              ((div(es.share_cents::numeric * e.converted_cents,
+                e.amount_cents::numeric * CASE WHEN e.unit_id IS NULL AND g.currency IN ('JPY', 'KRW') THEN 100::bigint ELSE 1::bigint END)
+                + CASE WHEN row_number() OVER (
+                      ORDER BY mod(es.share_cents::numeric * e.converted_cents,
+                        e.amount_cents::numeric * CASE WHEN e.unit_id IS NULL AND g.currency IN ('JPY', 'KRW') THEN 100::bigint ELSE 1::bigint END) DESC, es.user_id)
+                    <= e.converted_cents / CASE WHEN e.unit_id IS NULL AND g.currency IN ('JPY', 'KRW') THEN 100::bigint ELSE 1::bigint END
+                      - sum(div(es.share_cents::numeric * e.converted_cents,
+                        e.amount_cents::numeric * CASE WHEN e.unit_id IS NULL AND g.currency IN ('JPY', 'KRW') THEN 100::bigint ELSE 1::bigint END)) OVER ()
+                  THEN 1 ELSE 0 END) * CASE WHEN e.unit_id IS NULL AND g.currency IN ('JPY', 'KRW') THEN 100::bigint ELSE 1::bigint END)::bigint AS converted_share_cents
+            FROM expense_shares es WHERE es.expense_id = e.id
+          ) a)
+      END AS shares
+    FROM expenses e
+    JOIN groups g ON g.id = e.group_id
+    JOIN users p ON p.id = e.payer_id
+    LEFT JOIN categories c ON c.id = e.category_id
+    LEFT JOIN group_units gu ON gu.id = e.unit_id
+    WHERE e.group_id = ${groupId}
+      AND (${text}::text IS NULL OR e.title ILIKE '%' || ${text} || '%' ESCAPE '\' OR e.notes ILIKE '%' || ${text} || '%' ESCAPE '\')
+      AND (${categoryId}::bigint IS NULL OR e.category_id = ${categoryId})
+      AND (${payerId}::bigint IS NULL OR e.payer_id = ${payerId})
+      AND (${from}::date IS NULL OR e.expense_date >= ${from}::date)
+      AND (${to}::date IS NULL OR e.expense_date <= ${to}::date)
+    ORDER BY e.expense_date DESC, e.id DESC
+    LIMIT ${limit} OFFSET ${offset}`;
+}
+
+export const GET = privateHandler(async (req: NextRequest, { params }: Ctx) => {
   const q = req.nextUrl.searchParams;
-  const text = likeEscape(q.get("q"));
-  const categoryId = intParam(q.get("categoryId"));
-  const payerId = intParam(q.get("payerId"));
-  const from = dateParam(q.get("from"));
-  const to = dateParam(q.get("to"));
-  // Lists use bounded pages. Insights request the complete, unfiltered history.
+  const filters = {
+    text: likeEscape(q.get("q")),
+    categoryId: intParam(q.get("categoryId")),
+    payerId: intParam(q.get("payerId")),
+    from: dateParam(q.get("from")),
+    to: dateParam(q.get("to")),
+  };
   const pageRequest = groupExpensePage(q);
+  const queryLimit = pageRequest.sqlLimit ?? pageRequest.limit + 1;
+
+  const { group, recurringDue, rows: [initialRows] } = await readGroup((await params).id, (groupId) => [
+    pageRequest.complete
+      ? buildCompleteQuery(groupId)
+      : buildPageQuery(groupId, filters, queryLimit, pageRequest.offset),
+  ]);
+
+  let rows = initialRows;
+  if (recurringDue) {
+    await materializeRecurring(group.id);
+    rows = pageRequest.complete
+      ? await buildCompleteQuery(group.id)
+      : await buildPageQuery(group.id, filters, queryLimit, pageRequest.offset);
+  }
 
   if (pageRequest.complete) {
-    const rows = await sql`
-      SELECT e.converted_cents, e.expense_date, p.display_name AS payer_name,
-        c.name AS category_name, e.unit_id, gu.name AS unit_name
-      FROM expenses e
-      JOIN users p ON p.id = e.payer_id
-      LEFT JOIN categories c ON c.id = e.category_id
-      LEFT JOIN group_units gu ON gu.id = e.unit_id
-      WHERE e.group_id = ${groupId}`;
     return privateJson(req, {
       hasMore: false,
       expenses: rows.map((e) => ({
@@ -48,43 +110,6 @@ export const GET = privateHandler(async (req: NextRequest, { params }: Ctx) => {
       })),
     });
   }
-
-  const rows = await sql`
-    SELECT e.id, e.title, e.amount_cents, e.currency, e.converted_cents, e.expense_date,
-      e.payer_id,
-      to_char(e.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS updated_at_token,
-      p.display_name AS payer_name, c.name AS category_name,
-      e.unit_id, gu.name AS unit_name,
-      (SELECT COUNT(*) FROM attachments a WHERE a.expense_id = e.id) AS attachment_count,
-      (SELECT json_agg(json_build_object('userId', a.user_id, 'shareCents', a.share_cents,
-        'convertedShareCents', a.converted_share_cents))
-        FROM (
-          -- Per-expense largest-remainder allocation so displayed converted shares
-          -- sum EXACTLY to converted_cents (matches group_balance_rows()).
-          SELECT es.user_id, es.share_cents,
-            ((div(es.share_cents::numeric * e.converted_cents,
-              e.amount_cents::numeric * CASE WHEN e.unit_id IS NULL THEN ${step}::bigint ELSE 1 END)
-              + CASE WHEN row_number() OVER (
-                    ORDER BY mod(es.share_cents::numeric * e.converted_cents,
-                      e.amount_cents::numeric * CASE WHEN e.unit_id IS NULL THEN ${step}::bigint ELSE 1 END) DESC, es.user_id)
-                  <= e.converted_cents / CASE WHEN e.unit_id IS NULL THEN ${step}::bigint ELSE 1 END
-                    - sum(div(es.share_cents::numeric * e.converted_cents,
-                      e.amount_cents::numeric * CASE WHEN e.unit_id IS NULL THEN ${step}::bigint ELSE 1 END)) OVER ()
-                THEN 1 ELSE 0 END) * CASE WHEN e.unit_id IS NULL THEN ${step}::bigint ELSE 1 END)::bigint AS converted_share_cents
-          FROM expense_shares es WHERE es.expense_id = e.id
-        ) a) AS shares
-    FROM expenses e
-    JOIN users p ON p.id = e.payer_id
-    LEFT JOIN categories c ON c.id = e.category_id
-    LEFT JOIN group_units gu ON gu.id = e.unit_id
-    WHERE e.group_id = ${groupId}
-      AND (${text}::text IS NULL OR e.title ILIKE '%' || ${text} || '%' ESCAPE '\' OR e.notes ILIKE '%' || ${text} || '%' ESCAPE '\')
-      AND (${categoryId}::bigint IS NULL OR e.category_id = ${categoryId})
-      AND (${payerId}::bigint IS NULL OR e.payer_id = ${payerId})
-      AND (${from}::date IS NULL OR e.expense_date >= ${from}::date)
-      AND (${to}::date IS NULL OR e.expense_date <= ${to}::date)
-    ORDER BY e.expense_date DESC, e.id DESC
-    LIMIT ${pageRequest.sqlLimit ?? pageRequest.limit + 1} OFFSET ${pageRequest.offset}`;
 
   const page = finishGroupExpensePage(rows, pageRequest);
 

@@ -67,8 +67,8 @@ describe("batched group reads", () => {
 
   it.each([false, true])("only materializes recurring expenses when due is %s", async (due) => {
     transaction.mockImplementationOnce(async () => {
-      sql.mockResolvedValueOnce([] as never);
-      return [[viewer], [{ ...group, recurring_due: due }]];
+      if (due) sql.mockResolvedValueOnce([] as never);
+      return [[viewer], [{ ...group, recurring_due: due }], []];
     });
     materialize.mockResolvedValue(undefined);
     const response = await expenses.GET(new NextRequest("http://localhost/api/groups/1/expenses"), context());
@@ -76,5 +76,6 @@ describe("batched group reads", () => {
     expect(await response.json()).toEqual({ hasMore: false, expenses: [] });
     expect(materialize).toHaveBeenCalledTimes(due ? 1 : 0);
     expect(transaction).toHaveBeenCalledOnce();
+    expect(transaction.mock.calls[0][0]).toHaveLength(3);
   });
 });

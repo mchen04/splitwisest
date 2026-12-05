@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Copy, MessageSquare, UserPlus, UserMinus, HandCoins, Scale, Receipt, Bell, X, Search, UserRound } from "lucide-react";
@@ -10,10 +11,11 @@ import {
   Card, CardHeader, EmptyState, Button, Avatar, Modal, Field, Input, ErrorNote, Menu, MenuItem, IconButton,
   RowMeta, SectionLabel, toast, confirmAction,
 } from "@/components/ui";
-import { DirectPaymentsModal } from "@/components/direct-payments-modal";
-import { DirectSettleModal } from "@/components/direct-settle-modal";
 import { FriendBalanceRow, sortByUrgency, useRemind, type FriendWithBalances } from "@/components/friend-balances";
 import type { FriendObligation } from "@/lib/balances";
+
+const DirectPaymentsModal = dynamic(() => import("@/components/direct-payments-modal").then((m) => m.DirectPaymentsModal));
+const DirectSettleModal = dynamic(() => import("@/components/direct-settle-modal").then((m) => m.DirectSettleModal));
 
 interface Friend {
   id: number;
@@ -295,15 +297,17 @@ export default function BalancesPage() {
         </form>
       </Modal>
 
-      <DirectSettleModal
-        friend={settleFriend}
-        preferredSign={settle?.sign}
-        initialKey={settle?.key}
-        onClose={() => setSettle(null)}
-        onSaved={() => { reload(); reloadNudges(); }}
-      />
+      {settleFriend && (
+        <DirectSettleModal
+          friend={settleFriend}
+          preferredSign={settle?.sign}
+          initialKey={settle?.key}
+          onClose={() => setSettle(null)}
+          onSaved={() => { reload(); reloadNudges(); }}
+        />
+      )}
 
-      {me && (
+      {me && historyFriend && (
         <DirectPaymentsModal
           friend={historyFriend}
           meId={me.id}

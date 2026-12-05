@@ -22,56 +22,99 @@ function messageQueryParams(params: URLSearchParams) {
   };
 }
 
-async function loadMessagesInScope(
-  scope: { groupId: number } | { dmA: number; dmB: number },
-  params: URLSearchParams
-) {
+type SqlExpr = ReturnType<typeof sql> | number;
+
+export function groupMessagesQuery(groupId: SqlExpr, params: URLSearchParams) {
   const { since, before, q } = messageQueryParams(params);
-  const groupId = "groupId" in scope ? scope.groupId : null;
-  const dmA = "dmA" in scope ? scope.dmA : null;
-  const dmB = "dmB" in scope ? scope.dmB : null;
   if (before > 0) {
-    const older = await sql`
+    return {
+      paged: true as const,
+      query: sql`
+        SELECT * FROM (
+          SELECT m.id, m.sender_id, m.body, m.created_at, u.display_name
+          FROM messages m JOIN users u ON u.id = m.sender_id
+          WHERE m.channel = 'group' AND m.group_id = ${groupId} AND m.id < ${before}
+          ORDER BY m.id DESC LIMIT 101
+        ) sub ORDER BY id ASC`,
+    };
+  }
+  if (since > 0 || q) {
+    return {
+      paged: false as const,
+      query: sql`
+        SELECT m.id, m.sender_id, m.body, m.created_at, u.display_name
+        FROM messages m JOIN users u ON u.id = m.sender_id
+        WHERE m.channel = 'group' AND m.group_id = ${groupId} AND m.id > ${since}
+          AND (${q}::text IS NULL OR m.body ILIKE '%' || ${q} || '%' ESCAPE '\')
+        ORDER BY m.id DESC LIMIT 200`,
+    };
+  }
+  return {
+    paged: true as const,
+    query: sql`
       SELECT * FROM (
         SELECT m.id, m.sender_id, m.body, m.created_at, u.display_name
         FROM messages m JOIN users u ON u.id = m.sender_id
-        WHERE m.id < ${before}
-          AND ((${groupId}::bigint IS NOT NULL AND m.channel = 'group' AND m.group_id = ${groupId})
-            OR (${dmA}::bigint IS NOT NULL AND m.channel = 'dm' AND m.dm_a = ${dmA} AND m.dm_b = ${dmB}))
+        WHERE m.channel = 'group' AND m.group_id = ${groupId}
         ORDER BY m.id DESC LIMIT 101
-      ) sub ORDER BY id ASC`;
-    const hasMore = older.length > 100;
-    return { messages: mapMessages(hasMore ? older.slice(1) : older), hasMore };
+      ) sub ORDER BY id ASC`,
+  };
+}
+
+export function directMessagesQuery(viewerId: SqlExpr, friendId: number, params: URLSearchParams) {
+  const { since, before, q } = messageQueryParams(params);
+  const dmA = sql`LEAST(${viewerId}, ${friendId}::bigint)`;
+  const dmB = sql`GREATEST(${viewerId}, ${friendId}::bigint)`;
+  const isFriend = sql`EXISTS (SELECT 1 FROM friendships WHERE user_a = ${dmA} AND user_b = ${dmB})`;
+  if (before > 0) {
+    return {
+      paged: true as const,
+      query: sql`
+        SELECT * FROM (
+          SELECT m.id, m.sender_id, m.body, m.created_at, u.display_name
+          FROM messages m JOIN users u ON u.id = m.sender_id
+          WHERE ${isFriend} AND m.channel = 'dm' AND m.dm_a = ${dmA} AND m.dm_b = ${dmB} AND m.id < ${before}
+          ORDER BY m.id DESC LIMIT 101
+        ) sub ORDER BY id ASC`,
+    };
   }
   if (since > 0 || q) {
-    const rows = await sql`
-      SELECT m.id, m.sender_id, m.body, m.created_at, u.display_name
-      FROM messages m JOIN users u ON u.id = m.sender_id
-      WHERE m.id > ${since}
-        AND ((${groupId}::bigint IS NOT NULL AND m.channel = 'group' AND m.group_id = ${groupId})
-          OR (${dmA}::bigint IS NOT NULL AND m.channel = 'dm' AND m.dm_a = ${dmA} AND m.dm_b = ${dmB}))
-        AND (${q}::text IS NULL OR m.body ILIKE '%' || ${q} || '%' ESCAPE '\')
-      ORDER BY m.id DESC LIMIT 200`;
-    return { messages: mapMessages(rows) };
+    return {
+      paged: false as const,
+      query: sql`
+        SELECT m.id, m.sender_id, m.body, m.created_at, u.display_name
+        FROM messages m JOIN users u ON u.id = m.sender_id
+        WHERE ${isFriend} AND m.channel = 'dm' AND m.dm_a = ${dmA} AND m.dm_b = ${dmB} AND m.id > ${since}
+          AND (${q}::text IS NULL OR m.body ILIKE '%' || ${q} || '%' ESCAPE '\')
+        ORDER BY m.id DESC LIMIT 200`,
+    };
   }
-  const rows = await sql`
-    SELECT * FROM (
-      SELECT m.id, m.sender_id, m.body, m.created_at, u.display_name
-      FROM messages m JOIN users u ON u.id = m.sender_id
-      WHERE ((${groupId}::bigint IS NOT NULL AND m.channel = 'group' AND m.group_id = ${groupId})
-        OR (${dmA}::bigint IS NOT NULL AND m.channel = 'dm' AND m.dm_a = ${dmA} AND m.dm_b = ${dmB}))
-      ORDER BY m.id DESC LIMIT 101
-    ) sub ORDER BY id ASC`;
+  return {
+    paged: true as const,
+    query: sql`
+      SELECT * FROM (
+        SELECT m.id, m.sender_id, m.body, m.created_at, u.display_name
+        FROM messages m JOIN users u ON u.id = m.sender_id
+        WHERE ${isFriend} AND m.channel = 'dm' AND m.dm_a = ${dmA} AND m.dm_b = ${dmB}
+        ORDER BY m.id DESC LIMIT 101
+      ) sub ORDER BY id ASC`,
+  };
+}
+
+export function finishMessagesPage(rows: Record<string, unknown>[], paged: boolean) {
+  if (!paged) return { messages: mapMessages(rows) };
   const hasMore = rows.length > 100;
   return { messages: mapMessages(hasMore ? rows.slice(1) : rows), hasMore };
 }
 
 export async function loadGroupMessages(groupId: number, params: URLSearchParams) {
-  return loadMessagesInScope({ groupId }, params);
+  const { paged, query } = groupMessagesQuery(groupId, params);
+  return finishMessagesPage(await query, paged);
 }
 
 export async function loadDirectMessages(dmA: number, dmB: number, params: URLSearchParams) {
-  return loadMessagesInScope({ dmA, dmB }, params);
+  const { paged, query } = directMessagesQuery(dmA, dmB, params);
+  return finishMessagesPage(await query, paged);
 }
 
 export async function insertGroupMessage(groupId: number, senderId: number, body: string): Promise<number | null> {

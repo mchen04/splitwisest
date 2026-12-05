@@ -70,8 +70,10 @@ export async function friendGroupObligationsSnapshot(
   return groupObligationsSnapshot(groupRows, userId, friendFilter);
 }
 
-function friendGroupRows(
-  userId: number,
+type SqlExpr = ReturnType<typeof sql> | number;
+
+export function friendGroupRowsQuery(
+  userId: SqlExpr,
   friendFilter: number | null,
   query: NeonQueryFunctionInTransaction<false, false> = sql
 ) {
@@ -93,6 +95,30 @@ function friendGroupRows(
     FROM groups_for_viewer gf
     CROSS JOIN LATERAL group_balance_rows(gf.group_id) b
     ORDER BY gf.group_id, b.user_id`;
+}
+
+export function directSettlementsQuery(
+  userId: SqlExpr,
+  friendFilter: number | null,
+  query: NeonQueryFunctionInTransaction<false, false> = sql
+) {
+  return query`
+    SELECT CASE WHEN payer_id = ${userId} THEN recipient_id ELSE payer_id END AS friend_id,
+      currency,
+      SUM(CASE WHEN payer_id = ${userId} THEN converted_cents ELSE -converted_cents END) AS net_cents
+    FROM settlements
+    WHERE group_id IS NULL
+      AND (payer_id = ${userId} OR recipient_id = ${userId})
+      AND (${friendFilter}::bigint IS NULL OR payer_id = ${friendFilter} OR recipient_id = ${friendFilter})
+    GROUP BY friend_id, currency`;
+}
+
+function friendGroupRows(
+  userId: number,
+  friendFilter: number | null,
+  query: NeonQueryFunctionInTransaction<false, false> = sql
+) {
+  return friendGroupRowsQuery(userId, friendFilter, query);
 }
 
 function groupObligationsSnapshot(
@@ -162,20 +188,12 @@ function groupObligationsSnapshot(
   return { byFriend, snapshots };
 }
 
-export async function friendObligations(userId: number, onlyFriendId?: number): Promise<Map<number, FriendObligation[]>> {
-  const friendFilter = onlyFriendId ?? null;
-  const [groupRows, directRows] = await sql.transaction((tx) => [
-    friendGroupRows(userId, friendFilter, tx),
-    tx`
-    SELECT CASE WHEN payer_id = ${userId} THEN recipient_id ELSE payer_id END AS friend_id,
-      currency,
-      SUM(CASE WHEN payer_id = ${userId} THEN converted_cents ELSE -converted_cents END) AS net_cents
-    FROM settlements
-    WHERE group_id IS NULL
-      AND (payer_id = ${userId} OR recipient_id = ${userId})
-      AND (${friendFilter}::bigint IS NULL OR payer_id = ${friendFilter} OR recipient_id = ${friendFilter})
-    GROUP BY friend_id, currency`,
-  ], { readOnly: true });
+export function buildFriendObligations(
+  groupRows: Record<string, unknown>[],
+  directRows: Record<string, unknown>[],
+  userId: number,
+  friendFilter: number | null
+): Map<number, FriendObligation[]> {
   const byFriend = groupObligationsSnapshot(groupRows, userId, friendFilter).byFriend;
 
   for (const row of directRows) {
@@ -197,6 +215,15 @@ export async function friendObligations(userId: number, onlyFriendId?: number): 
     );
   }
   return byFriend;
+}
+
+export async function friendObligations(userId: number, onlyFriendId?: number): Promise<Map<number, FriendObligation[]>> {
+  const friendFilter = onlyFriendId ?? null;
+  const [groupRows, directRows] = await sql.transaction((tx) => [
+    friendGroupRows(userId, friendFilter, tx),
+    directSettlementsQuery(userId, friendFilter, tx),
+  ], { readOnly: true });
+  return buildFriendObligations(groupRows, directRows, userId, friendFilter);
 }
 
 export async function friendBalances(userId: number): Promise<FriendBalance[]> {

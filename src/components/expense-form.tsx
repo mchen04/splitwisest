@@ -35,7 +35,7 @@ interface Category {
   custom: boolean;
 }
 
-interface ExistingExpense {
+export interface ExistingExpense {
   id: number;
   title: string;
   amountCents: number;

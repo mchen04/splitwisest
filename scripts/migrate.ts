@@ -363,10 +363,16 @@ async function main() {
         JOIN users u ON u.id = gm.user_id
         WHERE gm.group_id = target_group_id
       ),
+      grp_exp AS MATERIALIZED (
+        SELECT e.id, e.payer_id, e.amount_cents, e.converted_cents, g.currency
+        FROM expenses e
+        JOIN groups g ON g.id = e.group_id
+        WHERE e.group_id = target_group_id AND e.unit_id IS NULL
+      ),
       paid AS (
         SELECT user_id, SUM(amount_cents)::bigint AS amount_cents FROM (
           SELECT payer_id AS user_id, converted_cents AS amount_cents
-          FROM expenses WHERE group_id = target_group_id AND unit_id IS NULL
+          FROM grp_exp
           UNION ALL
           SELECT goa.user_id, goa.share_cents AS amount_cents
           FROM group_obligation_allocations goa
@@ -374,27 +380,19 @@ async function main() {
           WHERE go.group_id = target_group_id AND goa.side = 'receives'
         ) paid_rows GROUP BY user_id
       ),
-      -- Per-expense largest-remainder allocation of each expense's converted_cents
-      -- across its shares. div()/mod() are exact integer arithmetic (no numeric-
-      -- division rounding), so converted owed shares sum EXACTLY to converted_cents
-      -- per expense. This eliminates the cross-currency rounding residual that the
-      -- old per-share ROUND produced and that the drift CTE below used to dump onto
-      -- a single member; the drift correction is now a no-op in the common case.
       owed_alloc AS (
         SELECT
           es.user_id,
           es.expense_id,
           div(es.share_cents::numeric * e.converted_cents,
-            e.amount_cents::numeric * CASE WHEN g.currency IN ('JPY','KRW') THEN 100 ELSE 1 END) AS floor_units,
+            e.amount_cents::numeric * CASE WHEN e.currency IN ('JPY','KRW') THEN 100 ELSE 1 END) AS floor_units,
           mod(es.share_cents::numeric * e.converted_cents,
-            e.amount_cents::numeric * CASE WHEN g.currency IN ('JPY','KRW') THEN 100 ELSE 1 END) AS remainder,
-          CASE WHEN g.currency IN ('JPY','KRW') THEN 100 ELSE 1 END AS unit_step,
-          e.converted_cents / CASE WHEN g.currency IN ('JPY','KRW') THEN 100 ELSE 1 END AS exp_converted
-        FROM expense_shares es
-        JOIN expenses e ON e.id = es.expense_id
-        JOIN groups g ON g.id = e.group_id
-        WHERE e.group_id = target_group_id AND e.unit_id IS NULL
-          AND (e.converted_cents <> e.amount_cents OR g.currency IN ('JPY','KRW'))
+            e.amount_cents::numeric * CASE WHEN e.currency IN ('JPY','KRW') THEN 100 ELSE 1 END) AS remainder,
+          CASE WHEN e.currency IN ('JPY','KRW') THEN 100 ELSE 1 END AS unit_step,
+          e.converted_cents / CASE WHEN e.currency IN ('JPY','KRW') THEN 100 ELSE 1 END AS exp_converted
+        FROM grp_exp e
+        JOIN expense_shares es ON es.expense_id = e.id
+        WHERE e.converted_cents <> e.amount_cents OR e.currency IN ('JPY','KRW')
       ),
       owed_ranked AS (
         SELECT
@@ -407,12 +405,10 @@ async function main() {
       owed AS (
         SELECT user_id, SUM(amount_cents)::bigint AS amount_cents FROM (
           SELECT es.user_id, es.share_cents AS amount_cents
-          FROM expense_shares es
-          JOIN expenses e ON e.id = es.expense_id
-          JOIN groups g ON g.id = e.group_id
-          WHERE e.group_id = target_group_id AND e.unit_id IS NULL
-            AND e.converted_cents = e.amount_cents
-            AND g.currency NOT IN ('JPY','KRW')
+          FROM grp_exp e
+          JOIN expense_shares es ON es.expense_id = e.id
+          WHERE e.converted_cents = e.amount_cents
+            AND e.currency NOT IN ('JPY','KRW')
           UNION ALL
           SELECT user_id,
             ((floor_units + CASE WHEN rr <= leftover THEN 1 ELSE 0 END) * unit_step)::bigint AS amount_cents
@@ -424,27 +420,20 @@ async function main() {
           WHERE go.group_id = target_group_id AND goa.side = 'owes'
         ) owed_rows GROUP BY user_id
       ),
-      settled_out AS (
-        SELECT payer_id AS user_id, COALESCE(SUM(converted_cents), 0) AS amount_cents
-        FROM settlements
-        WHERE group_id = target_group_id AND unit_id IS NULL
-        GROUP BY payer_id
-      ),
-      settled_in AS (
-        SELECT recipient_id AS user_id, COALESCE(SUM(converted_cents), 0) AS amount_cents
-        FROM settlements
-        WHERE group_id = target_group_id AND unit_id IS NULL
-        GROUP BY recipient_id
+      settled AS (
+        SELECT v.user_id, SUM(v.delta)::bigint AS amount_cents
+        FROM settlements s
+        CROSS JOIN LATERAL (VALUES (s.payer_id, s.converted_cents), (s.recipient_id, -s.converted_cents)) AS v(user_id, delta)
+        WHERE s.group_id = target_group_id AND s.unit_id IS NULL
+        GROUP BY v.user_id
       ),
       raw_balances AS (
         SELECT m.user_id, m.display_name,
-          COALESCE(p.amount_cents, 0) - COALESCE(o.amount_cents, 0)
-            + COALESCE(so.amount_cents, 0) - COALESCE(si.amount_cents, 0) AS net_cents
+          COALESCE(p.amount_cents, 0) - COALESCE(o.amount_cents, 0) + COALESCE(s.amount_cents, 0) AS net_cents
         FROM members m
         LEFT JOIN paid p ON p.user_id = m.user_id
         LEFT JOIN owed o ON o.user_id = m.user_id
-        LEFT JOIN settled_out so ON so.user_id = m.user_id
-        LEFT JOIN settled_in si ON si.user_id = m.user_id
+        LEFT JOIN settled s ON s.user_id = m.user_id
       ),
       drift AS (
         SELECT COALESCE(SUM(net_cents), 0)::bigint AS net_cents
@@ -460,6 +449,7 @@ async function main() {
       FROM ranked_balances rb
       ORDER BY rb.display_name, rb.user_id
     $$`;
+  await markMigration("20261205_group_balance_single_scan");
 
   await sql`CREATE OR REPLACE FUNCTION group_unit_totals(target_group_id bigint)
     RETURNS TABLE(unit_id bigint, unit_name text, user_id bigint, display_name text,
@@ -851,6 +841,12 @@ async function main() {
     ON activity (actor_id, id) WHERE group_id IS NULL`;
   await sql`CREATE INDEX IF NOT EXISTS activity_visible_users_idx
     ON activity USING gin ((data->'visibleUserIds')) WHERE group_id IS NULL`;
+  await sql`CREATE INDEX IF NOT EXISTS activity_expense_edited_idx
+    ON activity ((data->>'expenseId'), id DESC) WHERE type = 'expense.edited'`;
+  await sql`CREATE INDEX IF NOT EXISTS activity_group_balance_idx
+    ON activity (group_id, id DESC)
+    WHERE type IN ('group_balance.added', 'group_balance.edited', 'group_balance.deleted')`;
+  await markMigration("20261205_activity_hot_indexes");
 
   await sql`CREATE TABLE IF NOT EXISTS messages (
     id BIGSERIAL PRIMARY KEY,

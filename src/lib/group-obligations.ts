@@ -159,9 +159,10 @@ export async function deleteGroupObligation(id: number, groupId: number, user: {
   if (!rows[0]) badRequest("Group balance changed, refresh and try again");
 }
 
-export async function loadGroupObligation(id: number, userId: number) {
-  const rows = await sql`
+export function groupObligationQuery(id: number, userId: ReturnType<typeof sql> | number) {
+  return sql`
     SELECT go.*, g.currency,
+      EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = go.group_id AND gm.user_id = ${userId}) AS is_member,
       to_char(go.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS updated_at_token,
       COALESCE((
         SELECT jsonb_agg(jsonb_build_object(
@@ -174,12 +175,15 @@ export async function loadGroupObligation(id: number, userId: number) {
       (SELECT COALESCE(MAX(a.id), 0) FROM activity a WHERE a.group_id = go.group_id
         AND a.type IN ('group_balance.added', 'group_balance.edited', 'group_balance.deleted')) AS change_cursor
     FROM group_obligations go JOIN groups g ON g.id = go.group_id WHERE go.id = ${id}`;
+}
+
+export function mapGroupObligation(id: number, rows: Record<string, unknown>[]) {
   if (!rows[0]) notFound("Group balance not found");
   const row = rows[0];
-  if (!(await loadGroupMemberIds(Number(row.group_id))).has(userId)) forbidden();
+  if (!row.is_member) forbidden();
   const allocations = row.allocations as { side: string; user_id: number; share_cents: number; raw_input: number | null }[];
   const side = (name: "owes" | "receives") => ({
-    method: row[name === "owes" ? "owed_method" : "receive_method"],
+    method: row[name === "owes" ? "owed_method" : "receive_method"] as GroupObligationInput["owes"]["method"],
     participants: allocations.filter((a) => a.side === name).map((a) => ({
       userId: Number(a.user_id), shareCents: Number(a.share_cents),
       value: a.raw_input === null ? null : Number(a.raw_input),
@@ -194,4 +198,9 @@ export async function loadGroupObligation(id: number, userId: number) {
     changeCursor: Number(row.change_cursor),
     owes: side("owes"), receives: side("receives"),
   };
+}
+
+export async function loadGroupObligation(id: number, userId: number) {
+  const rows = await groupObligationQuery(id, userId);
+  return mapGroupObligation(id, rows);
 }
