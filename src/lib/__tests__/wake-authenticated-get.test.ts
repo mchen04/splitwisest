@@ -56,7 +56,7 @@ describe("authenticated GET requests leave sleeping compute alone", () => {
   });
 
   it("covers every authenticated GET route", () => {
-    expect(routes).toHaveLength(31);
+    expect(routes).toHaveLength(33);
   });
 
   describe.each(routes)("%s", (path, route) => {
