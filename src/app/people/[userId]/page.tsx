@@ -1,6 +1,7 @@
 "use client";
 
 import { use, useState } from "react";
+import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
@@ -8,11 +9,13 @@ import {
 } from "lucide-react";
 import { api, ApiClientError, fmtDate, fmtMoney, useApiData, useMe } from "@/lib/client";
 import { formatUnitAmount } from "@/lib/units";
+import { obligationKey } from "@/lib/obligation-key";
 import { AppShell } from "@/components/shell";
 import { Avatar, Button, Card, CardHeader, EmptyState, IconButton, Input, Menu, MenuItem, RowMeta, RowTitle, confirmAction, toast } from "@/components/ui";
-import { DirectPaymentsModal } from "@/components/direct-payments-modal";
-import { DirectSettleModal, obligationKey } from "@/components/direct-settle-modal";
 import type { PersonProfile } from "@/lib/people";
+
+const DirectPaymentsModal = dynamic(() => import("@/components/direct-payments-modal").then((m) => m.DirectPaymentsModal));
+const DirectSettleModal = dynamic(() => import("@/components/direct-settle-modal").then((m) => m.DirectSettleModal));
 
 const relationshipLabel: Record<PersonProfile["relationship"], string> = {
   self: "You",
@@ -226,21 +229,23 @@ export default function PersonPage({ params }: { params: Promise<{ userId: strin
             </div>
           </div>
 
-          <DirectSettleModal
-            initialKey={settleKey}
-            friend={settleSign ? {
-              id: profile.person.id,
-              displayName: profile.person.displayName,
-              obligations: profile.obligations,
-              netByCurrency: profile.netByCurrency,
-            } : null}
-            preferredSign={settleSign ?? undefined}
-            onClose={() => setSettleSign(null)}
-            onSaved={reload}
-          />
-          {me && (
+          {settleSign !== null && (
+            <DirectSettleModal
+              initialKey={settleKey}
+              friend={{
+                id: profile.person.id,
+                displayName: profile.person.displayName,
+                obligations: profile.obligations,
+                netByCurrency: profile.netByCurrency,
+              }}
+              preferredSign={settleSign}
+              onClose={() => setSettleSign(null)}
+              onSaved={reload}
+            />
+          )}
+          {me && paymentsOpen && (
             <DirectPaymentsModal
-              friend={paymentsOpen ? { id: profile.person.id, displayName: profile.person.displayName } : null}
+              friend={{ id: profile.person.id, displayName: profile.person.displayName }}
               meId={me.id}
               onClose={() => setPaymentsOpen(false)}
               onChanged={reload}

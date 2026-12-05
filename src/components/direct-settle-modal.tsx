@@ -6,17 +6,14 @@ import { api, fmtMoney, todayStr, useFormState, amountInputToCents, useMe } from
 import { Button, ErrorNote, Field, Modal, Select, toast } from "./ui";
 import { SettleFields } from "./settle-fields";
 import type { FriendObligation } from "@/lib/balances";
+import { obligationKey } from "@/lib/obligation-key";
+export { obligationKey };
 
 export interface DirectSettleFriend {
   id: number;
   displayName: string;
   obligations: FriendObligation[];
   netByCurrency: Record<string, number>;
-}
-
-export function obligationKey(obligation: FriendObligation): string {
-  const direction = obligation.netCents < 0 ? "pay" : "receive";
-  return `${obligation.groupId ?? "direct"}:${obligation.currency}:${obligation.unitId ?? "money"}:${direction}`;
 }
 
 export function DirectSettleModal({

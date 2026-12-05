@@ -1,6 +1,7 @@
 "use client";
 
 import { Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, use } from "react";
+import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import {
@@ -17,17 +18,22 @@ import {
   Card, CardHeader, Money, EmptyState, Button, Avatar, Input, Select, Modal, Menu, MenuItem, DateField, IconButton,
   RowMeta, RowTitle, SectionLabel, toast, confirmAction,
 } from "@/components/ui";
-import { ExpenseForm, readExpenseDraft } from "@/components/expense-form";
-import { GroupBalanceForm, ExistingGroupBalance } from "@/components/group-balance-form";
-import { SettleModal } from "@/components/settle-modal";
-import { RecurringModal, ExistingRecurring } from "@/components/recurring-modal";
-import { GroupSettingsModal } from "@/components/group-settings-modal";
-import { ExpenseDetailModal } from "@/components/expense-detail";
-import { ChatPane } from "@/components/chat";
-import { SpendCharts } from "@/components/spend-charts";
+import { readExpenseDraft } from "@/components/expense-draft";
+import type { ExistingExpense } from "@/components/expense-form";
+import type { ExistingGroupBalance } from "@/components/group-balance-form";
+import type { ExistingRecurring } from "@/components/recurring-modal";
 import { ActivitySummary } from "@/components/activity-summary";
 import { Expense, Settlement, useGroupPageData } from "./use-group-page-data";
 import { formatUnitAmount, formatUnitQuantity } from "@/lib/units";
+
+const ExpenseForm = dynamic(() => import("@/components/expense-form").then((m) => m.ExpenseForm));
+const GroupBalanceForm = dynamic(() => import("@/components/group-balance-form").then((m) => m.GroupBalanceForm));
+const SettleModal = dynamic(() => import("@/components/settle-modal").then((m) => m.SettleModal));
+const RecurringModal = dynamic(() => import("@/components/recurring-modal").then((m) => m.RecurringModal));
+const GroupSettingsModal = dynamic(() => import("@/components/group-settings-modal").then((m) => m.GroupSettingsModal));
+const ExpenseDetailModal = dynamic(() => import("@/components/expense-detail").then((m) => m.ExpenseDetailModal));
+const ChatPane = dynamic(() => import("@/components/chat").then((m) => m.ChatPane));
+const SpendCharts = dynamic(() => import("@/components/spend-charts").then((m) => m.SpendCharts));
 
 type Tab = "expenses" | "balances" | "insights" | "chat" | "activity";
 type GroupBalanceSummary = { id: number; title: string; amountCents: number; updatedAt: string };
@@ -131,7 +137,7 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
   }, [groupId, groupBalancesData, refreshBalancePreview]);
   const activeExtraGroupBalancePage = extraGroupBalancePage?.groupId === groupId &&
     extraGroupBalancePage.changeCursor === groupBalancesData?.changeCursor ? extraGroupBalancePage : null;
-  const [editing, setEditing] = useState<Parameters<typeof ExpenseForm>[0]["existing"]>(null);
+  const [editing, setEditing] = useState<ExistingExpense | null>(null);
   const [settleOpen, setSettleOpen] = useState(false);
   const [settleUnit, setSettleUnit] = useState<{ id: number; name: string } | null>(null);
   const [settlePrefill, setSettlePrefill] = useState<{ payerId: number; recipientId: number; amountCents: number } | null>(null);
@@ -1054,91 +1060,103 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
       {/* Modals */}
       {detail && me && (
         <>
-          <ExpenseForm
-            groupId={groupId}
-            groupName={detail.group.name}
-            groupCurrency={detail.group.currency}
-            members={detail.members}
-            meId={me.id}
-            existing={editing}
-            open={expenseOpen}
-            onClose={() => setExpenseOpen(false)}
-            onSaved={refreshAll}
-            onCategoryAdded={reloadCategories}
-            units={detail.units}
-            onUnitAdded={loadDetail}
-            returnFocusId="add-expense-trigger"
-          />
-          <GroupBalanceForm
-            groupId={groupId} groupName={detail.group.name} currency={detail.group.currency}
-            members={detail.members} meId={me.id} balances={detail.balances}
-            balanceListCursor={groupBalancesData?.changeCursor ?? null}
-            existing={editingGroupBalance} open={groupBalanceOpen}
-            onClose={() => setGroupBalanceOpen(false)}
-            onSaved={() => {
-              if (editingGroupBalance) setEditedGroupBalance({ id: editingGroupBalance.id, list: groupBalancesData });
-              afterGroupBalanceMutation();
-            }}
-            onRefresh={() => { reloadGroupBalanceList(); refreshBalancePreview(); }}
-          />
-          <SettleModal
-            open={settleOpen}
-            onClose={() => { setSettleOpen(false); setSettleStart(null); setSettleUnit(null); }}
-            onSaved={refreshAll}
-            groupId={groupId}
-            members={detail.members}
-            people={settleUnit && !detail.group.autoReconcileUnits
-              ? (detail.unitPeople ?? []).map((p) => ({ id: p.userId, displayName: p.displayName }))
-              : undefined}
-            meId={me.id}
-            defaultCurrency={detail.group.currency}
-            prefill={settlePrefill}
-            start={settleStart}
-            unit={settleUnit}
-            onCustom={settleCustom}
-          />
-          <SettleModal
-            open={!!editingSettlement}
-            onClose={() => setEditingSettlement(null)}
-            onSaved={() => {
-              if (editingSettlement) setEditedPayment({ id: editingSettlement.id, list: settlements });
-              refreshAll();
-            }}
-            groupId={groupId}
-            members={detail.members}
-            people={editingSettlement?.unitId && !detail.group.autoReconcileUnits
-              ? (detail.unitPeople ?? []).map((p) => ({ id: p.userId, displayName: p.displayName }))
-              : undefined}
-            meId={me.id}
-            defaultCurrency={detail.group.currency}
-            existing={editingSettlement}
-          />
-          <RecurringModal
-            open={recurringOpen || !!editingRecurring}
-            onClose={() => { setRecurringOpen(false); setEditingRecurring(null); }}
-            onSaved={loadDetail}
-            groupId={groupId}
-            members={detail.members}
-            meId={me.id}
-            defaultCurrency={detail.group.currency}
-            existing={editingRecurring}
-            units={detail.units}
-          />
-          <GroupSettingsModal
-            open={settingsOpen}
-            onClose={() => setSettingsOpen(false)}
-            group={{ id: groupId, name: detail.group.name, createdBy: detail.group.createdBy }}
-            members={detail.members}
-            meId={me.id}
-            units={detail.units}
-            autoReconcileUnits={detail.group.autoReconcileUnits}
-            onChanged={() => { loadDetail(); }}
-            onGone={() => router.push("/groups")}
-          />
+          {expenseOpen && (
+            <ExpenseForm
+              groupId={groupId}
+              groupName={detail.group.name}
+              groupCurrency={detail.group.currency}
+              members={detail.members}
+              meId={me.id}
+              existing={editing}
+              open={expenseOpen}
+              onClose={() => setExpenseOpen(false)}
+              onSaved={refreshAll}
+              onCategoryAdded={reloadCategories}
+              units={detail.units}
+              onUnitAdded={loadDetail}
+              returnFocusId="add-expense-trigger"
+            />
+          )}
+          {groupBalanceOpen && (
+            <GroupBalanceForm
+              groupId={groupId} groupName={detail.group.name} currency={detail.group.currency}
+              members={detail.members} meId={me.id} balances={detail.balances}
+              balanceListCursor={groupBalancesData?.changeCursor ?? null}
+              existing={editingGroupBalance} open={groupBalanceOpen}
+              onClose={() => setGroupBalanceOpen(false)}
+              onSaved={() => {
+                if (editingGroupBalance) setEditedGroupBalance({ id: editingGroupBalance.id, list: groupBalancesData });
+                afterGroupBalanceMutation();
+              }}
+              onRefresh={() => { reloadGroupBalanceList(); refreshBalancePreview(); }}
+            />
+          )}
+          {settleOpen && (
+            <SettleModal
+              open={settleOpen}
+              onClose={() => { setSettleOpen(false); setSettleStart(null); setSettleUnit(null); }}
+              onSaved={refreshAll}
+              groupId={groupId}
+              members={detail.members}
+              people={settleUnit && !detail.group.autoReconcileUnits
+                ? (detail.unitPeople ?? []).map((p) => ({ id: p.userId, displayName: p.displayName }))
+                : undefined}
+              meId={me.id}
+              defaultCurrency={detail.group.currency}
+              prefill={settlePrefill}
+              start={settleStart}
+              unit={settleUnit}
+              onCustom={settleCustom}
+            />
+          )}
+          {!!editingSettlement && (
+            <SettleModal
+              open={!!editingSettlement}
+              onClose={() => setEditingSettlement(null)}
+              onSaved={() => {
+                if (editingSettlement) setEditedPayment({ id: editingSettlement.id, list: settlements });
+                refreshAll();
+              }}
+              groupId={groupId}
+              members={detail.members}
+              people={editingSettlement?.unitId && !detail.group.autoReconcileUnits
+                ? (detail.unitPeople ?? []).map((p) => ({ id: p.userId, displayName: p.displayName }))
+                : undefined}
+              meId={me.id}
+              defaultCurrency={detail.group.currency}
+              existing={editingSettlement}
+            />
+          )}
+          {(recurringOpen || !!editingRecurring) && (
+            <RecurringModal
+              open={recurringOpen || !!editingRecurring}
+              onClose={() => { setRecurringOpen(false); setEditingRecurring(null); }}
+              onSaved={loadDetail}
+              groupId={groupId}
+              members={detail.members}
+              meId={me.id}
+              defaultCurrency={detail.group.currency}
+              existing={editingRecurring}
+              units={detail.units}
+            />
+          )}
+          {settingsOpen && (
+            <GroupSettingsModal
+              open={settingsOpen}
+              onClose={() => setSettingsOpen(false)}
+              group={{ id: groupId, name: detail.group.name, createdBy: detail.group.createdBy }}
+              members={detail.members}
+              meId={me.id}
+              units={detail.units}
+              autoReconcileUnits={detail.group.autoReconcileUnits}
+              onChanged={() => { loadDetail(); }}
+              onGone={() => router.push("/groups")}
+            />
+          )}
         </>
       )}
 
-      {me && (
+      {me && detailId !== null && (
         <ExpenseDetailModal
           expenseId={detailId}
           meId={me.id}

@@ -1,17 +1,19 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
+import dynamic from "next/dynamic";
 import Link from "next/link";
 import { Users, ScrollText, Bell, Search, Scale } from "lucide-react";
 import { fmtMoney, fmtTime, useApiData, useMe, useSync, useUnread } from "@/lib/client";
 import { ActivitySummary } from "@/components/activity-summary";
 import { AppShell } from "@/components/shell";
 import { Card, CardHeader, Money, EmptyState, Avatar, HeaderLink, LoadError, RowMeta, RowTitle } from "@/components/ui";
-import { DirectSettleModal } from "@/components/direct-settle-modal";
 import { FriendBalanceRow, sortByUrgency, useRemind, type FriendWithBalances } from "@/components/friend-balances";
 import { GroupNet } from "@/components/group-net";
 import type { FriendObligation } from "@/lib/balances";
 import { unitSummaryText } from "@/lib/units";
+
+const DirectSettleModal = dynamic(() => import("@/components/direct-settle-modal").then((m) => m.DirectSettleModal));
 
 interface Group {
   id: number;
@@ -269,13 +271,15 @@ export default function Dashboard() {
         </div>
       </div>
 
-      <DirectSettleModal
-        friend={settle?.friend ?? null}
-        initialKey={settle?.key}
-        preferredSign={-1}
-        onClose={() => setSettle(null)}
-        onSaved={load}
-      />
+      {settle && (
+        <DirectSettleModal
+          friend={settle.friend}
+          initialKey={settle.key}
+          preferredSign={-1}
+          onClose={() => setSettle(null)}
+          onSaved={load}
+        />
+      )}
     </AppShell>
   );
 }

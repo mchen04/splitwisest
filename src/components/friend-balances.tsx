@@ -5,7 +5,7 @@ import Link from "next/link";
 import { Bell, Check, HandCoins } from "lucide-react";
 import { api, ApiClientError, fmtMoney } from "@/lib/client";
 import type { FriendObligation } from "@/lib/balances";
-import { obligationKey } from "./direct-settle-modal";
+import { obligationKey } from "@/lib/obligation-key";
 import { Avatar, Button, RowMeta, RowTitle, toast } from "./ui";
 import { formatUnitAmount } from "@/lib/units";
 
