@@ -3,11 +3,12 @@
 import { Suspense, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { ArrowLeft, MessageSquare, Pin, PinOff, Search, Users } from "lucide-react";
+import { ArrowLeft, MessageSquare, Pin, PinOff, Search, Sparkles, Users } from "lucide-react";
 import { useApiData, useMe, useSync } from "@/lib/client";
 import { AppShell } from "@/components/shell";
-import { Card, EmptyState, Avatar, Button, IconButton, Input } from "@/components/ui";
+import { Card, Chip, EmptyState, Avatar, Button, IconButton, Input, SectionLabel } from "@/components/ui";
 import { ChatPane } from "@/components/chat";
+import { AiExpenseChatPane } from "@/components/ai-expense-chat";
 
 interface Conversation {
   kind: "group" | "dm";
@@ -19,6 +20,15 @@ interface Conversation {
   lastSender: string | null;
   lastId: number;
   unread: boolean;
+}
+
+interface AiChat {
+  groupId: number;
+  groupName: string;
+  title: string;
+  lastBody: string | null;
+  lastAt: string | null;
+  hasDraft: boolean;
 }
 
 const PIN_KEY = "splitwisest-pinned-chats";
@@ -51,17 +61,22 @@ function ChatPageInner() {
   const me = useMe();
   const router = useRouter();
   const params = useSearchParams();
-  const { data, error, reload } = useApiData<{ conversations: Conversation[] }>(
+  const { data, error, reload } = useApiData<{ conversations: Conversation[]; aiChats: AiChat[] }>(
     "/api/conversations", 0, { sync: false }
   );
   const conversations = data?.conversations ?? null;
+  const aiChats = data?.aiChats ?? null;
   const [query, setQuery] = useState("");
   const [pins, setPins] = useState<string[]>([]);
   const [refreshKey, setRefreshKey] = useState(0);
 
   const groupId = Number(params.get("g"));
   const dmId = Number(params.get("dm"));
+  const rawAiId = Number(params.get("ai"));
+  const aiId = Number.isInteger(rawAiId) && rawAiId > 0 ? rawAiId : null;
+  const aiChat = aiId === null ? null : aiChats?.find((chat) => chat.groupId === aiId) ?? null;
   const selectedKey =
+    aiId !== null ? `ai:${aiId}` :
     Number.isInteger(groupId) && groupId > 0 ? `group:${groupId}` :
     Number.isInteger(dmId) && dmId > 0 ? `dm:${dmId}` : null;
 
@@ -130,6 +145,43 @@ function ChatPageInner() {
 
   const listPane = (
     <div className={`flex min-h-0 flex-col lg:w-80 lg:shrink-0 lg:border-r lg:border-line ${selectedKey ? "hidden lg:flex" : "flex"}`}>
+      {aiChats && aiChats.length > 0 && (
+        <section aria-label="AI Chat" className="shrink-0 border-b border-line">
+          <div className="px-3 pb-0.5 pt-2"><SectionLabel>AI Chat</SectionLabel></div>
+          <ul>
+            {aiChats.map((chat) => {
+              const active = `ai:${chat.groupId}` === selectedKey;
+              return (
+                <li key={chat.groupId}>
+                  <button
+                    onClick={() => router.push(`/chat?ai=${chat.groupId}`, { scroll: false })}
+                    aria-current={active ? "true" : undefined}
+                    className={`flex min-h-[var(--row-h)] w-full items-center gap-2.5 px-3 py-1.5 text-left transition-colors ${
+                      active ? "bg-accent-soft" : "hover:bg-subtle"
+                    }`}
+                  >
+                    <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-accent text-on-accent">
+                      <Sparkles className="h-4.5 w-4.5" />
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <span className="flex items-baseline justify-between gap-2">
+                        <span className={`truncate text-row ${active ? "font-semibold" : "font-medium"}`}>{chat.title}</span>
+                        {chat.lastAt && <span className="shrink-0 text-meta text-ink-faint">{fmtRowTime(chat.lastAt)}</span>}
+                      </span>
+                      <span className="flex items-center gap-1.5">
+                        <span className="truncate text-body text-ink-faint">
+                          {chat.lastBody ?? "Private expense assistant"}
+                        </span>
+                        {chat.hasDraft && <Chip tone="accent" className="shrink-0">Preview</Chip>}
+                      </span>
+                    </span>
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+      )}
       <div className="border-b border-line px-3 py-1.5">
         <div className="relative">
           <Search className="pointer-events-none absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-faint" />
@@ -222,7 +274,30 @@ function ChatPageInner() {
 
   const detailPane = (
     <div className={`min-h-0 flex-1 flex-col ${selectedKey ? "flex" : "hidden lg:flex"}`}>
-      {selected ? (
+      {aiId !== null ? (
+        aiChat ? (
+          <AiExpenseChatPane
+            key={`ai:${aiId}`}
+            groupId={aiId}
+            groupName={aiChat.groupName}
+            onBack={() => router.replace("/chat", { scroll: false })}
+          />
+        ) : aiChats === null ? (
+          <div className="flex flex-1 items-center justify-center">
+            <div className="skeleton h-10 w-48" />
+          </div>
+        ) : (
+          <div className="flex flex-1 items-center justify-center p-8 text-center">
+            <div>
+              <Sparkles className="mx-auto h-8 w-8 text-ink-faint" />
+              <p className="mt-3 text-row font-medium text-ink-soft">AI Chat not available</p>
+              <p className="mt-1 text-body text-ink-faint">
+                This group does not have AI chat enabled, or you no longer have access.
+              </p>
+            </div>
+          </div>
+        )
+      ) : selected ? (
         <>
           <div className="flex items-center gap-2 border-b border-line py-1 pl-1 pr-2 lg:pl-3">
             <IconButton
