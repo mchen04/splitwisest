@@ -129,6 +129,40 @@ describe("router messages", () => {
     expect(messages.some((message) => message.content === "Ready.")).toBe(true);
   });
 
+  it("marks compacted intent as a non-authoritative input", () => {
+    const messages = buildRouterMessages({
+      context,
+      activeDraft: null,
+      history: [],
+      userText: "Why do I owe Ben?",
+      compactionSummary: {
+        schemaVersion: 1,
+        activeTopic: "debt_explanation",
+        lastCounterpartyUserId: 2,
+        openIntent: "why do I owe",
+        userNotes: ["ask about dinner"],
+      },
+    });
+    const text = (messages.at(-1)!.content as { type: string; text?: string }[])[0].text ?? "";
+    expect(text).toContain("<conversation_intent_summary>");
+    expect(text).toContain("&quot;activeTopic&quot;:&quot;debt_explanation&quot;");
+    expect(text).not.toContain("<canonical_ledger_evidence>");
+    expect(text).not.toContain("/groups/");
+  });
+
+  it("omits memory and ledger blocks when there is nothing to add", () => {
+    const messages = buildRouterMessages({ context, activeDraft: null, history: [], userText: "Hi" });
+    const text = (messages.at(-1)!.content as { type: string; text?: string }[])[0].text ?? "";
+    expect(text).not.toContain("<conversation_intent_summary>");
+    expect(text).not.toContain("<canonical_ledger_evidence>");
+  });
+
+  it("tells the model that memory is not authority and balances are app-rendered", () => {
+    expect(SYSTEM_PROMPT).toContain("never factual authority");
+    expect(SYSTEM_PROMPT).toContain("Never reuse balances from memory");
+    expect(SYSTEM_PROMPT).toContain("renders every balance explanation");
+  });
+
   it("escapes instruction-like text so user data stays inside its tag", () => {
     const messages = buildRouterMessages({
       context,

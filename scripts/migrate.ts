@@ -1163,6 +1163,22 @@ async function main() {
   await sql`CREATE INDEX IF NOT EXISTS ai_chat_drafts_conversation_idx
     ON ai_chat_drafts (conversation_id, id)`;
   await markMigration("20261205_ai_expense_chat");
+  await sql`ALTER TABLE ai_chat_messages ADD COLUMN IF NOT EXISTS evidence_links JSONB`;
+  await sql`CREATE TABLE IF NOT EXISTS ai_chat_compactions (
+    id BIGSERIAL PRIMARY KEY,
+    conversation_id BIGINT NOT NULL REFERENCES ai_chat_conversations(id) ON DELETE CASCADE,
+    version INT NOT NULL CHECK (version > 0),
+    through_message_id BIGINT NOT NULL REFERENCES ai_chat_messages(id) ON DELETE CASCADE,
+    summary_json JSONB NOT NULL,
+    summary_chars INT NOT NULL CHECK (summary_chars >= 0 AND summary_chars <= 4000),
+    source_message_count INT NOT NULL CHECK (source_message_count > 0),
+    source_chars INT NOT NULL CHECK (source_chars >= 0),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (conversation_id, version)
+  )`;
+  await sql`CREATE INDEX IF NOT EXISTS ai_chat_compactions_conv_latest_idx
+    ON ai_chat_compactions (conversation_id, version DESC)`;
+  await markMigration("20261205_ai_chat_compaction");
   await markMigration("20260929_group_balances");
   await markMigration("20260929_group_balances_parent_check");
   await markMigration("20260929_group_balances_immutable_allocations");

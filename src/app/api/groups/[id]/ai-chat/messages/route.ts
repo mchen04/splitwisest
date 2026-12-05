@@ -3,10 +3,22 @@ import { ApiError, badRequest, handler } from "@/lib/api";
 import { requireUser } from "@/lib/auth";
 import { parseGroupId } from "@/lib/groups";
 import { attachmentBytesMatchMime, safeAttachmentFilename } from "@/lib/attachments";
-import { buildRouterMessages, MAX_USER_MESSAGE_CHARS } from "@/lib/ai-expense-prompt";
-import { callRouter, RouterError } from "@/lib/ai-router";
+import {
+  buildRouterMessages,
+  MAX_HISTORY_MESSAGES,
+  MAX_USER_MESSAGE_CHARS,
+} from "@/lib/ai-expense-prompt";
+import { callRouter, RouterError, type RouterMeta } from "@/lib/ai-router";
 import { clarificationReply, parseModelOutput, type ParsedModelOutput } from "@/lib/ai-expense-draft";
 import { DomainError } from "@/lib/errors";
+import {
+  classifyDebtIntent,
+  computeCanonicalDebtExplanation,
+  formatCanonicalDebtExplanation,
+  resolveDebtContext,
+  type DebtEvidenceLink,
+} from "@/lib/ai-debt-explanation";
+import { compactionConfig, maybeCompactConversation } from "@/lib/ai-chat-compaction";
 import {
   appendMessage,
   cancelActiveDraft,
@@ -15,7 +27,7 @@ import {
   loadActiveDraft,
   loadAiChatContext,
   loadConversationMessages,
-  loadRouterHistory,
+  loadRouterWindow,
   parseDraftInput,
   requireAiChatGroup,
   saveActiveDraft,
@@ -112,18 +124,133 @@ export const POST = handler(async (req: NextRequest, { params }: Ctx) => {
 
   const context = await loadAiChatContext(groupId, user.id, group.name, group.currency);
   const categoryIds = new Set(context.categories.map((category) => category.id));
+  const config = compactionConfig();
+  const compaction = await maybeCompactConversation({
+    conversationId,
+    currentUserMessageId: userMessageId,
+    viewerId: user.id,
+    groupName: group.name,
+    members: context.members,
+  });
+  const throughMessageId = compaction.latest?.throughMessageId ?? null;
+  const history = await loadRouterWindow(
+    conversationId,
+    throughMessageId,
+    userMessageId,
+    compaction.latest ? config.recentWindow : MAX_HISTORY_MESSAGES
+  );
+  const summary = compaction.latest?.summary ?? null;
+
+  async function complete(args: {
+    body: string;
+    links?: DebtEvidenceLink[];
+    routerMeta?: RouterMeta | null;
+    status?: "complete" | "error";
+    promptChars: number;
+    historyMessagesSent: number;
+  }) {
+    await appendMessage({
+      conversationId,
+      role: "assistant",
+      body: args.body,
+      status: args.status,
+      routerMeta: args.routerMeta ?? undefined,
+      evidenceLinks: args.links ?? [],
+    });
+    const page = await loadConversationMessages(conversationId, groupId, user.id, 50);
+    return NextResponse.json({
+      messages: page.messages,
+      activeDraft: await loadActiveDraft(conversationId, user.id),
+      route: args.routerMeta ?? null,
+      hasMore: page.hasMore,
+      compaction: {
+        version: compaction.latest?.version ?? null,
+        throughMessageId,
+        compactedThisTurn: compaction.compactedThisTurn,
+        overheadMs: compaction.overheadMs,
+        promptChars: args.promptChars,
+        historyMessagesSent: args.historyMessagesSent,
+      },
+    });
+  }
+
+  const recentUserBodies = [...history]
+    .reverse()
+    .filter((message) => message.role === "user")
+    .map((message) => message.body);
+  const { lastTopic, lastCounterpartyUserId } = resolveDebtContext({
+    userBodies: recentUserBodies,
+    members: context.members,
+    viewerId: user.id,
+    fallbackTopic: summary?.activeTopic ?? null,
+    fallbackCounterpartyUserId: summary?.lastCounterpartyUserId ?? null,
+  });
+  const intent = classifyDebtIntent({
+    text,
+    viewerId: user.id,
+    groupName: group.name,
+    members: context.members,
+    lastTopic,
+    lastCounterpartyUserId,
+    hasReceiptImages: receipts.length > 0,
+  });
+
+  if (intent.kind === "cross_group_denied") {
+    return complete({
+      body: `AI chat only reads ${group.name}. I can't explain balances from other groups here.`,
+      promptChars: 0,
+      historyMessagesSent: 0,
+    });
+  }
+
+  if (intent.kind === "ambiguous_scope") {
+    return complete({
+      body: `AI chat only reads ${group.name}. Did you mean a "${intent.hint}" expense in ${group.name}, or another group? If it's in ${group.name}, ask again with "${group.name}" (for example, "Why do I owe <name> in ${group.name}?"); I can't check balances outside ${group.name}.`,
+      promptChars: 0,
+      historyMessagesSent: 0,
+    });
+  }
+
+  if (intent.kind === "debt_query") {
+    if (intent.targetUserId === null) {
+      const ids = intent.ambiguousMemberIds.length > 0
+        ? intent.ambiguousMemberIds
+        : context.members.filter((member) => member.id !== user.id).map((member) => member.id);
+      const names = ids.map((id) => context.members.find((member) => member.id === id)?.displayName ?? `Member ${id}`);
+      const body = intent.ambiguousMemberIds.length > 0
+        ? `Which member do you mean: ${names.join(", ")}?`
+        : `Who do you mean? I can explain your balance with any member of ${group.name}: ${names.join(", ")}.`;
+      return complete({ body, promptChars: 0, historyMessagesSent: 0 });
+    }
+    const explanation = await computeCanonicalDebtExplanation({
+      groupId,
+      groupName: group.name,
+      currency: group.currency,
+      viewerId: user.id,
+      counterpartyId: intent.targetUserId,
+    });
+    return complete({
+      body: formatCanonicalDebtExplanation(explanation),
+      links: explanation.links,
+      routerMeta: null,
+      promptChars: 0,
+      historyMessagesSent: 0,
+    });
+  }
+
   const activeDraft = await loadActiveDraft(conversationId, user.id);
-  const history = await loadRouterHistory(conversationId);
   const routerMessages = buildRouterMessages({
     context,
     activeDraft: activeDraft?.fields ?? null,
-    history: history.slice(0, -1),
+    history,
     userText: text,
+    compactionSummary: summary,
     receiptNotes: receipts.map(
       (receipt) => `${receipt.filename} (${receipt.mime}, ${receipt.data.length} bytes) is an attached receipt image.`
     ),
     images: receipts.map((receipt) => ({ mime: receipt.mime, base64: receipt.data.toString("base64") })),
   });
+  const promptChars = JSON.stringify(routerMessages).length;
 
   let routed;
   try {
@@ -131,14 +258,11 @@ export const POST = handler(async (req: NextRequest, { params }: Ctx) => {
   } catch (error) {
     if (error instanceof RouterError) {
       await requireAiChatGroup(groupId, user.id);
-      await appendMessage({ conversationId, role: "assistant", body: error.message, status: "error" });
-      const page = await loadConversationMessages(conversationId, 50);
-      return NextResponse.json({
-        messages: page.messages,
-        activeDraft: await loadActiveDraft(conversationId, user.id),
-        route: null,
-        hasMore: page.hasMore,
-        error: error.message,
+      return complete({
+        body: error.message,
+        status: "error",
+        promptChars,
+        historyMessagesSent: history.length,
       });
     }
     throw error;
@@ -164,12 +288,10 @@ export const POST = handler(async (req: NextRequest, { params }: Ctx) => {
     await cancelActiveDraft(conversationId, user.id);
   }
 
-  await appendMessage({ conversationId, role: "assistant", body, routerMeta: routed.meta });
-  const page = await loadConversationMessages(conversationId, 50);
-  return NextResponse.json({
-    messages: page.messages,
-    activeDraft: await loadActiveDraft(conversationId, user.id),
-    route: routed.meta,
-    hasMore: page.hasMore,
+  return complete({
+    body,
+    routerMeta: routed.meta,
+    promptChars,
+    historyMessagesSent: history.length,
   });
 });

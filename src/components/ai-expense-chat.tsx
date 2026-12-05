@@ -1,7 +1,8 @@
 "use client";
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ArrowLeft, Check, ImagePlus, SendHorizonal, Sparkles, X } from "lucide-react";
+import Link from "next/link";
+import { ArrowLeft, Check, ImagePlus, Link2, SendHorizonal, Sparkles, X } from "lucide-react";
 import { api, apiCached, ApiClientError, amountInputToCents, CURRENCIES, useApiData } from "@/lib/client";
 import {
   STALE_PREVIEW_MESSAGE,
@@ -40,6 +41,7 @@ interface AiMessage {
   status: "complete" | "error";
   createdAt: string;
   attachments: AiAttachment[];
+  links: { kind: string; label: string; href: string; recordId: number | null }[];
 }
 
 interface AiDraftPayload {
@@ -124,6 +126,8 @@ export function AiExpenseChatPane({
   const path = `/api/groups/${groupId}/ai-chat`;
   const { data, error, reloadFresh } = useApiData<AiChatData>(path, 0, { sync: false });
   const [messages, setMessages] = useState<AiMessage[] | null>(null);
+  const [hasMore, setHasMore] = useState(false);
+  const [loadingEarlier, setLoadingEarlier] = useState(false);
   const [activeDraft, setActiveDraft] = useState<AiDraftPayload | null>(null);
   const [fields, setFields] = useState<AiDraftInput | null>(null);
   const [preview, setPreview] = useState<AiDraftPreview | null>(null);
@@ -170,6 +174,8 @@ export function AiExpenseChatPane({
   const fileInput = useRef<HTMLInputElement>(null);
   const scroller = useRef<HTMLDivElement>(null);
   const filesRef = useRef<PickedFile[]>([]);
+  const skipAutoScroll = useRef(false);
+  const scrollAnchor = useRef<number | null>(null);
 
   const members = data?.members ?? [];
 
@@ -177,6 +183,7 @@ export function AiExpenseChatPane({
     if (!data || lastData.current === data) return;
     lastData.current = data;
     setMessages(data.messages);
+    setHasMore(data.hasMore);
   }, [data]);
 
   useLayoutEffect(() => {
@@ -195,7 +202,19 @@ export function AiExpenseChatPane({
 
   useEffect(() => {
     if (messages === null) return;
+    if (skipAutoScroll.current) {
+      skipAutoScroll.current = false;
+      return;
+    }
     scroller.current?.scrollTo({ top: scroller.current.scrollHeight });
+  }, [messages]);
+
+  useLayoutEffect(() => {
+    if (scrollAnchor.current === null) return;
+    const element = scroller.current;
+    if (!element) return;
+    element.scrollTop += element.scrollHeight - scrollAnchor.current;
+    scrollAnchor.current = null;
   }, [messages]);
 
   useEffect(() => {
@@ -326,11 +345,12 @@ export function AiExpenseChatPane({
       const form = new FormData();
       form.append("body", body);
       for (const picked of files) form.append("files", picked.file, picked.file.name);
-      const response = await api<{ messages: AiMessage[]; activeDraft: AiDraftPayload | null; error?: string }>(
+      const response = await api<{ messages: AiMessage[]; activeDraft: AiDraftPayload | null; error?: string; hasMore: boolean }>(
         `/api/groups/${groupId}/ai-chat/messages`,
         { form }
       );
       setMessages(response.messages);
+      setHasMore(response.hasMore);
       applyDraft(response.activeDraft);
       setText("");
       for (const picked of files) URL.revokeObjectURL(picked.previewUrl);
@@ -340,6 +360,30 @@ export function AiExpenseChatPane({
       setSendError(err instanceof ApiClientError ? err.message : null);
     } finally {
       setSending(false);
+    }
+  }
+
+  async function loadEarlier() {
+    const oldest = messages?.[0]?.id;
+    if (!oldest || loadingEarlier) return;
+    setLoadingEarlier(true);
+    try {
+      scrollAnchor.current = scroller.current?.scrollHeight ?? null;
+      skipAutoScroll.current = true;
+      const older = await api<{ messages: AiMessage[]; hasMore: boolean }>(
+        `/api/groups/${groupId}/ai-chat?before=${oldest}`
+      );
+      setMessages((current) => {
+        const existing = new Set((current ?? []).map((message) => message.id));
+        return [...older.messages.filter((message) => !existing.has(message.id)), ...(current ?? [])];
+      });
+      setHasMore(older.hasMore);
+    } catch (err) {
+      skipAutoScroll.current = false;
+      scrollAnchor.current = null;
+      setNotice(err instanceof ApiClientError ? err.message : "Could not load earlier messages.");
+    } finally {
+      setLoadingEarlier(false);
     }
   }
 
@@ -468,6 +512,13 @@ export function AiExpenseChatPane({
     <div className="flex min-h-0 flex-1 flex-col">
       <Header groupName={groupName} onBack={onBack} />
       <div ref={scroller} className="min-h-0 flex-1 space-y-3 overflow-x-hidden overflow-y-auto px-3 py-3 sm:px-4">
+        {hasMore && (
+          <div className="flex justify-center">
+            <Button type="button" size="sm" variant="secondary" busy={loadingEarlier} onClick={() => void loadEarlier()}>
+              Load earlier messages
+            </Button>
+          </div>
+        )}
         {messages === null ? (
           <div className="space-y-3" role="status">
             <span className="sr-only">Loading messages…</span>
@@ -479,6 +530,9 @@ export function AiExpenseChatPane({
             <p className="mt-2 text-row font-medium">Describe an expense or attach a receipt</p>
             <p className="mt-1 text-body text-ink-faint">
               Try &ldquo;Dinner was $62.40, Ada paid, split between the four of us&rdquo; and review the preview before anything is recorded.
+            </p>
+            <p className="mt-1 text-body text-ink-faint">
+              You can also ask why you owe someone in this group.
             </p>
           </div>
         ) : (
@@ -514,6 +568,22 @@ export function AiExpenseChatPane({
                         />
                       </a>
                     ))}
+                  </div>
+                )}
+                {(message.links ?? []).length > 0 && (
+                  <div className={`mt-1 flex flex-wrap gap-1.5 ${message.role === "user" ? "justify-end" : ""}`}>
+                    {(message.links ?? [])
+                      .filter((link) => link.href.startsWith(`/groups/${groupId}`))
+                      .map((link) => (
+                        <Link
+                          key={`${link.kind}:${link.href}:${link.label}`}
+                          href={link.href}
+                          className="inline-flex min-w-0 max-w-full items-center gap-1 rounded-full border border-line bg-card px-2.5 py-1 text-meta text-ink-soft transition-colors hover:bg-subtle hover:text-ink"
+                        >
+                          <Link2 className="h-3.5 w-3.5 shrink-0" aria-hidden />
+                          <span className="truncate">{link.label}</span>
+                        </Link>
+                      ))}
                   </div>
                 )}
                 <p className="mt-0.5 text-meta text-ink-faint">{timeText(message.createdAt)}</p>

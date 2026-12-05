@@ -164,6 +164,39 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
     setExpenseLimit(50);
   }, [filters]);
 
+  const openGroupBalance = useCallback(async (id: number) => {
+    try {
+      const result = await api<{ balance: ExistingGroupBalance & { groupId: number } }>(`/api/group-balances/${id}`);
+      if (result.balance.groupId !== groupId) {
+        toast("Group balance not found", { tone: "error" });
+        return;
+      }
+      setEditingGroupBalance(result.balance);
+      setGroupBalanceOpen(true);
+    } catch (e) {
+      if (e instanceof ApiClientError && e.status === 404) {
+        setExtraGroupBalancePage(null);
+        reloadGroupBalancesFresh();
+        refreshBalancePreview();
+      }
+      toast(e instanceof ApiClientError ? e.message : "Could not open group balance", { tone: "error" });
+    }
+  }, [groupId, refreshBalancePreview, reloadGroupBalancesFresh]);
+
+  const openPayment = useCallback(async (id: number) => {
+    try {
+      const result = await api<{ settlements: Settlement[] }>(`/api/groups/${groupId}/settlements?id=${id}`);
+      const settlement = result.settlements[0];
+      if (!settlement) {
+        toast("Payment not found", { tone: "error" });
+        return;
+      }
+      setEditingSettlement(settlement);
+    } catch {
+      toast("Payment not found", { tone: "error" });
+    }
+  }, [groupId]);
+
   const applyQuery = useCallback((searchParams: URLSearchParams) => {
     if (searchParams.get("add") === "1") {
       // Deep links may request the add-expense modal.
@@ -192,10 +225,22 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
       setSettleStart({ payerId: payer, recipientId: recipient });
       setSettleOpen(true);
     }
-    if (searchParams.get("add") === "1" || t || expenseId > 0 || partial) {
+    const paymentId = Number(searchParams.get("payment"));
+    const hasPayment = Number.isSafeInteger(paymentId) && paymentId > 0;
+    if (hasPayment) {
+      setTab("balances");
+      void openPayment(paymentId);
+    }
+    const adjustmentId = Number(searchParams.get("adjustment"));
+    const hasAdjustment = Number.isSafeInteger(adjustmentId) && adjustmentId > 0;
+    if (hasAdjustment) {
+      setTab("balances");
+      void openGroupBalance(adjustmentId);
+    }
+    if (searchParams.get("add") === "1" || t || expenseId > 0 || partial || hasPayment || hasAdjustment) {
       window.history.replaceState(null, "", window.location.pathname);
     }
-  }, []);
+  }, [openGroupBalance, openPayment]);
 
   const openEdit = useCallback(async (expenseId: number) => {
     try {
@@ -218,20 +263,6 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
     const expenseId = draft?.mode === "edit" && draft.groupId === groupId ? draft.expenseId : undefined;
     if (expenseId) requestAnimationFrame(() => void openEdit(expenseId));
   }, [me, detail, groupId, openEdit]);
-
-  async function openGroupBalance(id: number) {
-    try {
-      const result = await api<{ balance: ExistingGroupBalance }>(`/api/group-balances/${id}`);
-      setEditingGroupBalance(result.balance);
-      setGroupBalanceOpen(true);
-    } catch (e) {
-      if (e instanceof ApiClientError && e.status === 404) {
-        reloadGroupBalanceList();
-        refreshBalancePreview();
-      }
-      toast(e instanceof ApiClientError ? e.message : "Could not open group balance", { tone: "error" });
-    }
-  }
 
   async function loadMoreGroupBalances() {
     const firstPage = groupBalancesData;

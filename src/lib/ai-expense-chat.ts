@@ -13,6 +13,7 @@ import {
   type AiDraftPreview,
 } from "./ai-expense-draft";
 import type { AiChatGroupContext } from "./ai-expense-prompt";
+import type { DebtEvidenceLink } from "./ai-debt-explanation";
 
 export interface AiChatAccessRow {
   id: number | string;
@@ -50,6 +51,7 @@ export interface AiChatMessage {
   status: "complete" | "error";
   createdAt: string;
   attachments: AiChatAttachment[];
+  links: DebtEvidenceLink[];
 }
 
 export interface AiChatDraftRow {
@@ -187,13 +189,18 @@ export async function ensureConversation(groupId: number, userId: number): Promi
   return Number(rows[0].id);
 }
 
+export const WITHHELD_DEBT_BODY =
+  "Earlier balance explanation hidden because one or more referenced records are no longer accessible. Ask again for the current balance.";
+
 export async function loadConversationMessages(
   conversationId: number,
+  groupId: number,
+  viewerId: number,
   limit = 50,
   beforeId: number | null = null
 ): Promise<{ messages: AiChatMessage[]; hasMore: boolean }> {
   const rows = await sql`
-    SELECT m.id, m.role, m.body, m.status, m.created_at,
+    SELECT m.id, m.role, m.body, m.status, m.created_at, COALESCE(m.evidence_links, '[]'::jsonb) AS evidence_links,
       COALESCE((
         SELECT jsonb_agg(jsonb_build_object('id', a.id, 'filename', a.filename, 'mime', a.mime, 'sizeBytes', a.size_bytes) ORDER BY a.id)
         FROM ai_chat_attachments a
@@ -206,28 +213,104 @@ export async function loadConversationMessages(
     LIMIT ${limit + 1}`;
   const hasMore = rows.length > limit;
   const page = hasMore ? rows.slice(0, limit) : rows;
-  return {
-    messages: page.reverse().map((row) => ({
+  const messages: AiChatMessage[] = page.reverse().map((row) => {
+    const links = Array.isArray(row.evidence_links) ? row.evidence_links as DebtEvidenceLink[] : [];
+    return {
       id: Number(row.id),
       role: row.role as "user" | "assistant",
       body: row.body as string,
       status: row.status as "complete" | "error",
       createdAt: row.created_at as string,
+      links: links
+        .filter((link) => link && typeof link.href === "string" && link.href.startsWith(`/groups/${groupId}`))
+        .map((link) => ({
+          kind: link.kind,
+          label: String(link.label ?? ""),
+          href: link.href,
+          recordId: link.recordId === null || link.recordId === undefined ? null : Number(link.recordId),
+        })),
       attachments: ((row.attachments ?? []) as { id: number; filename: string; mime: string; sizeBytes: number }[]).map((attachment) => ({
         id: Number(attachment.id),
         filename: attachment.filename,
         mime: attachment.mime,
         sizeBytes: Number(attachment.sizeBytes),
       })),
-    })),
-    hasMore,
+    };
+  });
+  const recordIds = (kind: DebtEvidenceLink["kind"]) => [...new Set(messages.flatMap((message) =>
+    message.role !== "assistant"
+      ? []
+      : message.links
+        .filter((link) => link.kind === kind && link.recordId !== null)
+        .map((link) => Number(link.recordId))
+  ))];
+  const expenseIds = recordIds("expense");
+  const settlementIds = recordIds("repayment");
+  const obligationIds = recordIds("adjustment");
+  const liveExpenseIds = expenseIds.length > 0
+    ? new Set((await sql`
+        SELECT id FROM expenses
+        WHERE id = ANY(${expenseIds}::bigint[]) AND group_id = ${groupId} AND unit_id IS NULL
+          AND EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = expenses.group_id AND gm.user_id = ${viewerId})`
+      ).map((row) => Number(row.id)))
+    : new Set<number>();
+  const liveSettlementIds = settlementIds.length > 0
+    ? new Set((await sql`
+        SELECT id FROM settlements
+        WHERE id = ANY(${settlementIds}::bigint[]) AND group_id = ${groupId} AND unit_id IS NULL
+          AND EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = settlements.group_id AND gm.user_id = ${viewerId})`
+      ).map((row) => Number(row.id)))
+    : new Set<number>();
+  const liveObligationIds = obligationIds.length > 0
+    ? new Set((await sql`
+        SELECT id FROM group_obligations
+        WHERE id = ANY(${obligationIds}::bigint[]) AND group_id = ${groupId}
+          AND EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = group_obligations.group_id AND gm.user_id = ${viewerId})`
+      ).map((row) => Number(row.id)))
+    : new Set<number>();
+  const accessible = (link: DebtEvidenceLink): boolean => {
+    if (link.kind === "balances") return true;
+    if (link.recordId === null) return false;
+    if (link.kind === "expense") return liveExpenseIds.has(Number(link.recordId));
+    if (link.kind === "repayment") return liveSettlementIds.has(Number(link.recordId));
+    if (link.kind === "adjustment") return liveObligationIds.has(Number(link.recordId));
+    return false;
   };
+  for (const message of messages) {
+    if (message.role !== "assistant") continue;
+    const lost = message.links.some((link) => link.kind !== "balances" && !accessible(link));
+    if (lost) {
+      message.body = WITHHELD_DEBT_BODY;
+      message.links = message.links.filter((link) => link.kind === "balances");
+    } else {
+      message.links = message.links.filter(accessible);
+    }
+  }
+  return { messages, hasMore };
+}
+
+export async function loadRouterWindow(
+  conversationId: number,
+  afterMessageId: number | null,
+  currentUserMessageId: number,
+  limit: number
+): Promise<{ role: "user" | "assistant"; body: string }[]> {
+  const after = afterMessageId ?? 0;
+  const rows = await sql`
+    SELECT role, body FROM ai_chat_messages
+    WHERE conversation_id = ${conversationId} AND status = 'complete'
+      AND id > ${after} AND id < ${currentUserMessageId}
+      AND NOT (role = 'assistant' AND evidence_links IS NOT NULL AND jsonb_array_length(evidence_links) > 0)
+    ORDER BY id DESC
+    LIMIT ${limit}`;
+  return rows.reverse().map((row) => ({ role: row.role as "user" | "assistant", body: row.body as string }));
 }
 
 export async function loadRouterHistory(conversationId: number): Promise<{ role: "user" | "assistant"; body: string }[]> {
   const rows = await sql`
     SELECT role, body FROM ai_chat_messages
     WHERE conversation_id = ${conversationId} AND status = 'complete'
+      AND NOT (role = 'assistant' AND evidence_links IS NOT NULL AND jsonb_array_length(evidence_links) > 0)
     ORDER BY id DESC
     LIMIT 16`;
   return rows.reverse().map((row) => ({ role: row.role as "user" | "assistant", body: row.body as string }));
@@ -239,12 +322,16 @@ export async function appendMessage(args: {
   body: string;
   status?: "complete" | "error";
   routerMeta?: unknown;
+  evidenceLinks?: DebtEvidenceLink[];
 }): Promise<number> {
   const status = args.status ?? "complete";
   const meta = args.routerMeta === undefined ? null : JSON.stringify(args.routerMeta);
+  const links = args.evidenceLinks === undefined || args.evidenceLinks.length === 0
+    ? null
+    : JSON.stringify(args.evidenceLinks);
   const rows = await sql`
-    INSERT INTO ai_chat_messages (conversation_id, role, body, status, router_meta)
-    VALUES (${args.conversationId}, ${args.role}, ${args.body}, ${status}, ${meta}::jsonb)
+    INSERT INTO ai_chat_messages (conversation_id, role, body, status, router_meta, evidence_links)
+    VALUES (${args.conversationId}, ${args.role}, ${args.body}, ${status}, ${meta}::jsonb, ${links}::jsonb)
     RETURNING id`;
   return Number(rows[0].id);
 }
