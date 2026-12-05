@@ -3,7 +3,15 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, Check, ImagePlus, SendHorizonal, Sparkles, X } from "lucide-react";
 import { api, apiCached, ApiClientError, amountInputToCents, CURRENCIES, useApiData } from "@/lib/client";
-import { buildDraftPreview, type AiDraftInput, type AiDraftItem, type AiDraftPreview } from "@/lib/ai-expense-draft";
+import {
+  STALE_PREVIEW_MESSAGE,
+  buildDraftPreview,
+  draftContentEquals,
+  type AiDraftInput,
+  type AiDraftItem,
+  type AiDraftPreview,
+} from "@/lib/ai-expense-draft";
+import { DraftSaveCoordinator } from "@/lib/ai-draft-save";
 import { ActionError, Button, Card, Chip, IconButton, Input, LoadError, Money, Select, toast } from "./ui";
 
 interface AiMember {
@@ -39,6 +47,7 @@ interface AiDraftPayload {
   state: "draft" | "confirmed" | "cancelled";
   fields: AiDraftInput | null;
   preview: AiDraftPreview | null;
+  revision: string;
   confirmedExpenseId: number | null;
   createdAt: string;
   updatedAt: string;
@@ -127,9 +136,37 @@ export function AiExpenseChatPane({
   const [confirming, setConfirming] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [draftSaver] = useState(() => new DraftSaveCoordinator<AiDraftInput, AiDraftPayload>({
+    save: async ({ draftId, revision, fields: next }) => {
+      const response = await api<{ activeDraft: AiDraftPayload }>(`/api/groups/${groupId}/ai-chat/draft`, {
+        method: "PATCH",
+        body: { draftId, draft: next, expectedRevision: revision },
+      });
+      return response.activeDraft;
+    },
+    idOf: (payload) => payload.id,
+    revisionOf: (payload) => payload.revision,
+    fieldsOf: (payload) => payload.fields,
+    equals: draftContentEquals,
+    isConflict: (error) => error instanceof ApiClientError && error.status === 409,
+    onConflict: async () => {
+      setDraftError(null);
+      setConfirmError(null);
+      setNotice(STALE_PREVIEW_MESSAGE);
+      await reloadFresh();
+    },
+    onError: (error) => {
+      setDraftError(error instanceof ApiClientError ? error.message : "Could not save these changes yet.");
+    },
+    onSaved: (payload) => {
+      setActiveDraft(payload);
+      setPreview(payload.preview);
+      setDraftError(null);
+    },
+  }));
   const lastData = useRef<AiChatData | null>(null);
   const appliedDraftKey = useRef<string | null>(null);
-  const confirmIds = useRef(new Map<number, string>());
+  const confirmIds = useRef(new Map<string, string>());
   const fileInput = useRef<HTMLInputElement>(null);
   const scroller = useRef<HTMLDivElement>(null);
   const filesRef = useRef<PickedFile[]>([]);
@@ -147,13 +184,14 @@ export function AiExpenseChatPane({
     const key = draftServerKey(data.activeDraft);
     if (key === appliedDraftKey.current) return;
     appliedDraftKey.current = key;
+    draftSaver.setCurrent(data.activeDraft);
     setActiveDraft(data.activeDraft);
     setFields(draftFromResponse(data.activeDraft));
     setPreview(data.activeDraft?.preview ?? null);
     setDraftError(null);
     setConfirmError(null);
     setAmountDrafts({});
-  }, [data]);
+  }, [data, draftSaver]);
 
   useEffect(() => {
     if (messages === null) return;
@@ -201,6 +239,7 @@ export function AiExpenseChatPane({
   }
 
   function applyDraft(draft: AiDraftPayload | null) {
+    draftSaver.setCurrent(draft);
     setActiveDraft(draft);
     const next = draftFromResponse(draft);
     setFields(next);
@@ -245,19 +284,8 @@ export function AiExpenseChatPane({
     void persistDraft(next);
   }
 
-  async function persistDraft(next: AiDraftInput | null) {
-    if (!activeDraft || !next) return;
-    try {
-      const response = await api<{ activeDraft: AiDraftPayload }>(`/api/groups/${groupId}/ai-chat/draft`, {
-        method: "PATCH",
-        body: { draftId: activeDraft.id, draft: next },
-      });
-      setActiveDraft(response.activeDraft);
-      setPreview(response.activeDraft.preview);
-      setDraftError(null);
-    } catch (err) {
-      setDraftError(err instanceof ApiClientError ? err.message : "Could not save these changes yet.");
-    }
+  function persistDraft(next: AiDraftInput | null): Promise<AiDraftPayload | null> {
+    return draftSaver.save(next);
   }
 
   function pickFiles(list: FileList | null) {
@@ -327,11 +355,12 @@ export function AiExpenseChatPane({
     }
   }
 
-  function requestIdFor(draftId: number): string {
-    const existing = confirmIds.current.get(draftId);
+  function requestIdFor(draftId: number, revision: string): string {
+    const key = `${draftId}:${revision}`;
+    const existing = confirmIds.current.get(key);
     if (existing) return existing;
     const created = newId();
-    confirmIds.current.set(draftId, created);
+    confirmIds.current.set(key, created);
     return created;
   }
 
@@ -340,13 +369,15 @@ export function AiExpenseChatPane({
     setConfirming(true);
     setConfirmError(null);
     try {
+      const saved = await draftSaver.save(fields);
+      if (!saved) return;
       const response = await api<{ ok: true; expenseId: number | null; idempotent: boolean }>(
         `/api/groups/${groupId}/ai-chat/draft/confirm`,
         {
           body: {
-            draftId: activeDraft.id,
-            confirmRequestId: requestIdFor(activeDraft.id),
-            draft: fields,
+            draftId: saved.id,
+            confirmRequestId: requestIdFor(saved.id, saved.revision),
+            revision: saved.revision,
           },
         }
       );
@@ -357,7 +388,13 @@ export function AiExpenseChatPane({
       });
       await refreshMessages();
     } catch (err) {
-      setConfirmError(err instanceof ApiClientError ? err.message : "Could not record this expense.");
+      if (err instanceof ApiClientError && err.status === 409) {
+        setConfirmError(null);
+        setNotice(STALE_PREVIEW_MESSAGE);
+        await reloadFresh();
+      } else {
+        setConfirmError(err instanceof ApiClientError ? err.message : "Could not record this expense.");
+      }
     } finally {
       setConfirming(false);
     }

@@ -373,3 +373,20 @@ export function parseModelOutput(raw: string): ParsedModelOutput {
 export function clarificationReply(reason: string): string {
   return `I need to confirm the exact numbers before this can be recorded: ${reason}. Could you recheck the total, who paid, and who shares it?`;
 }
+
+function canonicalize(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalize);
+  if (value && typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>)
+      .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
+      .map(([key, entry]) => [key, canonicalize(entry)]);
+    return Object.fromEntries(entries);
+  }
+  return value;
+}
+
+export const STALE_PREVIEW_MESSAGE = "This preview changed in another tab. Review the latest preview before recording.";
+
+export function draftContentEquals(left: unknown, right: unknown): boolean {
+  return JSON.stringify(canonicalize(left)) === JSON.stringify(canonicalize(right));
+}

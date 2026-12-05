@@ -27,9 +27,11 @@ import {
   cancelDraft,
   confirmDraft,
   interpretConfirmResult,
+  loadActiveDraft,
   loadAiChatContext,
   parseDraftInput,
   requireAiChatGroup,
+  updateDraft,
 } from "../ai-expense-chat";
 import type { AiDraftInput } from "../ai-expense-draft";
 
@@ -150,11 +152,19 @@ describe("category validation", () => {
   });
 });
 
-describe("once-only confirm", () => {
-  it("records a draft once and reports the new expense", async () => {
+describe("revision-guarded confirm", () => {
+  const requestId = "2f5c4c62-6a3f-4c2a-9d1f-3c0a1a2b3c4d";
+
+  it("confirms the current revision once and reports the new expense", async () => {
     const recorded = installTransaction([
       [],
-      [{ prior_state: "draft", new_expense_id: "55", existing_expense_id: null }],
+      [{
+        prior_state: "draft",
+        revision_matches: true,
+        existing_request_id: null,
+        new_expense_id: "55",
+        existing_expense_id: null,
+      }],
     ]);
     const outcome = await confirmDraft({
       groupId: 7,
@@ -162,51 +172,209 @@ describe("once-only confirm", () => {
       user: { id: 1, displayName: "Ada" },
       conversationId: 4,
       draftId: 9,
-      confirmRequestId: "2f5c4c62-6a3f-4c2a-9d1f-3c0a1a2b3c4d",
+      confirmRequestId: requestId,
+      revision: "rev-1",
       draft: baseDraft(),
     });
     expect(outcome).toEqual({ ok: true, expenseId: 55, idempotent: false });
     const statement = recorded.join("\n");
     expect(statement).toContain("FOR UPDATE OF d");
-    expect(statement).toContain("WHERE t.state = 'draft'");
+    expect(statement).toContain("md5(d.draft_json::text)");
+    expect(statement).toContain("WHERE t.state = 'draft' AND t.revision_matches");
     expect(statement).toContain("confirmed_expense_id = ne.id");
     expect(statement).toContain("INSERT INTO expense_shares");
   });
 
-  it("returns the same expense on a double confirm and on a retry", async () => {
-    installTransaction([[], [{ prior_state: "confirmed", new_expense_id: null, existing_expense_id: "55" }]]);
+  it("rejects a stale revision while the draft is still editable", async () => {
+    installTransaction([
+      [],
+      [{
+        prior_state: "draft",
+        revision_matches: false,
+        existing_request_id: null,
+        new_expense_id: null,
+        existing_expense_id: null,
+      }],
+    ]);
+    await expect(
+      confirmDraft({
+        groupId: 7,
+        groupCurrency: "USD",
+        user: { id: 1, displayName: "Ada" },
+        conversationId: 4,
+        draftId: 9,
+        confirmRequestId: requestId,
+        revision: "rev-1",
+        draft: baseDraft(),
+      })
+    ).rejects.toMatchObject({ status: 409, message: expect.stringContaining("changed in another tab") });
+  });
+
+  it("returns the same expense when the same request retries", async () => {
+    installTransaction([
+      [],
+      [{
+        prior_state: "confirmed",
+        revision_matches: false,
+        existing_request_id: requestId,
+        new_expense_id: null,
+        existing_expense_id: "55",
+      }],
+    ]);
     const retry = await confirmDraft({
       groupId: 7,
       groupCurrency: "USD",
       user: { id: 1, displayName: "Ada" },
       conversationId: 4,
       draftId: 9,
-      confirmRequestId: "2f5c4c62-6a3f-4c2a-9d1f-3c0a1a2b3c4d",
+      confirmRequestId: requestId,
+      revision: "rev-1",
       draft: baseDraft(),
     });
     expect(retry).toEqual({ ok: true, expenseId: 55, idempotent: true });
+  });
 
-    installTransaction([[], [{ prior_state: "confirmed", new_expense_id: null, existing_expense_id: null }]]);
+  it("returns the same expense when a new request matches the confirmed revision", async () => {
+    installTransaction([
+      [],
+      [{
+        prior_state: "confirmed",
+        revision_matches: true,
+        existing_request_id: "8a0d6f6e-2f2e-4c8e-a9b1-1d2c3b4a5f60",
+        new_expense_id: null,
+        existing_expense_id: null,
+      }],
+    ]);
     const deletedExpense = await confirmDraft({
       groupId: 7,
       groupCurrency: "USD",
       user: { id: 1, displayName: "Ada" },
       conversationId: 4,
       draftId: 9,
-      confirmRequestId: "8a0d6f6e-2f2e-4c8e-a9b1-1d2c3b4a5f60",
+      confirmRequestId: requestId,
+      revision: "rev-1",
       draft: baseDraft(),
     });
     expect(deletedExpense).toEqual({ ok: true, expenseId: null, idempotent: true });
   });
 
+  it("rejects a stale preview after a newer revision was confirmed", async () => {
+    installTransaction([
+      [],
+      [{
+        prior_state: "confirmed",
+        revision_matches: false,
+        existing_request_id: "8a0d6f6e-2f2e-4c8e-a9b1-1d2c3b4a5f60",
+        new_expense_id: null,
+        existing_expense_id: "56",
+      }],
+    ]);
+    await expect(
+      confirmDraft({
+        groupId: 7,
+        groupCurrency: "USD",
+        user: { id: 1, displayName: "Ada" },
+        conversationId: 4,
+        draftId: 9,
+        confirmRequestId: requestId,
+        revision: "rev-1",
+        draft: baseDraft(),
+      })
+    ).rejects.toMatchObject({ status: 409, message: expect.stringContaining("newer version") });
+  });
+
   it("interprets every locked draft state", () => {
-    expect(interpretConfirmResult({ prior_state: "draft", new_expense_id: 12, existing_expense_id: null }))
+    const confirmed = {
+      prior_state: "confirmed",
+      revision_matches: true,
+      existing_request_id: null,
+      new_expense_id: null,
+      existing_expense_id: 12,
+    };
+    expect(interpretConfirmResult({
+      prior_state: "draft",
+      revision_matches: true,
+      existing_request_id: null,
+      new_expense_id: 12,
+      existing_expense_id: null,
+    }, requestId))
       .toEqual({ ok: true, expenseId: 12, idempotent: false });
-    expect(interpretConfirmResult({ prior_state: "confirmed", new_expense_id: null, existing_expense_id: 12 }))
+    expect(interpretConfirmResult(confirmed, requestId))
       .toEqual({ ok: true, expenseId: 12, idempotent: true });
-    expect(() => interpretConfirmResult({ prior_state: "cancelled", new_expense_id: null, existing_expense_id: null }))
+    expect(() => interpretConfirmResult({
+      prior_state: "draft",
+      revision_matches: false,
+      existing_request_id: null,
+      new_expense_id: null,
+      existing_expense_id: null,
+    }, requestId))
       .toThrow(expect.objectContaining({ status: 409 }));
-    expect(() => interpretConfirmResult(undefined)).toThrow(expect.objectContaining({ status: 404 }));
+    expect(() => interpretConfirmResult({
+      prior_state: "cancelled",
+      revision_matches: false,
+      existing_request_id: null,
+      new_expense_id: null,
+      existing_expense_id: null,
+    }, requestId))
+      .toThrow(expect.objectContaining({ status: 409 }));
+    expect(() => interpretConfirmResult(undefined, requestId)).toThrow(expect.objectContaining({ status: 404 }));
+  });
+});
+
+describe("concurrent draft edits", () => {
+  it("exposes the stored revision on the active draft", async () => {
+    db.sql.mockResolvedValueOnce([{
+      id: 9,
+      state: "draft",
+      draft_json: baseDraft(),
+      revision: "rev-1",
+      confirm_request_id: null,
+      confirmed_expense_id: null,
+      created_at: "2026-12-05T00:00:00Z",
+      updated_at: "2026-12-05T00:00:00Z",
+    }]);
+    const active = await loadActiveDraft(4, 1);
+    expect(active?.revision).toBe("rev-1");
+  });
+
+  it("rejects a stale expected revision without mutating the draft", async () => {
+    db.sql.mockResolvedValueOnce([]);
+    await expect(
+      updateDraft({
+        draftId: 9,
+        conversationId: 4,
+        groupId: 7,
+        userId: 1,
+        draft: baseDraft({ amountCents: 1301 }),
+        expectedRevision: "rev-1",
+      })
+    ).rejects.toMatchObject({ status: 409 });
+    const statement = (db.sql.mock.calls[0][0] as TemplateStringsArray).join("?");
+    expect(statement).toContain("md5(draft_json::text)");
+    expect(statement).toContain("state = 'draft'");
+  });
+
+  it("saves when the expected revision matches and returns the new revision", async () => {
+    db.sql.mockResolvedValueOnce([{
+      id: 9,
+      state: "draft",
+      draft_json: baseDraft({ amountCents: 1301 }),
+      revision: "rev-2",
+      confirm_request_id: null,
+      confirmed_expense_id: null,
+      created_at: "2026-12-05T00:00:00Z",
+      updated_at: "2026-12-05T00:00:00Z",
+    }]);
+    const updated = await updateDraft({
+      draftId: 9,
+      conversationId: 4,
+      groupId: 7,
+      userId: 1,
+      draft: baseDraft({ amountCents: 1301 }),
+      expectedRevision: "rev-1",
+    });
+    expect(updated.revision).toBe("rev-2");
+    expect(updated.fields?.amountCents).toBe(1301);
   });
 });
 
