@@ -129,6 +129,64 @@ describe("router messages", () => {
     expect(messages.some((message) => message.content === "Ready.")).toBe(true);
   });
 
+  it("marks compacted intent and canonical ledger evidence as non-authoritative inputs", () => {
+    const messages = buildRouterMessages({
+      context,
+      activeDraft: null,
+      history: [],
+      userText: "Why do I owe Ben?",
+      compactionSummary: {
+        schemaVersion: 1,
+        activeTopic: "debt_explanation",
+        lastCounterpartyUserId: 2,
+        openIntent: "why do I owe",
+        userNotes: ["ask about dinner"],
+      },
+      canonicalLedgerEvidence: {
+        groupId: 7,
+        groupName: "Eaters",
+        currency: "USD",
+        viewerId: 1,
+        counterpartyId: 2,
+        counterpartyName: "Ben",
+        direction: "viewer_owes_counterparty",
+        canonicalTransferCents: 1234,
+        canonicalSignedCents: -1234,
+        viewerGroupNetCents: -1234,
+        counterpartyGroupNetCents: 1234,
+        directBilateralNetCents: -1000,
+        nettingDeltaCents: -234,
+        driftCents: 0,
+        incompleteAttribution: true,
+        attributionDisclosures: [],
+        roundingNote: null,
+        expenses: [],
+        repayments: [],
+        adjustments: [],
+        links: [{ kind: "balances", label: "Group balances", href: "/groups/7?tab=balances", recordId: null }],
+      },
+    });
+    const text = (messages.at(-1)!.content as { type: string; text?: string }[])[0].text ?? "";
+    expect(text).toContain("<conversation_intent_summary>");
+    expect(text).toContain("<canonical_ledger_evidence>");
+    expect(text).toContain("&quot;direction&quot;:&quot;viewer_owes_counterparty&quot;");
+    expect(text).toContain("&quot;canonicalTransferCents&quot;:1234");
+    expect(text).toContain("/groups/7?tab=balances");
+  });
+
+  it("omits memory and ledger blocks when there is nothing to add", () => {
+    const messages = buildRouterMessages({ context, activeDraft: null, history: [], userText: "Hi" });
+    const text = (messages.at(-1)!.content as { type: string; text?: string }[])[0].text ?? "";
+    expect(text).not.toContain("<conversation_intent_summary>");
+    expect(text).not.toContain("<canonical_ledger_evidence>");
+  });
+
+  it("tells the model that memory is not authority and evidence is read-only", () => {
+    expect(SYSTEM_PROMPT).toContain("never factual authority");
+    expect(SYSTEM_PROMPT).toContain("read-only canonical ledger data");
+    expect(SYSTEM_PROMPT).toContain("Never reuse balances from memory");
+  });
+
   it("escapes instruction-like text so user data stays inside its tag", () => {
     const messages = buildRouterMessages({
       context,

@@ -1,0 +1,298 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const db = vi.hoisted(() => {
+  const sql = vi.fn();
+  const transaction = vi.fn();
+  Object.assign(sql, { transaction });
+  return { sql, transaction };
+});
+
+vi.mock("../db", () => ({ sql: db.sql }));
+
+import {
+  MAX_SUMMARY_CHARS,
+  buildCompactionSummary,
+  compactionConfig,
+  loadLatestCompaction,
+  maybeCompactConversation,
+  parseCompactionSummary,
+  sanitizeIntentText,
+} from "../ai-chat-compaction";
+
+const members = [
+  { id: 1, displayName: "Ada", username: "ada" },
+  { id: 2, displayName: "Ben", username: "ben" },
+  { id: 3, displayName: "Cy", username: "cy" },
+];
+
+type Tx = (strings: TemplateStringsArray, ...values: unknown[]) => Promise<unknown[]>;
+
+function installTransaction(responses: unknown[][]) {
+  const queue = [...responses];
+  const recorded: string[] = [];
+  const tx: Tx = (strings) => {
+    recorded.push(strings.join("?"));
+    return Promise.resolve(queue.shift() ?? []);
+  };
+  db.transaction.mockImplementation((fn: (inner: Tx) => Promise<unknown>[]) => Promise.all(fn(tx)));
+  return recorded;
+}
+
+function compactionRow(version: number, through: number, summary: Record<string, unknown> = {}) {
+  return {
+    id: version,
+    version,
+    through_message_id: through,
+    summary_json: {
+      schemaVersion: 1,
+      activeTopic: "general",
+      lastCounterpartyUserId: null,
+      openIntent: "",
+      userNotes: [],
+      ...summary,
+    },
+    summary_chars: 90,
+    source_message_count: 3,
+    source_chars: 900,
+    created_at: "2026-12-05T00:00:00Z",
+  };
+}
+
+beforeEach(() => {
+  db.sql.mockReset();
+  db.transaction.mockReset();
+  vi.stubEnv("AI_CHAT_COMPACT_MIN_MESSAGES", "2");
+  vi.stubEnv("AI_CHAT_RECENT_WINDOW_MESSAGES", "2");
+  vi.stubEnv("AI_CHAT_COMPACT_TRIGGER_CHARS", "100000");
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
+
+describe("compaction configuration", () => {
+  it("uses safe defaults", () => {
+    expect(compactionConfig({})).toEqual({ triggerChars: 4000, minMessages: 8, recentWindow: 4 });
+  });
+
+  it("reads bounded positive overrides", () => {
+    expect(compactionConfig({
+      AI_CHAT_COMPACT_TRIGGER_CHARS: "1200",
+      AI_CHAT_COMPACT_MIN_MESSAGES: "5",
+      AI_CHAT_RECENT_WINDOW_MESSAGES: "3",
+    })).toEqual({ triggerChars: 1200, minMessages: 5, recentWindow: 3 });
+    expect(compactionConfig({
+      AI_CHAT_COMPACT_TRIGGER_CHARS: "-1",
+      AI_CHAT_COMPACT_MIN_MESSAGES: "nope",
+      AI_CHAT_RECENT_WINDOW_MESSAGES: "0",
+    })).toEqual({ triggerChars: 4000, minMessages: 8, recentWindow: 4 });
+  });
+});
+
+describe("summary construction", () => {
+  it("strips money, record links, and figures before persisting", () => {
+    const summary = buildCompactionSummary({
+      previous: null,
+      viewerId: 1,
+      members,
+      messages: [
+        { role: "user", body: "I paid $12.34 for dinner at /groups/7?expense=5" },
+        { role: "assistant", body: "You owe Ben $99.99" },
+        { role: "user", body: "Why do I owe Ben 100 USD?" },
+      ],
+    });
+    const json = JSON.stringify(summary);
+    expect(json).not.toContain("$");
+    expect(json).not.toContain("99.99");
+    expect(json).not.toContain("12.34");
+    expect(json).not.toContain("100 USD");
+    expect(json).not.toContain("/groups/7");
+    expect(summary.activeTopic).toBe("debt_explanation");
+    expect(summary.lastCounterpartyUserId).toBe(2);
+    expect(summary.openIntent).toContain("Why do I owe Ben");
+  });
+
+  it("ignores assistant balance claims", () => {
+    const summary = buildCompactionSummary({
+      previous: null,
+      viewerId: 1,
+      members,
+      messages: [{ role: "assistant", body: "Ben owes you $50.00" }],
+    });
+    expect(summary.activeTopic).toBe("general");
+    expect(summary.lastCounterpartyUserId).toBeNull();
+    expect(summary.userNotes).toEqual([]);
+  });
+
+  it("keeps a protected counterparty only while they remain a member", () => {
+    const previous = {
+      schemaVersion: 1 as const,
+      activeTopic: "debt_explanation" as const,
+      lastCounterpartyUserId: 2,
+      openIntent: "why do I owe",
+      userNotes: [],
+    };
+    expect(buildCompactionSummary({
+      previous,
+      viewerId: 1,
+      members,
+      messages: [{ role: "user", body: "how much now?" }],
+    }).lastCounterpartyUserId).toBe(2);
+    expect(buildCompactionSummary({
+      previous,
+      viewerId: 1,
+      members: members.filter((member) => member.id !== 2),
+      messages: [{ role: "user", body: "how much now?" }],
+    }).lastCounterpartyUserId).toBeNull();
+  });
+
+  it("bounds notes and the whole summary", () => {
+    const messages = Array.from({ length: 12 }, (_, index) => ({
+      role: "user" as const,
+      body: `note ${index} about the group expenses and what we should record next `.repeat(12),
+    }));
+    const summary = buildCompactionSummary({ previous: null, viewerId: 1, members, messages });
+    expect(summary.userNotes.length).toBeLessThanOrEqual(4);
+    expect(JSON.stringify(summary).length).toBeLessThanOrEqual(MAX_SUMMARY_CHARS);
+    for (const note of summary.userNotes) expect(note.length).toBeLessThanOrEqual(160);
+  });
+
+  it("sanitizes currency and identifiers", () => {
+    expect(sanitizeIntentText("Paid 45.00 EUR for #123 at https://example.com/x")).toBe(
+      "Paid [amount] for #[n] at [link]"
+    );
+  });
+
+  it("rejects malformed stored summaries", () => {
+    expect(parseCompactionSummary(null)).toBeNull();
+    expect(parseCompactionSummary({ schemaVersion: 2 })).toBeNull();
+    expect(parseCompactionSummary({ schemaVersion: 1, activeTopic: "other" })).toBeNull();
+    expect(parseCompactionSummary({ schemaVersion: 1, activeTopic: "general" })).toEqual({
+      schemaVersion: 1,
+      activeTopic: "general",
+      lastCounterpartyUserId: null,
+      openIntent: "",
+      userNotes: [],
+    });
+  });
+});
+
+describe("automatic compaction", () => {
+  it("leaves short threads alone", async () => {
+    const recorded = installTransaction([
+      [],
+      [],
+      [
+        { id: 1, role: "user", body: "hi", chars: 2 },
+        { id: 2, role: "assistant", body: "hello", chars: 5 },
+      ],
+    ]);
+    const result = await maybeCompactConversation({
+      conversationId: 4,
+      currentUserMessageId: 3,
+      viewerId: 1,
+      groupName: "Eaters",
+      members,
+    });
+    expect(result.compactedThisTurn).toBe(false);
+    expect(result.latest).toBeNull();
+    expect(db.sql).not.toHaveBeenCalled();
+    expect(recorded.some((statement) => statement.includes("pg_advisory_xact_lock"))).toBe(true);
+  });
+
+  it("persists a versioned summary of only the older messages", async () => {
+    const recorded = installTransaction([
+      [],
+      [],
+      [
+        { id: 1, role: "user", body: "I paid $12.34 for dinner", chars: 25 },
+        { id: 2, role: "assistant", body: "Ready to record", chars: 15 },
+        { id: 3, role: "user", body: "Why do I owe Ben $5?", chars: 20 },
+        { id: 4, role: "assistant", body: "recent", chars: 6 },
+        { id: 5, role: "user", body: "recent", chars: 6 },
+      ],
+    ]);
+    db.sql.mockResolvedValueOnce([compactionRow(1, 3)]);
+    const result = await maybeCompactConversation({
+      conversationId: 4,
+      currentUserMessageId: 6,
+      viewerId: 1,
+      groupName: "Eaters",
+      members,
+    });
+    expect(result.compactedThisTurn).toBe(true);
+    expect(result.latest).toMatchObject({ version: 1, throughMessageId: 3 });
+    const insertValues = db.sql.mock.calls[0].slice(1) as unknown[];
+    const summaryJson = insertValues.find((value) => typeof value === "string" && value.includes("schemaVersion")) as string;
+    expect(summaryJson).toBeTruthy();
+    expect(summaryJson).not.toContain("12.34");
+    expect(summaryJson).not.toContain("$5");
+    expect(summaryJson).toContain("debt_explanation");
+    expect(recorded.join("\n")).not.toContain("DELETE");
+    expect(recorded.join("\n")).not.toContain("UPDATE ai_chat_messages");
+  });
+
+  it("increments the version after an existing compaction", async () => {
+    installTransaction([
+      [],
+      [compactionRow(2, 10)],
+      [
+        { id: 11, role: "user", body: "a", chars: 1 },
+        { id: 12, role: "assistant", body: "b", chars: 1 },
+        { id: 13, role: "user", body: "c", chars: 1 },
+        { id: 14, role: "assistant", body: "d", chars: 1 },
+      ],
+    ]);
+    db.sql.mockResolvedValueOnce([compactionRow(3, 12)]);
+    const result = await maybeCompactConversation({
+      conversationId: 4,
+      currentUserMessageId: 15,
+      viewerId: 1,
+      groupName: "Eaters",
+      members,
+    });
+    expect(result.compactedThisTurn).toBe(true);
+    expect(result.latest?.version).toBe(3);
+    expect(result.latest?.throughMessageId).toBe(12);
+    expect(db.sql.mock.calls[0].slice(1)).toContain(3);
+  });
+
+  it("is idempotent when a concurrent turn already wrote the version", async () => {
+    installTransaction([
+      [],
+      [],
+      [
+        { id: 1, role: "user", body: "a", chars: 1 },
+        { id: 2, role: "assistant", body: "b", chars: 1 },
+        { id: 3, role: "user", body: "c", chars: 1 },
+        { id: 4, role: "assistant", body: "d", chars: 1 },
+      ],
+    ]);
+    db.sql.mockResolvedValueOnce([]);
+    db.sql.mockResolvedValueOnce([compactionRow(1, 2)]);
+    const result = await maybeCompactConversation({
+      conversationId: 4,
+      currentUserMessageId: 5,
+      viewerId: 1,
+      groupName: "Eaters",
+      members,
+    });
+    expect(result.compactedThisTurn).toBe(false);
+    expect(result.latest?.version).toBe(1);
+  });
+});
+
+describe("latest compaction loading", () => {
+  it("parses a stored summary", async () => {
+    db.sql.mockResolvedValueOnce([compactionRow(4, 9, { activeTopic: "debt_explanation", lastCounterpartyUserId: 2 })]);
+    const latest = await loadLatestCompaction(4);
+    expect(latest?.version).toBe(4);
+    expect(latest?.summary.activeTopic).toBe("debt_explanation");
+    expect(latest?.summary.lastCounterpartyUserId).toBe(2);
+  });
+
+  it("ignores an unreadable summary", async () => {
+    db.sql.mockResolvedValueOnce([{ ...compactionRow(4, 9), summary_json: { schemaVersion: 9 } }]);
+    expect(await loadLatestCompaction(4)).toBeNull();
+  });
+});

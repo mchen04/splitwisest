@@ -22,6 +22,7 @@ vi.mock("../fx", async (importOriginal) => {
 });
 
 import {
+  appendMessage,
   assertAiChatAccess,
   assertConversationOwner,
   cancelDraft,
@@ -29,6 +30,8 @@ import {
   interpretConfirmResult,
   loadActiveDraft,
   loadAiChatContext,
+  loadConversationMessages,
+  loadRouterWindow,
   parseDraftInput,
   requireAiChatGroup,
   updateDraft,
@@ -407,5 +410,55 @@ describe("cancel leaves no expense", () => {
     installTransaction([[], []]);
     await expect(cancelDraft({ groupId: 7, userId: 1, conversationId: 4, draftId: 9 }))
       .rejects.toMatchObject({ status: 404 });
+  });
+});
+
+describe("message evidence links", () => {
+  it("strips revoked expense links and keeps live ones", async () => {
+    db.sql.mockResolvedValueOnce([{
+      id: 9,
+      role: "assistant",
+      body: "You owe Ben",
+      status: "complete",
+      created_at: "2026-12-05T00:00:00Z",
+      evidence_links: [
+        { kind: "expense", label: "Live dinner", href: "/groups/7?expense=5", recordId: 5 },
+        { kind: "expense", label: "Removed dinner", href: "/groups/7?expense=6", recordId: 6 },
+        { kind: "balances", label: "Group balances", href: "/groups/7?tab=balances", recordId: null },
+      ],
+      attachments: [],
+    }]);
+    db.sql.mockResolvedValueOnce([{ id: "5" }]);
+    const page = await loadConversationMessages(4, 7, 50);
+    expect(page.messages[0].links.map((link) => link.label)).toEqual(["Live dinner", "Group balances"]);
+    expect(db.sql.mock.calls[1].slice(1)).toEqual([7, [5, 6]]);
+  });
+
+  it("stores evidence links with an appended assistant message", async () => {
+    db.sql.mockResolvedValueOnce([{ id: "9" }]);
+    const id = await appendMessage({
+      conversationId: 4,
+      role: "assistant",
+      body: "You owe Ben $5.00",
+      evidenceLinks: [{ kind: "expense", label: "Dinner", href: "/groups/7?expense=5", recordId: 5 }],
+    });
+    expect(id).toBe(9);
+    const values = db.sql.mock.calls[0].slice(1) as unknown[];
+    expect(values.find((value) => typeof value === "string" && value.includes("/groups/7?expense=5"))).toBeTruthy();
+  });
+
+  it("loads only the uncompacted window in order", async () => {
+    db.sql.mockResolvedValueOnce([
+      { role: "assistant", body: "newer" },
+      { role: "user", body: "older" },
+    ]);
+    const window = await loadRouterWindow(4, 2, 9, 4);
+    expect(window).toEqual([
+      { role: "user", body: "older" },
+      { role: "assistant", body: "newer" },
+    ]);
+    const statement = (db.sql.mock.calls[0][0] as TemplateStringsArray).join("?");
+    expect(statement).toContain("id >");
+    expect(statement).toContain("id <");
   });
 });
