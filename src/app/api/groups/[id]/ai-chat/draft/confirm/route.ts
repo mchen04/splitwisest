@@ -4,6 +4,7 @@ import { handler, notFound } from "@/lib/api";
 import { requireUser } from "@/lib/auth";
 import { parseGroupId } from "@/lib/groups";
 import { DomainError } from "@/lib/errors";
+import { draftContentEquals } from "@/lib/ai-expense-draft";
 import {
   confirmDraft,
   loadAiChatContext,
@@ -15,9 +16,12 @@ import {
 
 type Ctx = { params: Promise<{ id: string }> };
 
+const STALE_MESSAGE = "This preview changed in another tab. Review the latest preview before recording.";
+
 const Body = z.object({
   draftId: z.number().int().positive(),
   confirmRequestId: z.string().uuid(),
+  revision: z.string().min(1),
   draft: z.unknown().optional(),
 });
 
@@ -30,17 +34,27 @@ export const POST = handler(async (req: NextRequest, { params }: Ctx) => {
   if (!conversation) notFound("Conversation not found");
   const existing = await loadDraftForUser(body.draftId, conversation.id, groupId, user.id);
   if (existing.state === "confirmed") {
-    return NextResponse.json({
-      ok: true,
-      expenseId: existing.confirmed_expense_id === null ? null : Number(existing.confirmed_expense_id),
-      idempotent: true,
-    });
+    const requestMatches = existing.confirm_request_id === body.confirmRequestId;
+    const revisionMatches = existing.revision === body.revision;
+    if (requestMatches || revisionMatches) {
+      return NextResponse.json({
+        ok: true,
+        expenseId: existing.confirmed_expense_id === null ? null : Number(existing.confirmed_expense_id),
+        idempotent: true,
+      });
+    }
+    throw new DomainError("A newer version of this preview was already recorded.", 409);
   }
   if (existing.state === "cancelled") throw new DomainError("That expense preview was cancelled.", 409);
+  if (existing.revision !== body.revision) throw new DomainError(STALE_MESSAGE, 409);
   const context = await loadAiChatContext(groupId, user.id, group.name, group.currency);
   const memberIds = new Set(context.members.map((member) => member.id));
   const categoryIds = new Set(context.categories.map((category) => category.id));
-  const draft = parseDraftInput(body.draft ?? existing.draft_json, memberIds, categoryIds);
+  if (body.draft !== undefined) {
+    const submitted = parseDraftInput(body.draft, memberIds, categoryIds);
+    if (!draftContentEquals(submitted, existing.draft_json)) throw new DomainError(STALE_MESSAGE, 409);
+  }
+  const draft = parseDraftInput(existing.draft_json, memberIds, categoryIds);
   const outcome = await confirmDraft({
     groupId,
     groupCurrency: group.currency,
@@ -48,6 +62,7 @@ export const POST = handler(async (req: NextRequest, { params }: Ctx) => {
     conversationId: conversation.id,
     draftId: body.draftId,
     confirmRequestId: body.confirmRequestId,
+    revision: body.revision,
     draft,
   });
   return NextResponse.json(outcome);

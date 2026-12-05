@@ -55,6 +55,7 @@ export interface AiChatDraftRow {
   id: number | string;
   state: "draft" | "confirmed" | "cancelled";
   draft_json: unknown;
+  revision: string;
   confirm_request_id: string | null;
   confirmed_expense_id: number | string | null;
   created_at: string;
@@ -66,6 +67,7 @@ export interface AiChatDraftResponse {
   state: "draft" | "confirmed" | "cancelled";
   fields: AiDraftInput | null;
   preview: AiDraftPreview | null;
+  revision: string;
   confirmedExpenseId: number | null;
   createdAt: string;
   updatedAt: string;
@@ -79,6 +81,8 @@ export interface ConfirmOutcome {
 
 export interface ConfirmRow {
   prior_state: string | null;
+  revision_matches: boolean | null;
+  existing_request_id: string | null;
   new_expense_id: number | string | null;
   existing_expense_id: number | string | null;
 }
@@ -102,21 +106,27 @@ export function assertConversationOwner(
   return Number(row.id);
 }
 
-export function interpretConfirmResult(row: ConfirmRow | undefined): ConfirmOutcome {
+export function interpretConfirmResult(row: ConfirmRow | undefined, confirmRequestId: string): ConfirmOutcome {
   if (!row || row.prior_state === null) notFound("Expense preview not found");
   if (row.new_expense_id !== null && row.new_expense_id !== undefined) {
     return { ok: true, expenseId: Number(row.new_expense_id), idempotent: false };
   }
   if (row.prior_state === "confirmed") {
-    return {
-      ok: true,
-      expenseId: row.existing_expense_id === null || row.existing_expense_id === undefined
-        ? null
-        : Number(row.existing_expense_id),
-      idempotent: true,
-    };
+    if (row.existing_request_id === confirmRequestId || row.revision_matches === true) {
+      return {
+        ok: true,
+        expenseId: row.existing_expense_id === null || row.existing_expense_id === undefined
+          ? null
+          : Number(row.existing_expense_id),
+        idempotent: true,
+      };
+    }
+    throw new DomainError("A newer version of this preview was already recorded.", 409);
   }
   if (row.prior_state === "cancelled") throw new DomainError("That expense preview was cancelled.", 409);
+  if (row.revision_matches !== true) {
+    throw new DomainError("This preview changed in another tab. Review the latest preview before recording.", 409);
+  }
   throw new DomainError("That expense preview could not be recorded.", 409);
 }
 
@@ -256,7 +266,8 @@ export async function insertChatAttachment(args: {
 
 export async function loadActiveDraft(conversationId: number, userId: number): Promise<AiChatDraftResponse | null> {
   const rows = await sql`
-    SELECT id, state, draft_json, confirm_request_id, confirmed_expense_id, created_at, updated_at
+    SELECT id, state, draft_json, confirm_request_id, confirmed_expense_id, created_at, updated_at,
+      md5(draft_json::text) AS revision
     FROM ai_chat_drafts
     WHERE conversation_id = ${conversationId} AND user_id = ${userId} AND state = 'draft'
     ORDER BY id DESC
@@ -280,6 +291,7 @@ export function draftResponse(row: AiChatDraftRow): AiChatDraftResponse {
     state: row.state,
     fields: coerced.ok ? coerced.draft : null,
     preview,
+    revision: row.revision,
     confirmedExpenseId: row.confirmed_expense_id === null ? null : Number(row.confirmed_expense_id),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -327,7 +339,8 @@ export async function loadDraftForUser(
   userId: number
 ): Promise<AiChatDraftRow> {
   const rows = await sql`
-    SELECT id, state, draft_json, confirm_request_id, confirmed_expense_id, created_at, updated_at
+    SELECT id, state, draft_json, confirm_request_id, confirmed_expense_id, created_at, updated_at,
+      md5(draft_json::text) AS revision
     FROM ai_chat_drafts
     WHERE id = ${draftId} AND conversation_id = ${conversationId} AND group_id = ${groupId} AND user_id = ${userId}`;
   if (rows.length === 0) notFound("Expense preview not found");
@@ -340,15 +353,21 @@ export async function updateDraft(args: {
   groupId: number;
   userId: number;
   draft: AiDraftInput;
+  expectedRevision?: string;
 }): Promise<AiChatDraftResponse> {
   const json = JSON.stringify(args.draft);
+  const expectedRevision = args.expectedRevision ?? null;
   const rows = await sql`
     UPDATE ai_chat_drafts
     SET draft_json = ${json}::jsonb, updated_at = now()
     WHERE id = ${args.draftId} AND conversation_id = ${args.conversationId}
       AND group_id = ${args.groupId} AND user_id = ${args.userId} AND state = 'draft'
-    RETURNING id, state, draft_json, confirm_request_id, confirmed_expense_id, created_at, updated_at`;
-  if (rows.length === 0) throw new DomainError("That expense preview is no longer editable.", 409);
+      AND (${expectedRevision}::text IS NULL OR md5(draft_json::text) = ${expectedRevision})
+    RETURNING id, state, draft_json, confirm_request_id, confirmed_expense_id, created_at, updated_at,
+      md5(draft_json::text) AS revision`;
+  if (rows.length === 0) {
+    throw new DomainError("This preview changed in another tab. Reload it before saving.", 409);
+  }
   return draftResponse(rows[0] as AiChatDraftRow);
 }
 
@@ -431,6 +450,7 @@ export async function confirmDraft(args: {
   conversationId: number;
   draftId: number;
   confirmRequestId: string;
+  revision: string;
   draft: AiDraftInput;
 }): Promise<ConfirmOutcome> {
   const memberIds = await validateExpenseActors(args.groupId, args.user.id, {
@@ -457,7 +477,9 @@ export async function confirmDraft(args: {
         AND EXISTS (SELECT 1 FROM users u WHERE u.id = ${args.user.id} AND u.deleted_at IS NULL)
     ),
     target AS (
-      SELECT d.id, d.state, d.confirmed_expense_id FROM ai_chat_drafts d
+      SELECT d.id, d.state, d.confirmed_expense_id, d.confirm_request_id,
+        md5(d.draft_json::text) = ${args.revision} AS revision_matches
+      FROM ai_chat_drafts d
       JOIN g ON g.id = d.group_id
       WHERE d.id = ${args.draftId} AND d.conversation_id = ${args.conversationId}
         AND d.group_id = ${args.groupId} AND d.user_id = ${args.user.id}
@@ -486,7 +508,7 @@ export async function confirmDraft(args: {
         ${draft.splitMethod === "itemized" ? draft.itemizedTipCents ?? 0 : 0},
         ${args.user.id}
       FROM target t, members_ok
-      WHERE t.state = 'draft'
+      WHERE t.state = 'draft' AND t.revision_matches
       RETURNING id
     ),
     ins_shares AS (
@@ -514,7 +536,7 @@ export async function confirmDraft(args: {
       SET state = 'confirmed', confirm_request_id = ${args.confirmRequestId}::uuid,
         confirmed_expense_id = ne.id, draft_json = ${draftJson}::jsonb, updated_at = now()
       FROM target t, new_expense ne
-      WHERE d.id = t.id AND t.state = 'draft'
+      WHERE d.id = t.id AND t.state = 'draft' AND t.revision_matches
       RETURNING d.id
     ),
     ins_confirmation AS (
@@ -530,8 +552,10 @@ export async function confirmDraft(args: {
     )
     SELECT
       (SELECT state FROM target) AS prior_state,
+      (SELECT revision_matches FROM target) AS revision_matches,
+      (SELECT confirm_request_id FROM target) AS existing_request_id,
       (SELECT id FROM new_expense) AS new_expense_id,
       (SELECT confirmed_expense_id FROM target) AS existing_expense_id`,
   ]);
-  return interpretConfirmResult(rows[0] as ConfirmRow | undefined);
+  return interpretConfirmResult(rows[0] as ConfirmRow | undefined, args.confirmRequestId);
 }

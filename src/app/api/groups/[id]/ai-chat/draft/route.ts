@@ -18,6 +18,7 @@ type Ctx = { params: Promise<{ id: string }> };
 const Body = z.object({
   draftId: z.number().int().positive(),
   draft: z.unknown(),
+  expectedRevision: z.string().min(1).optional(),
 });
 
 export const PATCH = handler(async (req: NextRequest, { params }: Ctx) => {
@@ -39,6 +40,7 @@ export const PATCH = handler(async (req: NextRequest, { params }: Ctx) => {
     groupId,
     userId: user.id,
     draft,
+    expectedRevision: body.expectedRevision,
   });
   return NextResponse.json({ ok: true, activeDraft: updated });
 });

@@ -3,7 +3,13 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, Check, ImagePlus, SendHorizonal, Sparkles, X } from "lucide-react";
 import { api, apiCached, ApiClientError, amountInputToCents, CURRENCIES, useApiData } from "@/lib/client";
-import { buildDraftPreview, type AiDraftInput, type AiDraftItem, type AiDraftPreview } from "@/lib/ai-expense-draft";
+import {
+  buildDraftPreview,
+  draftContentEquals,
+  type AiDraftInput,
+  type AiDraftItem,
+  type AiDraftPreview,
+} from "@/lib/ai-expense-draft";
 import { ActionError, Button, Card, Chip, IconButton, Input, LoadError, Money, Select, toast } from "./ui";
 
 interface AiMember {
@@ -39,6 +45,7 @@ interface AiDraftPayload {
   state: "draft" | "confirmed" | "cancelled";
   fields: AiDraftInput | null;
   preview: AiDraftPreview | null;
+  revision: string;
   confirmedExpenseId: number | null;
   createdAt: string;
   updatedAt: string;
@@ -129,7 +136,7 @@ export function AiExpenseChatPane({
   const [notice, setNotice] = useState<string | null>(null);
   const lastData = useRef<AiChatData | null>(null);
   const appliedDraftKey = useRef<string | null>(null);
-  const confirmIds = useRef(new Map<number, string>());
+  const confirmIds = useRef(new Map<string, string>());
   const fileInput = useRef<HTMLInputElement>(null);
   const scroller = useRef<HTMLDivElement>(null);
   const filesRef = useRef<PickedFile[]>([]);
@@ -245,18 +252,27 @@ export function AiExpenseChatPane({
     void persistDraft(next);
   }
 
-  async function persistDraft(next: AiDraftInput | null) {
-    if (!activeDraft || !next) return;
+  async function persistDraft(next: AiDraftInput | null): Promise<AiDraftPayload | null> {
+    if (!activeDraft || !next) return null;
     try {
       const response = await api<{ activeDraft: AiDraftPayload }>(`/api/groups/${groupId}/ai-chat/draft`, {
         method: "PATCH",
-        body: { draftId: activeDraft.id, draft: next },
+        body: { draftId: activeDraft.id, draft: next, expectedRevision: activeDraft.revision },
       });
       setActiveDraft(response.activeDraft);
       setPreview(response.activeDraft.preview);
       setDraftError(null);
+      return response.activeDraft;
     } catch (err) {
+      if (err instanceof ApiClientError && err.status === 409) {
+        setDraftError(null);
+        setConfirmError(null);
+        setNotice("This preview changed in another tab. Review the latest preview before recording.");
+        await reloadFresh();
+        return null;
+      }
       setDraftError(err instanceof ApiClientError ? err.message : "Could not save these changes yet.");
+      return null;
     }
   }
 
@@ -327,11 +343,12 @@ export function AiExpenseChatPane({
     }
   }
 
-  function requestIdFor(draftId: number): string {
-    const existing = confirmIds.current.get(draftId);
+  function requestIdFor(draftId: number, revision: string): string {
+    const key = `${draftId}:${revision}`;
+    const existing = confirmIds.current.get(key);
     if (existing) return existing;
     const created = newId();
-    confirmIds.current.set(draftId, created);
+    confirmIds.current.set(key, created);
     return created;
   }
 
@@ -340,13 +357,19 @@ export function AiExpenseChatPane({
     setConfirming(true);
     setConfirmError(null);
     try {
+      let target = activeDraft;
+      if (!draftContentEquals(fields, activeDraft.fields)) {
+        const saved = await persistDraft(fields);
+        if (!saved) return;
+        target = saved;
+      }
       const response = await api<{ ok: true; expenseId: number | null; idempotent: boolean }>(
         `/api/groups/${groupId}/ai-chat/draft/confirm`,
         {
           body: {
-            draftId: activeDraft.id,
-            confirmRequestId: requestIdFor(activeDraft.id),
-            draft: fields,
+            draftId: target.id,
+            confirmRequestId: requestIdFor(target.id, target.revision),
+            revision: target.revision,
           },
         }
       );
@@ -357,7 +380,13 @@ export function AiExpenseChatPane({
       });
       await refreshMessages();
     } catch (err) {
-      setConfirmError(err instanceof ApiClientError ? err.message : "Could not record this expense.");
+      if (err instanceof ApiClientError && err.status === 409) {
+        setConfirmError(null);
+        setNotice("This preview changed in another tab. Review the latest preview before recording.");
+        await reloadFresh();
+      } else {
+        setConfirmError(err instanceof ApiClientError ? err.message : "Could not record this expense.");
+      }
     } finally {
       setConfirming(false);
     }
