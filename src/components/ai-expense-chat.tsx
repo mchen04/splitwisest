@@ -10,6 +10,7 @@ import {
   type AiDraftItem,
   type AiDraftPreview,
 } from "@/lib/ai-expense-draft";
+import { DraftSaveCoordinator } from "@/lib/ai-draft-save";
 import { ActionError, Button, Card, Chip, IconButton, Input, LoadError, Money, Select, toast } from "./ui";
 
 interface AiMember {
@@ -134,6 +135,34 @@ export function AiExpenseChatPane({
   const [confirming, setConfirming] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [draftSaver] = useState(() => new DraftSaveCoordinator<AiDraftInput, AiDraftPayload>({
+    save: async ({ draftId, revision, fields: next }) => {
+      const response = await api<{ activeDraft: AiDraftPayload }>(`/api/groups/${groupId}/ai-chat/draft`, {
+        method: "PATCH",
+        body: { draftId, draft: next, expectedRevision: revision },
+      });
+      return response.activeDraft;
+    },
+    idOf: (payload) => payload.id,
+    revisionOf: (payload) => payload.revision,
+    fieldsOf: (payload) => payload.fields,
+    equals: draftContentEquals,
+    isConflict: (error) => error instanceof ApiClientError && error.status === 409,
+    onConflict: async () => {
+      setDraftError(null);
+      setConfirmError(null);
+      setNotice("This preview changed in another tab. Review the latest preview before recording.");
+      await reloadFresh();
+    },
+    onError: (error) => {
+      setDraftError(error instanceof ApiClientError ? error.message : "Could not save these changes yet.");
+    },
+    onSaved: (payload) => {
+      setActiveDraft(payload);
+      setPreview(payload.preview);
+      setDraftError(null);
+    },
+  }));
   const lastData = useRef<AiChatData | null>(null);
   const appliedDraftKey = useRef<string | null>(null);
   const confirmIds = useRef(new Map<string, string>());
@@ -154,13 +183,14 @@ export function AiExpenseChatPane({
     const key = draftServerKey(data.activeDraft);
     if (key === appliedDraftKey.current) return;
     appliedDraftKey.current = key;
+    draftSaver.setCurrent(data.activeDraft);
     setActiveDraft(data.activeDraft);
     setFields(draftFromResponse(data.activeDraft));
     setPreview(data.activeDraft?.preview ?? null);
     setDraftError(null);
     setConfirmError(null);
     setAmountDrafts({});
-  }, [data]);
+  }, [data, draftSaver]);
 
   useEffect(() => {
     if (messages === null) return;
@@ -208,6 +238,7 @@ export function AiExpenseChatPane({
   }
 
   function applyDraft(draft: AiDraftPayload | null) {
+    draftSaver.setCurrent(draft);
     setActiveDraft(draft);
     const next = draftFromResponse(draft);
     setFields(next);
@@ -252,28 +283,8 @@ export function AiExpenseChatPane({
     void persistDraft(next);
   }
 
-  async function persistDraft(next: AiDraftInput | null): Promise<AiDraftPayload | null> {
-    if (!activeDraft || !next) return null;
-    try {
-      const response = await api<{ activeDraft: AiDraftPayload }>(`/api/groups/${groupId}/ai-chat/draft`, {
-        method: "PATCH",
-        body: { draftId: activeDraft.id, draft: next, expectedRevision: activeDraft.revision },
-      });
-      setActiveDraft(response.activeDraft);
-      setPreview(response.activeDraft.preview);
-      setDraftError(null);
-      return response.activeDraft;
-    } catch (err) {
-      if (err instanceof ApiClientError && err.status === 409) {
-        setDraftError(null);
-        setConfirmError(null);
-        setNotice("This preview changed in another tab. Review the latest preview before recording.");
-        await reloadFresh();
-        return null;
-      }
-      setDraftError(err instanceof ApiClientError ? err.message : "Could not save these changes yet.");
-      return null;
-    }
+  function persistDraft(next: AiDraftInput | null): Promise<AiDraftPayload | null> {
+    return draftSaver.save(next);
   }
 
   function pickFiles(list: FileList | null) {
@@ -357,19 +368,15 @@ export function AiExpenseChatPane({
     setConfirming(true);
     setConfirmError(null);
     try {
-      let target = activeDraft;
-      if (!draftContentEquals(fields, activeDraft.fields)) {
-        const saved = await persistDraft(fields);
-        if (!saved) return;
-        target = saved;
-      }
+      const saved = await draftSaver.save(fields);
+      if (!saved) return;
       const response = await api<{ ok: true; expenseId: number | null; idempotent: boolean }>(
         `/api/groups/${groupId}/ai-chat/draft/confirm`,
         {
           body: {
-            draftId: target.id,
-            confirmRequestId: requestIdFor(target.id, target.revision),
-            revision: target.revision,
+            draftId: saved.id,
+            confirmRequestId: requestIdFor(saved.id, saved.revision),
+            revision: saved.revision,
           },
         }
       );
