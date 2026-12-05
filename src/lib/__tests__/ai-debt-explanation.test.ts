@@ -166,6 +166,48 @@ describe("debt intent classification", () => {
     expect(inferTopic(text)).toBe("expense_entry");
   });
 
+  it.each([
+    "Ben owes me 12.50 for lunch",
+    "Lunch 24.50, Ben owes 12.25",
+  ])("routes an amount-only decimal expense report to the expense flow: %s", (text) => {
+    expect(classifyDebtIntent({ ...base, text })).toEqual({ kind: "none" });
+    expect(inferTopic(text)).toBe("expense_entry");
+  });
+
+  it.each([
+    "Why do I owe Ben 12.50?",
+    "Ben owes me 12.50 — why?",
+  ])("keeps a decimal balance question as a debt query: %s", (text) => {
+    const intent = classifyDebtIntent({ ...base, text });
+    expect(intent.kind).toBe("debt_query");
+    if (intent.kind === "debt_query") expect(intent.targetUserId).toBe(2);
+  });
+
+  it.each([
+    ["Why do I owe Ben from Taco Bell?", "Taco Bell"],
+    ["Why do I owe Ben from Trader Joe's?", "Trader Joe's"],
+  ])("asks for scope when a merchant follows 'from': %s", (text, hint) => {
+    expect(classifyDebtIntent({ ...base, text })).toEqual({ kind: "ambiguous_scope", hint });
+  });
+
+  it("keeps a from-merchant question in scope when the current group is named", () => {
+    const intent = classifyDebtIntent({ ...base, text: "Why do I owe Ben from Taco Bell in Eaters?" });
+    expect(intent).toEqual({ kind: "debt_query", targetUserId: 2, ambiguousMemberIds: [], fromShorthand: false });
+  });
+
+  it("keeps a current group named after 'from' as an in-scope debt query", () => {
+    expect(classifyDebtIntent({ ...base, text: "Why do I owe Ben from Eaters?" }).kind).toBe("debt_query");
+  });
+
+  it.each([
+    "Why do I owe Ben in Tokyo Trip?",
+    "Why do I owe Ben in Tokyo Trip group?",
+    "Why do I owe Ben from Tokyo Trip group?",
+    "Why do I owe Ben from Taco Bell in Tokyo Trip?",
+  ])("still denies an explicit other-group request: %s", (text) => {
+    expect(classifyDebtIntent({ ...base, text }).kind).toBe("cross_group_denied");
+  });
+
   it("keeps explicit balance questions as debt queries", () => {
     for (const text of [
       "Why do I owe Ben $20?",
@@ -410,6 +452,63 @@ describe("canonical computation details", () => {
       recordId: 8,
     });
     expect(result.links.find((link) => link.kind === "balances")?.href).toBe("/groups/7?tab=balances");
+  });
+
+  it("describes a two-member adjustment with a third member accurately", async () => {
+    balancesMock.mockResolvedValue([
+      { userId: 1, displayName: "Ada", netCents: 0 },
+      { userId: 2, displayName: "Ben", netCents: 0 },
+      { userId: 3, displayName: "Cy", netCents: 0 },
+    ]);
+    db.sql
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([
+        { id: 8, title: "Cy split", side: "owes", user_id: 3, share_cents: 300 },
+        { id: 8, title: "Cy split", side: "receives", user_id: 1, share_cents: 300 },
+      ]);
+    const result = await computeCanonicalDebtExplanation({
+      groupId: 7,
+      groupName: "Eaters",
+      currency: "USD",
+      viewerId: 1,
+      counterpartyId: 2,
+    });
+    expect(result.adjustments).toEqual([
+      { id: 8, title: "Cy split", kind: "other_member", viewerCents: 300, counterpartyCents: 0 },
+    ]);
+    expect(result.incompleteAttribution).toBe(true);
+    expect(result.attributionDisclosures).toContain("Group adjustments involving another member affect this balance.");
+    expect(result.attributionDisclosures.join(" ")).toContain("simplified across all members");
+    expect(result.attributionDisclosures.join(" ")).not.toContain("more than two members");
+    expect(formatCanonicalDebtExplanation(result)).toContain("- Cy split (with another member).");
+  });
+
+  it("describes an adjustment with three members as across the group", async () => {
+    balancesMock.mockResolvedValue([
+      { userId: 1, displayName: "Ada", netCents: 0 },
+      { userId: 2, displayName: "Ben", netCents: 0 },
+      { userId: 3, displayName: "Cy", netCents: 0 },
+    ]);
+    db.sql
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([
+        { id: 9, title: "Trip split", side: "owes", user_id: 2, share_cents: 300 },
+        { id: 9, title: "Trip split", side: "receives", user_id: 1, share_cents: 150 },
+        { id: 9, title: "Trip split", side: "receives", user_id: 3, share_cents: 150 },
+      ]);
+    const result = await computeCanonicalDebtExplanation({
+      groupId: 7,
+      groupName: "Eaters",
+      currency: "USD",
+      viewerId: 1,
+      counterpartyId: 2,
+    });
+    expect(result.adjustments[0].kind).toBe("multi_party");
+    expect(result.attributionDisclosures).toContain("Group-level adjustments involving more than two members affect this balance.");
+    expect(result.attributionDisclosures.join(" ")).not.toContain("another member affect");
+    expect(formatCanonicalDebtExplanation(result)).toContain("- Trip split (across the group).");
   });
 
   it("requires ordinary visibility on every evidence lookup", async () => {

@@ -126,6 +126,17 @@ describe("summary construction", () => {
     expect(summary.userNotes).toEqual([]);
   });
 
+  it("marks a mixed-word expense report as an expense entry", () => {
+    const summary = buildCompactionSummary({
+      previous: null,
+      viewerId: 1,
+      members,
+      messages: [{ role: "user", body: "I paid $30 for dinner, Ben owes me $15" }],
+    });
+    expect(summary.activeTopic).toBe("expense_entry");
+    expect(summary.lastCounterpartyUserId).toBe(2);
+  });
+
   it("keeps no record details from an obsolete assistant debt answer", () => {
     const summary = buildCompactionSummary({
       previous: null,

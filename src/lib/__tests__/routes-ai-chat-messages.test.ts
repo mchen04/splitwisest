@@ -150,6 +150,17 @@ describe("AI chat message routing", () => {
     expect(assistant).toMatchObject({ role: "assistant", body: "Ready to record dinner." });
   });
 
+  it("asks for scope instead of guessing when a merchant follows 'from'", async () => {
+    const response = await POST(request("Why do I owe Ben from Taco Bell?"), context);
+    expect(response.status).toBe(200);
+    expect(mocks.callRouter).not.toHaveBeenCalled();
+    expect(mocks.computeCanonicalDebtExplanation).not.toHaveBeenCalled();
+    const assistant = mocks.appendMessage.mock.calls.at(-1)![0];
+    expect(assistant.body).toContain("AI chat only reads Eaters.");
+    expect(assistant.body).toContain(`"Taco Bell"`);
+    expect(assistant.body).toContain("I can't check balances outside Eaters.");
+  });
+
   it("keeps an 'and I paid' follow-up on the router clarification path", async () => {
     mocks.loadRouterWindow.mockResolvedValue([{ role: "user", body: "Why do I owe Ben?" }]);
     mocks.callRouter.mockResolvedValue({

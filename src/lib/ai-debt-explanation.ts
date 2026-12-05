@@ -18,6 +18,7 @@ export interface DebtEvidenceLink {
 export type DebtQueryIntent =
   | { kind: "none" }
   | { kind: "cross_group_denied"; requestedGroupHint: string | null }
+  | { kind: "ambiguous_scope"; hint: string }
   | { kind: "debt_query"; targetUserId: number | null; ambiguousMemberIds: number[]; fromShorthand: boolean };
 
 export interface DebtExpenseBreakdown {
@@ -42,7 +43,7 @@ export interface DebtSettlementBreakdown {
 export interface DebtAdjustmentBreakdown {
   id: number;
   title: string;
-  kind: "one_to_one" | "multi_party";
+  kind: "one_to_one" | "other_member" | "multi_party";
   viewerCents: number;
   counterpartyCents: number;
 }
@@ -108,7 +109,7 @@ const DEBT_SIGNAL = /\b(owe|owes|owed)\b/i;
 const BALANCE_SIGNAL = /\b(balance|balances|settle|settled|settlement)\b/i;
 const QUESTION_SIGNAL = /\b(why|how|explain|tell|break|show|what|detail|breakdown|much)\b/i;
 const ENTRY_SIGNAL = /\b(paid|pay|split|add|record|log|expense|receipt|spent)\b/i;
-const MONEY_AMOUNT = /(?:[$€£¥₹]\s?\d|\b\d+(?:[.,]\d{1,2})?\s?(?:dollars?|euros?|pounds?|yen|won|usd|eur|gbp|jpy|krw)\b)/i;
+const MONEY_AMOUNT = /(?:[$€£¥₹]\s?\d|\b\d+\.\d{1,2}\b|\b\d+(?:[.,]\d{1,2})?\s?(?:dollars?|euros?|pounds?|yen|won|usd|eur|gbp|jpy|krw)\b)/i;
 const SHORTHAND_PATTERNS = [
   /^why\b/i,
   /^and\b/i,
@@ -173,8 +174,9 @@ const GROUP_HINT_PATTERNS = [
   new RegExp(`\\bgroup\\s+(${HINT_NAME})\\b`),
   new RegExp(`\\b(${HINT_NAME})\\s+group\\b`),
   new RegExp(`\\boutside\\s+(?:of\\s+)?(${HINT_NAME})\\b`),
-  new RegExp(`\\b(?:in|from)\\s+(${HINT_NAME})\\b`),
+  new RegExp(`\\bin\\s+(${HINT_NAME})\\b`),
 ];
+const FROM_HINT_PATTERN = new RegExp(`\\bfrom\\s+(${HINT_NAME})\\b`);
 
 function normalizedName(value: string): string {
   return value
@@ -191,6 +193,11 @@ function groupHint(text: string): string | null {
     if (match) return match[1].trim();
   }
   return null;
+}
+
+function fromHint(text: string): string | null {
+  const match = text.match(FROM_HINT_PATTERN);
+  return match ? match[1].trim() : null;
 }
 
 function isExcludedHint(hint: string, groupName: string, members: MemberRef[]): boolean {
@@ -219,6 +226,13 @@ export function classifyDebtIntent(args: {
   const crossGroup = CROSS_GROUP_PATTERNS.some((pattern) => pattern.test(text)) || mentionsOtherGroup;
   if (crossGroup && ((hasDebtSignal(text) && !looksLikeExpenseReport(text)) || /\bgroup/.test(text.toLowerCase()))) {
     return { kind: "cross_group_denied", requestedGroupHint: hint };
+  }
+  const fromName = hint === null ? fromHint(text) : null;
+  if (
+    fromName !== null && !isExcludedHint(fromName, args.groupName, args.members) &&
+    !mentions(text.toLowerCase(), args.groupName) && hasDebtSignal(text) && !looksLikeExpenseReport(text)
+  ) {
+    return { kind: "ambiguous_scope", hint: fromName };
   }
   const shorthand = args.lastTopic === "debt_explanation" && isShorthand(text);
   const debtSignal = hasDebtSignal(text);
@@ -472,7 +486,7 @@ export async function computeCanonicalDebtExplanation(args: {
     adjustments.push({
       id: entry.id,
       title: entry.title,
-      kind: oneToOne ? "one_to_one" : "multi_party",
+      kind: oneToOne ? "one_to_one" : participants.size > 2 ? "multi_party" : "other_member",
       viewerCents: entry.viewerCents,
       counterpartyCents: entry.counterpartyCents,
     });
@@ -485,10 +499,11 @@ export async function computeCanonicalDebtExplanation(args: {
   const nettingDeltaCents = canonicalSignedCents - directBilateralNetCents;
   const driftCents = balances.reduce((sum, balance) => sum + balance.netCents, 0);
   const multiPartyAdjustments = adjustments.filter((adjustment) => adjustment.kind === "multi_party");
+  const otherMemberAdjustments = adjustments.filter((adjustment) => adjustment.kind === "other_member");
   const roundingExpenses = expenseBreakdown.filter((expense) => expense.rounded);
 
   const attributionDisclosures: string[] = [];
-  if (nettingDeltaCents !== 0 || multiPartyAdjustments.length > 0) {
+  if (nettingDeltaCents !== 0 || multiPartyAdjustments.length > 0 || otherMemberAdjustments.length > 0) {
     attributionDisclosures.push(
       `Balances in ${args.groupName} are simplified across all members, so this total also reflects other members' expenses and repayments.`
     );
@@ -500,6 +515,9 @@ export async function computeCanonicalDebtExplanation(args: {
   }
   if (multiPartyAdjustments.length > 0) {
     attributionDisclosures.push("Group-level adjustments involving more than two members affect this balance.");
+  }
+  if (otherMemberAdjustments.length > 0) {
+    attributionDisclosures.push("Group adjustments involving another member affect this balance.");
   }
   if (roundingExpenses.length > 0) {
     attributionDisclosures.push(
@@ -562,7 +580,8 @@ export async function computeCanonicalDebtExplanation(args: {
     directBilateralNetCents,
     nettingDeltaCents,
     driftCents,
-    incompleteAttribution: nettingDeltaCents !== 0 || driftCents !== 0 || multiPartyAdjustments.length > 0,
+    incompleteAttribution: nettingDeltaCents !== 0 || driftCents !== 0 ||
+      multiPartyAdjustments.length > 0 || otherMemberAdjustments.length > 0,
     attributionDisclosures,
     roundingNote,
     expenses: expenseBreakdown,
@@ -610,9 +629,12 @@ export function formatCanonicalDebtExplanation(explanation: DebtExplanation): st
           ? `you owed ${explanation.counterpartyName} ${amount}`
           : `${explanation.counterpartyName} owed you ${amount}`;
         lines.push(`- ${adjustment.title} (between you two): ${direction}.`);
+      } else if (adjustment.kind === "one_to_one") {
+        lines.push(`- ${adjustment.title} (between you two).`);
+      } else if (adjustment.kind === "other_member") {
+        lines.push(`- ${adjustment.title} (with another member).`);
       } else {
-        const scope = adjustment.kind === "one_to_one" ? "between you two" : "across the group";
-        lines.push(`- ${adjustment.title} (${scope}).`);
+        lines.push(`- ${adjustment.title} (across the group).`);
       }
     }
   }

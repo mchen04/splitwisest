@@ -203,6 +203,14 @@ export const POST = handler(async (req: NextRequest, { params }: Ctx) => {
     });
   }
 
+  if (intent.kind === "ambiguous_scope") {
+    return complete({
+      body: `AI chat only reads ${group.name}. Did you mean a "${intent.hint}" expense in ${group.name}, or another group? If it's in ${group.name}, ask again with "${group.name}" (for example, "Why do I owe <name> in ${group.name}?"); I can't check balances outside ${group.name}.`,
+      promptChars: 0,
+      historyMessagesSent: 0,
+    });
+  }
+
   if (intent.kind === "debt_query") {
     if (intent.targetUserId === null) {
       const ids = intent.ambiguousMemberIds.length > 0

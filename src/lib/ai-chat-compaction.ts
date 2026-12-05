@@ -1,6 +1,5 @@
 import { sql } from "./db";
 import {
-  hasDebtSignal,
   inferTopic,
   matchMemberIds,
   type AiActiveTopic,
@@ -101,10 +100,6 @@ export function buildCompactionSummary(args: {
   const memberIds = new Set(args.members.map((member) => member.id));
   let activeTopic: AiActiveTopic = args.previous?.activeTopic ?? "general";
   for (let index = userMessages.length - 1; index >= 0; index--) {
-    if (hasDebtSignal(userMessages[index])) {
-      activeTopic = "debt_explanation";
-      break;
-    }
     const topic = inferTopic(userMessages[index]);
     if (topic !== "general") {
       activeTopic = topic;
