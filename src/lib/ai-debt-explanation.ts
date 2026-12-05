@@ -325,6 +325,9 @@ export async function computeCanonicalDebtExplanation(args: {
     FROM expenses e
     JOIN expense_shares es ON es.expense_id = e.id
     WHERE e.group_id = ${args.groupId} AND e.unit_id IS NULL
+      AND EXISTS (
+        SELECT 1 FROM group_members gm WHERE gm.group_id = e.group_id AND gm.user_id = ${args.viewerId}
+      )
       AND (
         (e.payer_id = ${args.viewerId} AND EXISTS (
           SELECT 1 FROM expense_shares s WHERE s.expense_id = e.id AND s.user_id = ${args.counterpartyId}
@@ -393,6 +396,9 @@ export async function computeCanonicalDebtExplanation(args: {
     SELECT id, payer_id, recipient_id, converted_cents, to_char(settled_date, 'YYYY-MM-DD') AS settled_date
     FROM settlements
     WHERE group_id = ${args.groupId} AND unit_id IS NULL
+      AND EXISTS (
+        SELECT 1 FROM group_members gm WHERE gm.group_id = settlements.group_id AND gm.user_id = ${args.viewerId}
+      )
       AND (
         (payer_id = ${args.viewerId} AND recipient_id = ${args.counterpartyId})
         OR (payer_id = ${args.counterpartyId} AND recipient_id = ${args.viewerId})
@@ -418,6 +424,9 @@ export async function computeCanonicalDebtExplanation(args: {
     FROM group_obligations go
     JOIN group_obligation_allocations goa ON goa.obligation_id = go.id
     WHERE go.group_id = ${args.groupId}
+      AND EXISTS (
+        SELECT 1 FROM group_members gm WHERE gm.group_id = go.group_id AND gm.user_id = ${args.viewerId}
+      )
       AND EXISTS (
         SELECT 1 FROM group_obligation_allocations involved
         WHERE involved.obligation_id = go.id AND involved.user_id IN (${args.viewerId}, ${args.counterpartyId})
@@ -500,7 +509,10 @@ export async function computeCanonicalDebtExplanation(args: {
   const balancesHref = `/groups/${args.groupId}?tab=balances`;
   const links: DebtEvidenceLink[] = [];
   const addLink = (link: DebtEvidenceLink) => {
-    if (links.some((existing) => existing.kind === link.kind && existing.href === link.href && existing.label === link.label)) return;
+    if (links.some((existing) =>
+      existing.kind === link.kind && existing.href === link.href && existing.label === link.label &&
+      existing.recordId === link.recordId
+    )) return;
     links.push(link);
   };
   for (const expense of expenseBreakdown) {
@@ -511,8 +523,8 @@ export async function computeCanonicalDebtExplanation(args: {
       recordId: expense.id,
     });
   }
-  if (repayments.length > 0) {
-    addLink({ kind: "repayment", label: "Repayments in this group", href: balancesHref, recordId: null });
+  for (const repayment of repayments) {
+    addLink({ kind: "repayment", label: `Repayment (${repayment.date})`, href: balancesHref, recordId: repayment.id });
   }
   for (const adjustment of adjustments) {
     addLink({ kind: "adjustment", label: `Adjustment: ${adjustment.title}`, href: balancesHref, recordId: adjustment.id });
@@ -576,8 +588,16 @@ export function formatCanonicalDebtExplanation(explanation: DebtExplanation): st
   if (explanation.adjustments.length > 0) {
     lines.push("Group adjustments:");
     for (const adjustment of explanation.adjustments) {
-      const scope = adjustment.kind === "one_to_one" ? "between you two" : "across the group";
-      lines.push(`- ${adjustment.title} (${scope}).`);
+      if (adjustment.kind === "one_to_one" && adjustment.viewerCents !== 0) {
+        const amount = money(Math.abs(adjustment.viewerCents));
+        const direction = adjustment.viewerCents < 0
+          ? `you owed ${explanation.counterpartyName} ${amount}`
+          : `${explanation.counterpartyName} owed you ${amount}`;
+        lines.push(`- ${adjustment.title} (between you two): ${direction}.`);
+      } else {
+        const scope = adjustment.kind === "one_to_one" ? "between you two" : "across the group";
+        lines.push(`- ${adjustment.title} (${scope}).`);
+      }
     }
   }
   if (explanation.roundingNote) lines.push(explanation.roundingNote);
@@ -589,26 +609,12 @@ export function formatCanonicalDebtExplanation(explanation: DebtExplanation): st
   return lines.join("\n");
 }
 
-export function validateModelDebtReply(reply: string, explanation: DebtExplanation): boolean {
+export function validateDebtLeadIn(reply: string): boolean {
   const text = (reply ?? "").trim();
   if (!text) return false;
-  if (explanation.canonicalTransferCents > 0) {
-    const formatted = fmtMoney(explanation.canonicalTransferCents, explanation.currency);
-    const plain = (explanation.canonicalTransferCents / 100).toFixed(2);
-    if (!text.includes(formatted) && !text.includes(plain)) return false;
-  }
-  const linkPattern = /https?:\/\/\S+|\/groups\/[^\s)"]+/g;
-  const allowed = new Set(explanation.links.map((link) => link.href));
-  for (const match of text.match(linkPattern) ?? []) {
-    const cleaned = match.replace(/[.,;:]+$/, "");
-    if (!allowed.has(cleaned)) return false;
-  }
-  if (explanation.direction === "viewer_owes_counterparty" && /\b(owes you|you are owed|is owed to you)\b/i.test(text)) {
-    return false;
-  }
-  if (explanation.direction === "counterparty_owes_viewer" && /\byou owe\b/i.test(text)) return false;
-  if (explanation.incompleteAttribution) {
-    if (!/\b(nett?ing|simplif\w*|group balance|other members|combined|offset|across the group)\b/i.test(text)) return false;
-  }
-  return true;
+  if (text.length > 140 || /[\r\n]/.test(text)) return false;
+  if (/\d/.test(text)) return false;
+  if (/[$€£¥₹]/.test(text)) return false;
+  if (/https?:\/\/|\/groups\//i.test(text)) return false;
+  return !/\b(owe|owes|owed|settled|settle|paid|pay|share|shares|balance|balances|repayment|repayments|adjustment|adjustments|netting|net|total|subtotal|cents|dollars)\b/i.test(text);
 }

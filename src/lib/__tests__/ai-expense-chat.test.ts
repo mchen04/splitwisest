@@ -31,10 +31,12 @@ import {
   loadActiveDraft,
   loadAiChatContext,
   loadConversationMessages,
+  loadRouterHistory,
   loadRouterWindow,
   parseDraftInput,
   requireAiChatGroup,
   updateDraft,
+  WITHHELD_DEBT_BODY,
 } from "../ai-expense-chat";
 import type { AiDraftInput } from "../ai-expense-draft";
 
@@ -414,24 +416,103 @@ describe("cancel leaves no expense", () => {
 });
 
 describe("message evidence links", () => {
-  it("strips revoked expense links and keeps live ones", async () => {
-    db.sql.mockResolvedValueOnce([{
+  function assistantRow(evidenceLinks: unknown[], body = "You owe Ben $5.00") {
+    return {
       id: 9,
       role: "assistant",
-      body: "You owe Ben",
+      body,
       status: "complete",
       created_at: "2026-12-05T00:00:00Z",
-      evidence_links: [
-        { kind: "expense", label: "Live dinner", href: "/groups/7?expense=5", recordId: 5 },
-        { kind: "expense", label: "Removed dinner", href: "/groups/7?expense=6", recordId: 6 },
-        { kind: "balances", label: "Group balances", href: "/groups/7?tab=balances", recordId: null },
-      ],
+      evidence_links: evidenceLinks,
       attachments: [],
-    }]);
+    };
+  }
+
+  const balancesLink = { kind: "balances", label: "Group balances", href: "/groups/7?tab=balances", recordId: null };
+
+  it("keeps an explanation whose records are all still accessible", async () => {
+    db.sql.mockResolvedValueOnce([assistantRow([
+      { kind: "expense", label: "Dinner", href: "/groups/7?expense=5", recordId: 5 },
+      balancesLink,
+    ])]);
     db.sql.mockResolvedValueOnce([{ id: "5" }]);
-    const page = await loadConversationMessages(4, 7, 50);
-    expect(page.messages[0].links.map((link) => link.label)).toEqual(["Live dinner", "Group balances"]);
-    expect(db.sql.mock.calls[1].slice(1)).toEqual([7, [5, 6]]);
+    const page = await loadConversationMessages(4, 7, 1, 50);
+    expect(page.messages[0].body).toBe("You owe Ben $5.00");
+    expect(page.messages[0].links.map((link) => link.label)).toEqual(["Dinner", "Group balances"]);
+    const statement = (db.sql.mock.calls[1][0] as TemplateStringsArray).join("?");
+    expect(statement).toContain("group_members");
+    expect(statement).toContain("unit_id IS NULL");
+    expect(db.sql.mock.calls[1].slice(1)).toContain(1);
+  });
+
+  it("withholds an explanation when a linked expense was deleted", async () => {
+    db.sql.mockResolvedValueOnce([assistantRow([
+      { kind: "expense", label: "Dinner", href: "/groups/7?expense=5", recordId: 5 },
+      balancesLink,
+    ])]);
+    db.sql.mockResolvedValueOnce([]);
+    const page = await loadConversationMessages(4, 7, 1, 50);
+    expect(page.messages[0].body).toBe(WITHHELD_DEBT_BODY);
+    expect(page.messages[0].links).toEqual([balancesLink]);
+  });
+
+  it("withholds an explanation when a linked repayment is no longer accessible", async () => {
+    db.sql.mockResolvedValueOnce([assistantRow([
+      { kind: "expense", label: "Dinner", href: "/groups/7?expense=5", recordId: 5 },
+      { kind: "repayment", label: "Repayment (2026-12-02)", href: "/groups/7?tab=balances", recordId: 8 },
+      balancesLink,
+    ])]);
+    db.sql.mockResolvedValueOnce([{ id: "5" }]);
+    db.sql.mockResolvedValueOnce([]);
+    const page = await loadConversationMessages(4, 7, 1, 50);
+    expect(page.messages[0].body).toBe(WITHHELD_DEBT_BODY);
+    expect(page.messages[0].links.map((link) => link.kind)).toEqual(["balances"]);
+    const statement = (db.sql.mock.calls[2][0] as TemplateStringsArray).join("?");
+    expect(statement).toContain("settlements");
+    expect(statement).toContain("group_members");
+  });
+
+  it("withholds an explanation whose adjustment link has no record id", async () => {
+    db.sql.mockResolvedValueOnce([assistantRow([
+      { kind: "adjustment", label: "Adjustment: Trip", href: "/groups/7?tab=balances", recordId: null },
+    ])]);
+    const page = await loadConversationMessages(4, 7, 1, 50);
+    expect(page.messages[0].body).toBe(WITHHELD_DEBT_BODY);
+    expect(page.messages[0].links).toEqual([]);
+    expect(db.sql).toHaveBeenCalledTimes(1);
+  });
+
+  it("withholds an explanation when an adjustment is no longer visible", async () => {
+    db.sql.mockResolvedValueOnce([assistantRow([
+      { kind: "adjustment", label: "Adjustment: Trip", href: "/groups/7?tab=balances", recordId: 6 },
+    ])]);
+    db.sql.mockResolvedValueOnce([]);
+    const page = await loadConversationMessages(4, 7, 1, 50);
+    expect(page.messages[0].body).toBe(WITHHELD_DEBT_BODY);
+    const statement = (db.sql.mock.calls[1][0] as TemplateStringsArray).join("?");
+    expect(statement).toContain("group_obligations");
+    expect(statement).toContain("group_members");
+  });
+
+  it("keeps user messages and ordinary expense replies intact", async () => {
+    db.sql.mockResolvedValueOnce([{
+      id: 4, role: "assistant", body: "Ready to record dinner", status: "complete", created_at: "x", evidence_links: [], attachments: [],
+    }, {
+      id: 3, role: "user", body: "Dinner was $20", status: "complete", created_at: "x", evidence_links: [], attachments: [],
+    }]);
+    const page = await loadConversationMessages(4, 7, 1, 50);
+    expect(page.messages.map((message) => message.body)).toEqual(["Dinner was $20", "Ready to record dinner"]);
+    expect(db.sql).toHaveBeenCalledTimes(1);
+  });
+
+  it("applies the same visibility checks to archived pages", async () => {
+    db.sql.mockResolvedValueOnce([assistantRow([
+      { kind: "repayment", label: "Repayment (2026-12-02)", href: "/groups/7?tab=balances", recordId: 8 },
+    ])]);
+    db.sql.mockResolvedValueOnce([]);
+    const page = await loadConversationMessages(4, 7, 1, 50, 20);
+    expect(page.messages[0].body).toBe(WITHHELD_DEBT_BODY);
+    expect(db.sql.mock.calls[0].slice(1)).toContain(20);
   });
 
   it("stores evidence links with an appended assistant message", async () => {
@@ -460,5 +541,16 @@ describe("message evidence links", () => {
     const statement = (db.sql.mock.calls[0][0] as TemplateStringsArray).join("?");
     expect(statement).toContain("id >");
     expect(statement).toContain("id <");
+    expect(statement).toContain("evidence_links");
+    expect(statement).toContain("jsonb_array_length");
+  });
+
+  it("excludes assistant debt answers from the router history", async () => {
+    db.sql.mockResolvedValueOnce([{ role: "user", body: "hi" }]);
+    const history = await loadRouterHistory(4);
+    expect(history).toEqual([{ role: "user", body: "hi" }]);
+    const statement = (db.sql.mock.calls[0][0] as TemplateStringsArray).join("?");
+    expect(statement).toContain("NOT (role = 'assistant'");
+    expect(statement).toContain("jsonb_array_length(evidence_links) > 0");
   });
 });

@@ -45,6 +45,8 @@ describe("AI expense prompt structure", () => {
 
   it("asks only for observable output and never for hidden reasoning", () => {
     expect(SYSTEM_PROMPT).toMatch(/never output chain-of-thought/i);
+    expect(SYSTEM_PROMPT).toContain("lead-in sentence");
+    expect(SYSTEM_PROMPT).toContain("renders every canonical figure");
     expect(SYSTEM_PROMPT).not.toMatch(/chain[- ]of[- ]thought:?\s*(please|you)/i);
     expect(SYSTEM_PROMPT).not.toMatch(/think step by step/i);
     expect(SYSTEM_PROMPT).not.toMatch(/reason step by step/i);

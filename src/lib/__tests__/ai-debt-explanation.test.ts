@@ -14,7 +14,7 @@ import {
   inferTopic,
   matchMemberIds,
   resolveDebtContext,
-  validateModelDebtReply,
+  validateDebtLeadIn,
   type DebtExplanation,
 } from "../ai-debt-explanation";
 
@@ -275,47 +275,54 @@ function explanation(overrides: Partial<DebtExplanation> = {}): DebtExplanation 
   };
 }
 
-describe("canonical explanation formatting and reply validation", () => {
+describe("canonical explanation formatting and lead-in validation", () => {
   it("states the exact direction and amount", () => {
     const text = formatCanonicalDebtExplanation(explanation());
     expect(text).toContain("You owe Ben $12.34 in Eaters.");
     expect(text).toContain("Only Eaters's ledger is included");
   });
 
-  it("accepts a reply with the canonical amount and disclosure", () => {
-    expect(
-      validateModelDebtReply("After group netting, you owe Ben $12.34 in Eaters.", explanation())
-    ).toBe(true);
+  it("renders every repayment with payer, recipient, amount, and date", () => {
+    const text = formatCanonicalDebtExplanation(explanation({
+      repayments: [{ id: 8, payerId: 1, recipientId: 2, convertedCents: 250, date: "2026-12-02" }],
+    }));
+    expect(text).toContain("you paid Ben $2.50 on 2026-12-02.");
   });
 
-  it("accepts a reply that links only to server-provided evidence", () => {
-    expect(
-      validateModelDebtReply(
-        "After group netting, you owe Ben $12.34. See /groups/7?expense=5 for the dinner.",
-        explanation()
-      )
-    ).toBe(true);
+  it("renders a one-to-one adjustment with its exact amount and direction", () => {
+    const text = formatCanonicalDebtExplanation(explanation({
+      adjustments: [{ id: 8, title: "Trip split", kind: "one_to_one", viewerCents: -300, counterpartyCents: 300 }],
+    }));
+    expect(text).toContain("- Trip split (between you two): you owed Ben $3.00.");
   });
 
-  it("rejects a wrong amount", () => {
-    expect(validateModelDebtReply("You owe Ben $10.00 after netting.", explanation())).toBe(false);
+  it("renders a one-to-one adjustment that favors the viewer", () => {
+    const text = formatCanonicalDebtExplanation(explanation({
+      adjustments: [{ id: 8, title: "Trip split", kind: "one_to_one", viewerCents: 300, counterpartyCents: -300 }],
+    }));
+    expect(text).toContain("- Trip split (between you two): Ben owed you $3.00.");
   });
 
-  it("rejects a flipped direction", () => {
-    expect(validateModelDebtReply("Ben owes you $12.34 after netting.", explanation())).toBe(false);
+  it("accepts a short non-financial lead-in", () => {
+    expect(validateDebtLeadIn("Sure, here is the current breakdown.")).toBe(true);
+    expect(validateDebtLeadIn("Let me check the group ledger for you.")).toBe(true);
   });
 
-  it("rejects an invented link", () => {
-    expect(
-      validateModelDebtReply("You owe Ben $12.34 after netting. See /groups/9?expense=5", explanation())
-    ).toBe(false);
+  it.each([
+    ["numbers", "You owe Ben 12 dollars."],
+    ["currency symbols", "You owe Ben $12.34."],
+    ["links", "See /groups/7?expense=5 for the details."],
+    ["urls", "See https://example.com for the details."],
+    ["direction claims", "Ben owes you the difference."],
+    ["ledger terms", "After netting, here is the total."],
+    ["multiple lines", "Sure.\nHere is the breakdown."],
+    ["length", "Here is a very long conversational lead-in that keeps going past the allowed budget of one hundred and forty characters in total."],
+  ])("rejects a lead-in with %s", (_label, reply) => {
+    expect(validateDebtLeadIn(reply)).toBe(false);
   });
 
-  it("rejects a reply that hides the netting disclosure", () => {
-    expect(validateModelDebtReply("You owe Ben $12.34.", explanation())).toBe(false);
-    expect(
-      validateModelDebtReply("You owe Ben $12.34.", explanation({ incompleteAttribution: false }))
-    ).toBe(true);
+  it("rejects an empty lead-in", () => {
+    expect(validateDebtLeadIn("   ")).toBe(false);
   });
 });
 
@@ -368,6 +375,52 @@ describe("canonical computation details", () => {
       { id: 8, title: "Adjustment", kind: "one_to_one", viewerCents: 300, counterpartyCents: -300 },
     ]);
     expect(result.links.some((link) => link.href === "/groups/7?tab=balances")).toBe(true);
+  });
+
+  it("requires ordinary visibility on every evidence lookup", async () => {
+    balancesMock.mockResolvedValue([
+      { userId: 1, displayName: "Ada", netCents: 0 },
+      { userId: 2, displayName: "Ben", netCents: 0 },
+    ]);
+    db.sql.mockResolvedValueOnce([]).mockResolvedValueOnce([]).mockResolvedValueOnce([]);
+    await computeCanonicalDebtExplanation({
+      groupId: 7,
+      groupName: "Eaters",
+      currency: "USD",
+      viewerId: 1,
+      counterpartyId: 2,
+    });
+    expect(db.sql).toHaveBeenCalledTimes(3);
+    for (const call of db.sql.mock.calls) {
+      const statement = (call[0] as TemplateStringsArray).join("?");
+      expect(statement).toContain("group_members");
+      expect(call.slice(1)).toContain(1);
+    }
+  });
+
+  it("gives every repayment link its concrete record id", async () => {
+    balancesMock.mockResolvedValue([
+      { userId: 1, displayName: "Ada", netCents: 0 },
+      { userId: 2, displayName: "Ben", netCents: 0 },
+    ]);
+    db.sql
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([
+        { id: 8, payer_id: 1, recipient_id: 2, converted_cents: 250, settled_date: "2026-12-02" },
+        { id: 9, payer_id: 2, recipient_id: 1, converted_cents: 100, settled_date: "2026-12-02" },
+      ])
+      .mockResolvedValueOnce([]);
+    const result = await computeCanonicalDebtExplanation({
+      groupId: 7,
+      groupName: "Eaters",
+      currency: "USD",
+      viewerId: 1,
+      counterpartyId: 2,
+    });
+    const repaymentLinks = result.links.filter((link) => link.kind === "repayment");
+    expect(repaymentLinks.map((link) => link.recordId)).toEqual([8, 9]);
+    expect(repaymentLinks.every((link) => link.href === "/groups/7?tab=balances")).toBe(true);
+    expect(result.links.filter((link) => link.recordId === null).map((link) => link.kind)).toEqual(["balances"]);
   });
 
   it("flags an equal split that rounded cents", async () => {

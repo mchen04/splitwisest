@@ -21,7 +21,7 @@ export const GET = privateHandler(async (req: NextRequest, { params }: Ctx) => {
   const beforeParam = req.nextUrl.searchParams.get("before");
   const before = beforeParam && Number.isInteger(Number(beforeParam)) ? Number(beforeParam) : null;
   const history = conversation
-    ? await loadConversationMessages(conversation.id, groupId, 50, before)
+    ? await loadConversationMessages(conversation.id, groupId, user.id, 50, before)
     : { messages: [], hasMore: false };
   const activeDraft = conversation ? await loadActiveDraft(conversation.id, user.id) : null;
   return privateJson(req, {

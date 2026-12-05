@@ -124,6 +124,27 @@ describe("summary construction", () => {
     expect(summary.userNotes).toEqual([]);
   });
 
+  it("keeps no record details from an obsolete assistant debt answer", () => {
+    const summary = buildCompactionSummary({
+      previous: null,
+      viewerId: 1,
+      members,
+      messages: [
+        { role: "user", body: "Why do I owe Ben?" },
+        { role: "assistant", body: "Dinner on 2026-12-01: you owe Ben $12.34. See /groups/7?expense=5." },
+        { role: "user", body: "Thanks" },
+      ],
+    });
+    const json = JSON.stringify(summary);
+    expect(json).not.toContain("/groups/");
+    expect(json).not.toContain("Dinner");
+    expect(summary.openIntent).not.toMatch(/\d/);
+    for (const note of summary.userNotes) expect(note).not.toMatch(/\d/);
+    expect(summary.activeTopic).toBe("debt_explanation");
+    expect(summary.lastCounterpartyUserId).toBe(2);
+    expect(summary.openIntent).toBe("Thanks");
+  });
+
   it("keeps a protected counterparty only while they remain a member", () => {
     const previous = {
       schemaVersion: 1 as const,

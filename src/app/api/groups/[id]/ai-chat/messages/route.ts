@@ -16,7 +16,7 @@ import {
   computeCanonicalDebtExplanation,
   formatCanonicalDebtExplanation,
   resolveDebtContext,
-  validateModelDebtReply,
+  validateDebtLeadIn,
   type DebtEvidenceLink,
 } from "@/lib/ai-debt-explanation";
 import { compactionConfig, maybeCompactConversation } from "@/lib/ai-chat-compaction";
@@ -158,7 +158,7 @@ export const POST = handler(async (req: NextRequest, { params }: Ctx) => {
       routerMeta: args.routerMeta ?? undefined,
       evidenceLinks: args.links ?? [],
     });
-    const page = await loadConversationMessages(conversationId, groupId, 50);
+    const page = await loadConversationMessages(conversationId, groupId, user.id, 50);
     return NextResponse.json({
       messages: page.messages,
       activeDraft: await loadActiveDraft(conversationId, user.id),
@@ -238,8 +238,8 @@ export const POST = handler(async (req: NextRequest, { params }: Ctx) => {
       await requireAiChatGroup(groupId, user.id);
       routerMeta = routed.meta;
       const parsed = parseModelOutput(routed.content);
-      if ((parsed.action === "chat" || parsed.action === "clarify") && validateModelDebtReply(parsed.reply, explanation)) {
-        body = parsed.reply;
+      if ((parsed.action === "chat" || parsed.action === "clarify") && validateDebtLeadIn(parsed.reply)) {
+        body = `${parsed.reply.trim()}\n\n${formatCanonicalDebtExplanation(explanation)}`;
       }
     } catch (error) {
       if (!(error instanceof RouterError)) throw error;
