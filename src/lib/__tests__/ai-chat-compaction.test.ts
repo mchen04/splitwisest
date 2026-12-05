@@ -296,3 +296,57 @@ describe("latest compaction loading", () => {
     expect(await loadLatestCompaction(4)).toBeNull();
   });
 });
+
+describe("summary counterparty resolution", () => {
+  const previous = {
+    schemaVersion: 1 as const,
+    activeTopic: "debt_explanation" as const,
+    lastCounterpartyUserId: 3,
+    openIntent: "",
+    userNotes: [],
+  };
+
+  it("prefers a member named in newer messages over the stored counterparty", () => {
+    const summary = buildCompactionSummary({
+      previous,
+      messages: [
+        { role: "user", body: "Why do I owe Ben?" },
+        { role: "assistant", body: "Here is why." },
+        { role: "user", body: "Thanks" },
+      ],
+      members,
+      viewerId: 1,
+    });
+    expect(summary.lastCounterpartyUserId).toBe(2);
+  });
+
+  it("keeps the stored counterparty when newer messages name nobody", () => {
+    const summary = buildCompactionSummary({
+      previous,
+      messages: [{ role: "user", body: "Break that down" }],
+      members,
+      viewerId: 1,
+    });
+    expect(summary.lastCounterpartyUserId).toBe(3);
+  });
+
+  it("does not reuse a stored counterparty when the latest message is ambiguous", () => {
+    const summary = buildCompactionSummary({
+      previous,
+      messages: [{ role: "user", body: "Ben and Cy?" }],
+      members,
+      viewerId: 1,
+    });
+    expect(summary.lastCounterpartyUserId).toBeNull();
+  });
+
+  it("drops a stored counterparty who is no longer a member", () => {
+    const summary = buildCompactionSummary({
+      previous,
+      messages: [{ role: "user", body: "Break that down" }],
+      members: members.filter((member) => member.id !== 3),
+      viewerId: 1,
+    });
+    expect(summary.lastCounterpartyUserId).toBeNull();
+  });
+});

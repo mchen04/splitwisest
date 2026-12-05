@@ -106,7 +106,7 @@ const CROSS_GROUP_PATTERNS = [
 
 const DEBT_SIGNAL = /\b(owe|owes|owed)\b/i;
 const BALANCE_SIGNAL = /\b(balance|balances|settle|settled|settlement)\b/i;
-const QUESTION_SIGNAL = /\b(why|how|explain|break|show|what|detail|breakdown|much)\b/i;
+const QUESTION_SIGNAL = /\b(why|how|explain|tell|break|show|what|detail|breakdown|much)\b/i;
 const ENTRY_SIGNAL = /\b(paid|pay|split|add|record|log|expense|receipt|spent)\b/i;
 const SHORTHAND_PATTERNS = [
   /^why\b/i,
@@ -128,14 +128,73 @@ export function inferTopic(text: string): AiActiveTopic {
   return "general";
 }
 
+export function resolveDebtContext(args: {
+  userBodies: string[];
+  members: MemberRef[];
+  viewerId: number;
+  fallbackTopic: AiActiveTopic | null;
+  fallbackCounterpartyUserId: number | null;
+}): { lastTopic: AiActiveTopic | null; lastCounterpartyUserId: number | null } {
+  const lastTopic = args.userBodies.map((body) => inferTopic(body)).find((topic) => topic !== "general") ??
+    args.fallbackTopic;
+  for (const body of args.userBodies) {
+    const matched = matchMemberIds(body, args.members, args.viewerId);
+    if (matched.length === 1) return { lastTopic, lastCounterpartyUserId: matched[0] };
+    if (matched.length > 1) return { lastTopic, lastCounterpartyUserId: null };
+  }
+  const memberIds = new Set(args.members.map((member) => member.id));
+  const fallback = args.fallbackCounterpartyUserId;
+  return { lastTopic, lastCounterpartyUserId: fallback !== null && memberIds.has(fallback) ? fallback : null };
+}
+
 function isShorthand(text: string): boolean {
   const trimmed = text.trim();
   return SHORTHAND_PATTERNS.some((pattern) => pattern.test(trimmed));
 }
 
+const NON_GROUP_HINTS = new Set([
+  "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+  "january", "february", "march", "april", "may", "june", "july", "august", "september",
+  "october", "november", "december",
+  "me", "you", "us", "them", "him", "her", "it", "this", "that", "these", "those",
+  "today", "yesterday", "tomorrow", "tonight", "the", "my", "our", "their", "his",
+  "money", "cash", "lunch", "dinner", "breakfast", "coffee", "rent", "taxi", "uber",
+]);
+
+const HINT_NAME = "[A-Z][\\w'&-]*(?:\\s+[A-Z][\\w'&-]*){0,2}";
+const GROUP_HINT_PATTERNS = [
+  new RegExp(`\\b(?:in|from)\\s+(${HINT_NAME})\\s+group\\b`),
+  new RegExp(`\\bgroup\\s+(${HINT_NAME})\\b`),
+  new RegExp(`\\b(${HINT_NAME})\\s+group\\b`),
+  new RegExp(`\\boutside\\s+(?:of\\s+)?(${HINT_NAME})\\b`),
+  new RegExp(`\\b(?:in|from)\\s+(${HINT_NAME})\\b`),
+];
+
+function normalizedName(value: string): string {
+  return value
+    .toLowerCase()
+    .replace(/[’']s\b/g, "")
+    .replace(/[^a-z0-9\s&-]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 function groupHint(text: string): string | null {
-  const match = text.match(/\b(?:in|from|for|about|across|outside)\s+([A-Z][\w'&-]*(?:\s+[A-Z][\w'&-]*)?)/);
-  return match ? match[1].trim() : null;
+  for (const pattern of GROUP_HINT_PATTERNS) {
+    const match = text.match(pattern);
+    if (match) return match[1].trim();
+  }
+  return null;
+}
+
+function isExcludedHint(hint: string, groupName: string, members: MemberRef[]): boolean {
+  const normalized = normalizedName(hint);
+  if (!normalized) return true;
+  if (NON_GROUP_HINTS.has(normalized)) return true;
+  if (normalized === normalizedName(groupName)) return true;
+  return members.some((member) =>
+    normalized === normalizedName(member.displayName) || normalized === normalizedName(member.username)
+  );
 }
 
 export function classifyDebtIntent(args: {
@@ -150,7 +209,7 @@ export function classifyDebtIntent(args: {
   const text = args.text.trim();
   if (!text || args.hasReceiptImages) return { kind: "none" };
   const hint = groupHint(text);
-  const mentionsOtherGroup = hint !== null && hint.toLowerCase() !== args.groupName.trim().toLowerCase();
+  const mentionsOtherGroup = hint !== null && !isExcludedHint(hint, args.groupName, args.members);
   const crossGroup = CROSS_GROUP_PATTERNS.some((pattern) => pattern.test(text)) || mentionsOtherGroup;
   if (crossGroup && (hasDebtSignal(text) || /\bgroup/.test(text.toLowerCase()))) {
     return { kind: "cross_group_denied", requestedGroupHint: hint };
@@ -225,6 +284,7 @@ interface ExpenseShareRow {
   currency: string;
   expense_date: string;
   payer_id: number | string;
+  split_method: string;
   user_id: number | string;
   share_cents: number | string;
 }
@@ -260,7 +320,7 @@ export async function computeCanonicalDebtExplanation(args: {
 
   const expenseRows = await sql`
     SELECT e.id, e.title, e.amount_cents, e.converted_cents, e.currency,
-      to_char(e.expense_date, 'YYYY-MM-DD') AS expense_date, e.payer_id,
+      to_char(e.expense_date, 'YYYY-MM-DD') AS expense_date, e.payer_id, e.split_method,
       es.user_id, es.share_cents
     FROM expenses e
     JOIN expense_shares es ON es.expense_id = e.id
@@ -282,6 +342,7 @@ export async function computeCanonicalDebtExplanation(args: {
     currency: string;
     date: string;
     payerId: number;
+    splitMethod: string;
     shares: { userId: number; shareCents: number }[];
   }>();
   for (const raw of expenseRows as ExpenseShareRow[]) {
@@ -294,6 +355,7 @@ export async function computeCanonicalDebtExplanation(args: {
       currency: raw.currency,
       date: raw.expense_date,
       payerId: Number(raw.payer_id),
+      splitMethod: raw.split_method,
       shares: [],
     };
     entry.shares.push({ userId: Number(raw.user_id), shareCents: Number(raw.share_cents) });
@@ -310,7 +372,10 @@ export async function computeCanonicalDebtExplanation(args: {
     });
     const viewerShare = converted.get(args.viewerId)?.cents ?? 0;
     const counterpartyShare = converted.get(args.counterpartyId)?.cents ?? 0;
-    const rounded = [...converted.values()].some((share) => share.rounded);
+    const convertedRounded = [...converted.values()].some((share) => share.rounded);
+    const equalSplitRounded = entry.splitMethod === "equal" && entry.shares.length > 1 &&
+      new Set(entry.shares.map((share) => share.shareCents)).size > 1;
+    const rounded = convertedRounded || equalSplitRounded;
     expenseBreakdown.push({
       id: entry.id,
       title: entry.title,
@@ -398,7 +463,10 @@ export async function computeCanonicalDebtExplanation(args: {
     });
   }
 
-  const directBilateralNetCents = bilateralExpenseNetCents + settlementNetCents;
+  const oneToOneAdjustmentNetCents = adjustments
+    .filter((adjustment) => adjustment.kind === "one_to_one")
+    .reduce((sum, adjustment) => sum + adjustment.viewerCents, 0);
+  const directBilateralNetCents = bilateralExpenseNetCents + settlementNetCents + oneToOneAdjustmentNetCents;
   const nettingDeltaCents = canonicalSignedCents - directBilateralNetCents;
   const driftCents = balances.reduce((sum, balance) => sum + balance.netCents, 0);
   const multiPartyAdjustments = adjustments.filter((adjustment) => adjustment.kind === "multi_party");

@@ -1,13 +1,19 @@
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
-vi.mock("../db", () => ({ sql: vi.fn() }));
+const db = vi.hoisted(() => ({ sql: vi.fn() }));
+const balancesMock = vi.hoisted(() => vi.fn());
+
+vi.mock("../db", () => ({ sql: db.sql }));
+vi.mock("../balances", () => ({ groupBalances: balancesMock }));
 
 import {
   classifyDebtIntent,
+  computeCanonicalDebtExplanation,
   convertExpenseShares,
   formatCanonicalDebtExplanation,
   inferTopic,
   matchMemberIds,
+  resolveDebtContext,
   validateModelDebtReply,
   type DebtExplanation,
 } from "../ai-debt-explanation";
@@ -104,10 +110,89 @@ describe("debt intent classification", () => {
     expect(classifyDebtIntent({ ...base, text: "Why do I owe Ben in Eaters?" }).kind).toBe("debt_query");
   });
 
+  it.each([
+    "Why do I owe Bob from Friday?",
+    "Tell me about Alice's balance",
+    "Why do I owe money for Alice?",
+    "Why do I owe Ben in March?",
+  ])("does not mistake a person, weekday, or month for another group: %s", (text) => {
+    expect(classifyDebtIntent({ ...base, text }).kind).not.toBe("cross_group_denied");
+  });
+
+  it("does not treat a member name after a preposition as another group", () => {
+    const named = [...members, { id: 4, displayName: "Paris", username: "paris" }];
+    const intent = classifyDebtIntent({ ...base, members: named, text: "Why do I owe Ben in Paris?" });
+    expect(intent.kind).toBe("debt_query");
+    expect(intent.kind === "debt_query" ? intent.ambiguousMemberIds : []).toEqual([2, 4]);
+  });
+
+  it.each([
+    "Why do I owe Alice in Weekend Trip?",
+    "Why do I owe Ben in Tokyo Trip group?",
+    "Show me the Tokyo Trip group balance",
+  ])("still denies explicit other-group requests: %s", (text) => {
+    expect(classifyDebtIntent({ ...base, text }).kind).toBe("cross_group_denied");
+  });
+
   it("leaves receipt and expense-entry messages alone", () => {
     expect(classifyDebtIntent({ ...base, text: "Why do I owe Ben?", hasReceiptImages: true }).kind).toBe("none");
     expect(classifyDebtIntent({ ...base, text: "I paid $20 for lunch with Ben" }).kind).toBe("none");
     expect(classifyDebtIntent({ ...base, text: "actually Ben paid" }).kind).toBe("none");
+  });
+});
+
+describe("recent-first debt context", () => {
+  const context = { members, viewerId: 1, fallbackTopic: "debt_explanation" as const };
+
+  it("prefers a counterparty named in the latest history over the stored one", () => {
+    expect(
+      resolveDebtContext({
+        ...context,
+        userBodies: ["Why do I owe Cy?", "Why do I owe Ben?"],
+        fallbackCounterpartyUserId: 2,
+      })
+    ).toEqual({ lastTopic: "debt_explanation", lastCounterpartyUserId: 3 });
+  });
+
+  it("falls back to the stored counterparty when recent messages name nobody", () => {
+    expect(
+      resolveDebtContext({
+        ...context,
+        userBodies: ["Break that down"],
+        fallbackCounterpartyUserId: 2,
+      })
+    ).toEqual({ lastTopic: "debt_explanation", lastCounterpartyUserId: 2 });
+  });
+
+  it("drops a stored counterparty who left the group", () => {
+    expect(
+      resolveDebtContext({
+        ...context,
+        members: members.filter((member) => member.id !== 2),
+        userBodies: ["How much now?"],
+        fallbackCounterpartyUserId: 2,
+      }).lastCounterpartyUserId
+    ).toBeNull();
+  });
+
+  it("does not reuse a stored counterparty when the latest message is ambiguous", () => {
+    expect(
+      resolveDebtContext({
+        ...context,
+        userBodies: ["Ben and Cy?"],
+        fallbackCounterpartyUserId: 2,
+      }).lastCounterpartyUserId
+    ).toBeNull();
+  });
+
+  it("infers the topic from recent messages before falling back", () => {
+    expect(
+      resolveDebtContext({
+        ...context,
+        userBodies: ["I paid $20 for lunch"],
+        fallbackCounterpartyUserId: 2,
+      }).lastTopic
+    ).toBe("expense_entry");
   });
 });
 
@@ -231,5 +316,106 @@ describe("canonical explanation formatting and reply validation", () => {
     expect(
       validateModelDebtReply("You owe Ben $12.34.", explanation({ incompleteAttribution: false }))
     ).toBe(true);
+  });
+});
+
+describe("canonical computation details", () => {
+  beforeEach(() => {
+    db.sql.mockReset();
+    balancesMock.mockReset();
+  });
+
+  function expenseRow(overrides: Record<string, unknown> = {}) {
+    return {
+      id: 5,
+      title: "Dinner",
+      amount_cents: 1000,
+      converted_cents: 1000,
+      currency: "USD",
+      expense_date: "2026-12-01",
+      payer_id: 1,
+      split_method: "equal",
+      user_id: 1,
+      share_cents: 500,
+      ...overrides,
+    };
+  }
+
+  it("counts a one-to-one adjustment in the bilateral net", async () => {
+    balancesMock.mockResolvedValue([
+      { userId: 1, displayName: "Ada", netCents: 300 },
+      { userId: 2, displayName: "Ben", netCents: -300 },
+    ]);
+    db.sql
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([
+        { id: 8, title: "Adjustment", side: "owes", user_id: 2, share_cents: 300 },
+        { id: 8, title: "Adjustment", side: "receives", user_id: 1, share_cents: 300 },
+      ]);
+    const result = await computeCanonicalDebtExplanation({
+      groupId: 7,
+      groupName: "Eaters",
+      currency: "USD",
+      viewerId: 1,
+      counterpartyId: 2,
+    });
+    expect(result.direction).toBe("counterparty_owes_viewer");
+    expect(result.canonicalTransferCents).toBe(300);
+    expect(result.directBilateralNetCents).toBe(300);
+    expect(result.nettingDeltaCents).toBe(0);
+    expect(result.adjustments).toEqual([
+      { id: 8, title: "Adjustment", kind: "one_to_one", viewerCents: 300, counterpartyCents: -300 },
+    ]);
+    expect(result.links.some((link) => link.href === "/groups/7?tab=balances")).toBe(true);
+  });
+
+  it("flags an equal split that rounded cents", async () => {
+    balancesMock.mockResolvedValue([
+      { userId: 1, displayName: "Ada", netCents: 333 },
+      { userId: 2, displayName: "Ben", netCents: -333 },
+      { userId: 3, displayName: "Cy", netCents: 0 },
+    ]);
+    db.sql
+      .mockResolvedValueOnce([
+        expenseRow({ user_id: 1, share_cents: 334 }),
+        expenseRow({ user_id: 2, share_cents: 333 }),
+        expenseRow({ user_id: 3, share_cents: 333 }),
+      ])
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([]);
+    const result = await computeCanonicalDebtExplanation({
+      groupId: 7,
+      groupName: "Eaters",
+      currency: "USD",
+      viewerId: 1,
+      counterpartyId: 2,
+    });
+    expect(result.expenses[0].rounded).toBe(true);
+    expect(result.roundingNote).toContain("Dinner");
+    expect(result.attributionDisclosures.join(" ")).toContain("largest remainder");
+  });
+
+  it("does not flag an exact split with uneven shares", async () => {
+    balancesMock.mockResolvedValue([
+      { userId: 1, displayName: "Ada", netCents: 400 },
+      { userId: 2, displayName: "Ben", netCents: -400 },
+    ]);
+    db.sql
+      .mockResolvedValueOnce([
+        expenseRow({ split_method: "exact", user_id: 1, share_cents: 600 }),
+        expenseRow({ split_method: "exact", user_id: 2, share_cents: 400 }),
+      ])
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([]);
+    const result = await computeCanonicalDebtExplanation({
+      groupId: 7,
+      groupName: "Eaters",
+      currency: "USD",
+      viewerId: 1,
+      counterpartyId: 2,
+    });
+    expect(result.expenses[0].rounded).toBe(false);
+    expect(result.roundingNote).toBeNull();
   });
 });

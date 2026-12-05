@@ -111,16 +111,23 @@ export function buildCompactionSummary(args: {
       break;
     }
   }
-  let lastCounterpartyUserId = args.previous?.lastCounterpartyUserId ?? null;
-  if (lastCounterpartyUserId !== null && !memberIds.has(lastCounterpartyUserId)) lastCounterpartyUserId = null;
-  if (lastCounterpartyUserId === null) {
-    for (let index = userMessages.length - 1; index >= 0; index--) {
-      const matched = matchMemberIds(userMessages[index], args.members, args.viewerId);
-      if (matched.length === 1) {
-        lastCounterpartyUserId = matched[0];
-        break;
-      }
+  let lastCounterpartyUserId: number | null = null;
+  let namedInNewerMessages = false;
+  for (let index = userMessages.length - 1; index >= 0; index--) {
+    const matched = matchMemberIds(userMessages[index], args.members, args.viewerId);
+    if (matched.length === 1) {
+      lastCounterpartyUserId = matched[0];
+      namedInNewerMessages = true;
+      break;
     }
+    if (matched.length > 1) {
+      namedInNewerMessages = true;
+      break;
+    }
+  }
+  if (!namedInNewerMessages) {
+    const previous = args.previous?.lastCounterpartyUserId ?? null;
+    lastCounterpartyUserId = previous !== null && memberIds.has(previous) ? previous : null;
   }
   const notes: string[] = [];
   for (const body of userMessages.slice(-MAX_USER_NOTES)) {

@@ -15,7 +15,7 @@ import {
   classifyDebtIntent,
   computeCanonicalDebtExplanation,
   formatCanonicalDebtExplanation,
-  inferTopic,
+  resolveDebtContext,
   validateModelDebtReply,
   type DebtEvidenceLink,
 } from "@/lib/ai-debt-explanation";
@@ -175,14 +175,24 @@ export const POST = handler(async (req: NextRequest, { params }: Ctx) => {
     });
   }
 
-  const previousUserBody = [...history].reverse().find((message) => message.role === "user")?.body ?? "";
+  const recentUserBodies = [...history]
+    .reverse()
+    .filter((message) => message.role === "user")
+    .map((message) => message.body);
+  const { lastTopic, lastCounterpartyUserId } = resolveDebtContext({
+    userBodies: recentUserBodies,
+    members: context.members,
+    viewerId: user.id,
+    fallbackTopic: summary?.activeTopic ?? null,
+    fallbackCounterpartyUserId: summary?.lastCounterpartyUserId ?? null,
+  });
   const intent = classifyDebtIntent({
     text,
     viewerId: user.id,
     groupName: group.name,
     members: context.members,
-    lastTopic: summary?.activeTopic ?? inferTopic(previousUserBody),
-    lastCounterpartyUserId: summary?.lastCounterpartyUserId ?? null,
+    lastTopic,
+    lastCounterpartyUserId,
     hasReceiptImages: receipts.length > 0,
   });
 
