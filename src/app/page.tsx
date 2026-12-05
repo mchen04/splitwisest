@@ -120,7 +120,7 @@ export default function Dashboard() {
             </Link>
           </div>
         )}
-        <h1 className="hidden min-h-11 items-center text-body font-medium text-ink-soft md:flex">{currencies.length > 1 ? "Your balances" : "Your balance"}</h1>
+        <h1 className="flex min-h-11 items-center text-body font-medium text-ink-soft">{currencies.length > 1 ? "Your balances" : "Your balance"}</h1>
         {friends === null && friendsError ? (
           <p role="alert" className="min-h-11 py-2.5 text-body text-ink-soft">Your balance could not load. <button type="button" onClick={reloadFriends} className="inline-flex min-h-[var(--control-h-sm)] items-center font-semibold text-accent">Try again</button></p>
         ) : friends === null ? (

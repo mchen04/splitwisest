@@ -513,7 +513,7 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
               type="button"
               onClick={() => setTab("balances")}
               title="Show who owes who"
-              className="mt-0.5 flex max-w-full flex-wrap gap-x-1.5 text-left text-body text-[var(--group-muted)] hover:underline lg:@min-[44rem]:col-span-full lg:@min-[44rem]:mt-0 lg:@min-[44rem]:justify-self-end"
+              className="mt-0.5 flex min-h-[var(--control-h)] max-w-full flex-wrap items-center gap-x-1.5 py-1 text-left text-body text-[var(--group-muted)] hover:underline lg:@min-[44rem]:col-span-full lg:@min-[44rem]:mt-0 lg:@min-[44rem]:min-h-0 lg:@min-[44rem]:justify-self-end lg:@min-[44rem]:py-0"
             >
               {oneDirection && <span>{mySuggestions[0].from === me?.id ? "to" : "from"}</span>}
               {mySuggestions.slice(0, 3).map((s, i) => (
@@ -535,7 +535,7 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
           horizontal strip. Below lg it would squeeze the list, so member nets
           move into the Balances tab there, as on phones. */}
       <div className="md:flex md:min-h-0 md:flex-1 md:gap-2.5">
-      <Card className="hidden lg:flex lg:min-h-0 lg:w-52 lg:shrink-0 lg:flex-col">
+      <Card className="hidden lg:flex lg:min-h-0 lg:w-64 lg:shrink-0 lg:flex-col">
         <CardHeader title="Members" meta={detail ? detail.members.length : undefined} />
         {detail && detail.balances.length > 8 && (
           <div className="border-b border-line p-2">
