@@ -40,3 +40,4 @@ Read the selected recipe before running it.
 - [Balances](balances.md) covers debt rows and whole-yen totals.
 - [Custom units](units.md) covers group units, auto-reconcile, unit repayments, and money isolation.
 - [Custom units](units.md) also covers the stale read-cache upgrade, injection, isolation, and negative control.
+- [AI expense chat](ai-expense-chat.md) covers the group-flagged private AI expense assistant, receipt uploads, editable preview, idempotent confirm, and flag rollback.

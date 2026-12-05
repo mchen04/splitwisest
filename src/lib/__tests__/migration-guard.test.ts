@@ -16,6 +16,7 @@ describe("migration row guard", () => {
     ["migrations/20260929_group_balances_create_requests.sql", ["group_obligations", "schema_migrations"]],
     ["migrations/20260929_group_balances_parent_check.sql", ["schema_migrations"]],
     ["migrations/20260929_group_balances_immutable_allocations.sql", ["schema_migrations"]],
+    ["migrations/20261205_ai_expense_chat.sql", ["groups", "schema_migrations"]],
   ])("plans %s", (name, guarded) => {
     const plan = planMigration(file(name));
     expect(plan.guarded).toEqual(guarded);
