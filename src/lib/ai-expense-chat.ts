@@ -5,6 +5,7 @@ import { ExpenseBody, validateExpenseActors, validateExpenseShares, type Expense
 import { convert } from "./fx";
 import { fmtMoney } from "./money";
 import {
+  STALE_PREVIEW_MESSAGE,
   buildDraftPreview,
   coerceDraft,
   normalizeDraftInput,
@@ -125,7 +126,7 @@ export function interpretConfirmResult(row: ConfirmRow | undefined, confirmReque
   }
   if (row.prior_state === "cancelled") throw new DomainError("That expense preview was cancelled.", 409);
   if (row.revision_matches !== true) {
-    throw new DomainError("This preview changed in another tab. Review the latest preview before recording.", 409);
+    throw new DomainError(STALE_PREVIEW_MESSAGE, 409);
   }
   throw new DomainError("That expense preview could not be recorded.", 409);
 }

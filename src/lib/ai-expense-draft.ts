@@ -385,10 +385,8 @@ function canonicalize(value: unknown): unknown {
   return value;
 }
 
-export function canonicalDraftJson(value: unknown): string {
-  return JSON.stringify(canonicalize(value));
-}
+export const STALE_PREVIEW_MESSAGE = "This preview changed in another tab. Review the latest preview before recording.";
 
 export function draftContentEquals(left: unknown, right: unknown): boolean {
-  return canonicalDraftJson(left) === canonicalDraftJson(right);
+  return JSON.stringify(canonicalize(left)) === JSON.stringify(canonicalize(right));
 }

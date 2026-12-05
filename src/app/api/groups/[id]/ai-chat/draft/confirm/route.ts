@@ -4,7 +4,7 @@ import { handler, notFound } from "@/lib/api";
 import { requireUser } from "@/lib/auth";
 import { parseGroupId } from "@/lib/groups";
 import { DomainError } from "@/lib/errors";
-import { draftContentEquals } from "@/lib/ai-expense-draft";
+import { STALE_PREVIEW_MESSAGE, draftContentEquals } from "@/lib/ai-expense-draft";
 import {
   confirmDraft,
   loadAiChatContext,
@@ -15,8 +15,6 @@ import {
 } from "@/lib/ai-expense-chat";
 
 type Ctx = { params: Promise<{ id: string }> };
-
-const STALE_MESSAGE = "This preview changed in another tab. Review the latest preview before recording.";
 
 const Body = z.object({
   draftId: z.number().int().positive(),
@@ -46,13 +44,13 @@ export const POST = handler(async (req: NextRequest, { params }: Ctx) => {
     throw new DomainError("A newer version of this preview was already recorded.", 409);
   }
   if (existing.state === "cancelled") throw new DomainError("That expense preview was cancelled.", 409);
-  if (existing.revision !== body.revision) throw new DomainError(STALE_MESSAGE, 409);
+  if (existing.revision !== body.revision) throw new DomainError(STALE_PREVIEW_MESSAGE, 409);
   const context = await loadAiChatContext(groupId, user.id, group.name, group.currency);
   const memberIds = new Set(context.members.map((member) => member.id));
   const categoryIds = new Set(context.categories.map((category) => category.id));
   if (body.draft !== undefined) {
     const submitted = parseDraftInput(body.draft, memberIds, categoryIds);
-    if (!draftContentEquals(submitted, existing.draft_json)) throw new DomainError(STALE_MESSAGE, 409);
+    if (!draftContentEquals(submitted, existing.draft_json)) throw new DomainError(STALE_PREVIEW_MESSAGE, 409);
   }
   const draft = parseDraftInput(existing.draft_json, memberIds, categoryIds);
   const outcome = await confirmDraft({

@@ -4,6 +4,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, Check, ImagePlus, SendHorizonal, Sparkles, X } from "lucide-react";
 import { api, apiCached, ApiClientError, amountInputToCents, CURRENCIES, useApiData } from "@/lib/client";
 import {
+  STALE_PREVIEW_MESSAGE,
   buildDraftPreview,
   draftContentEquals,
   type AiDraftInput,
@@ -151,7 +152,7 @@ export function AiExpenseChatPane({
     onConflict: async () => {
       setDraftError(null);
       setConfirmError(null);
-      setNotice("This preview changed in another tab. Review the latest preview before recording.");
+      setNotice(STALE_PREVIEW_MESSAGE);
       await reloadFresh();
     },
     onError: (error) => {
@@ -389,7 +390,7 @@ export function AiExpenseChatPane({
     } catch (err) {
       if (err instanceof ApiClientError && err.status === 409) {
         setConfirmError(null);
-        setNotice("This preview changed in another tab. Review the latest preview before recording.");
+        setNotice(STALE_PREVIEW_MESSAGE);
         await reloadFresh();
       } else {
         setConfirmError(err instanceof ApiClientError ? err.message : "Could not record this expense.");

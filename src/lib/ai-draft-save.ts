@@ -27,10 +27,6 @@ export class DraftSaveCoordinator<TFields, TPayload> {
     this.current = payload;
   }
 
-  getCurrent(): TPayload | null {
-    return this.current;
-  }
-
   save(fields: TFields | null): Promise<TPayload | null> {
     if (fields === null) return Promise.resolve(null);
     const generation = this.generation;
