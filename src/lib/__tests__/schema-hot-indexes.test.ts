@@ -3,7 +3,12 @@ import { neon, neonConfig } from "@neondatabase/serverless";
 import { describe, expect, it } from "vitest";
 import { planMigration } from "../../../scripts/migration-guard";
 
-const migrations = ["20261030_expense_share_cover_index", "20261030_expense_date_index", "20261030_message_participant_index"];
+const migrations = [
+  "20261030_expense_share_cover_index",
+  "20261030_expense_date_index",
+  "20261030_message_participant_index",
+  "20261205_activity_hot_indexes",
+];
 const scripts = migrations.map((name) => readFileSync(`scripts/migrations/${name}.sql`, "utf8"));
 const databaseUrl = process.env.SCHEMA_TEST_DATABASE_URL;
 const proxyUrl = process.env.SCHEMA_TEST_PROXY_URL;

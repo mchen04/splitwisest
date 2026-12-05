@@ -851,6 +851,12 @@ async function main() {
     ON activity (actor_id, id) WHERE group_id IS NULL`;
   await sql`CREATE INDEX IF NOT EXISTS activity_visible_users_idx
     ON activity USING gin ((data->'visibleUserIds')) WHERE group_id IS NULL`;
+  await sql`CREATE INDEX IF NOT EXISTS activity_expense_edited_idx
+    ON activity ((data->>'expenseId'), id DESC) WHERE type = 'expense.edited'`;
+  await sql`CREATE INDEX IF NOT EXISTS activity_group_balance_idx
+    ON activity (group_id, id DESC)
+    WHERE type IN ('group_balance.added', 'group_balance.edited', 'group_balance.deleted')`;
+  await markMigration("20261205_activity_hot_indexes");
 
   await sql`CREATE TABLE IF NOT EXISTS messages (
     id BIGSERIAL PRIMARY KEY,
