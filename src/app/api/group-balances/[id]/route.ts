@@ -1,8 +1,15 @@
 import { privateHandler, privateJson } from "@/app/api/_lib/private-json";
+import { readSession } from "@/app/api/_lib/read-session";
 import { NextRequest, NextResponse } from "next/server";
 import { ApiError, badRequest, handler, notFound } from "@/lib/api";
 import { requireUser } from "@/lib/auth";
-import { loadGroupObligation, updateGroupObligation, deleteGroupObligation } from "@/lib/group-obligations";
+import {
+  deleteGroupObligation,
+  groupObligationQuery,
+  loadGroupObligation,
+  mapGroupObligation,
+  updateGroupObligation,
+} from "@/lib/group-obligations";
 import { GROUP_BALANCE_RECORD_CONFLICT } from "@/lib/group-obligation-math";
 import { GroupObligationBody } from "@/lib/group-obligation-schema";
 import { VersionToken } from "@/lib/versions";
@@ -16,8 +23,14 @@ function balanceId(raw: string) {
 }
 
 export const GET = privateHandler(async (req: NextRequest, { params }: Ctx) => {
-  const user = await requireUser();
-  const balance = await loadGroupObligation(balanceId((await params).id), user.id);
+  const raw = (await params).id;
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+    await requireUser();
+    notFound();
+  }
+  const { rows: [rows] } = await readSession((userId) => [groupObligationQuery(parsed, userId)]);
+  const balance = mapGroupObligation(parsed, rows);
   return privateJson(req, { balance });
 });
 

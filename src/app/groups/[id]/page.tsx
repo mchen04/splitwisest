@@ -56,11 +56,11 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
   const [settlementLimit, setSettlementLimit] = useState(50);
   const [tab, setTab] = useState<Tab>("expenses");
 
-  // filters
+  const [showFilters, setShowFilters] = useState(false);
   const { filters, setFilter, reset: resetFilters, active: filtersActive } =
     useFilters({ q: "", cat: "", payer: "", from: "", to: "" });
   const { data: categoriesData, reload: reloadCategories } = useApiData<{ categories: { id: number; name: string }[] }>(
-    "/api/categories", 0, { sync: false }
+    "/api/categories", 0, { sync: false, enabled: showFilters || Boolean(filters.cat) }
   );
   const categories = categoriesData?.categories ?? [];
   const {
@@ -150,7 +150,6 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
   const [editingSettlement, setEditingSettlement] = useState<Settlement | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [memberQuery, setMemberQuery] = useState("");
-  const [showFilters, setShowFilters] = useState(false);
 
   function copyInviteLink() {
     if (!detail) return;
