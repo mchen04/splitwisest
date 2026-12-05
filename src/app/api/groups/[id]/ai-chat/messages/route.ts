@@ -16,7 +16,6 @@ import {
   computeCanonicalDebtExplanation,
   formatCanonicalDebtExplanation,
   resolveDebtContext,
-  validateDebtLeadIn,
   type DebtEvidenceLink,
 } from "@/lib/ai-debt-explanation";
 import { compactionConfig, maybeCompactConversation } from "@/lib/ai-chat-compaction";
@@ -222,35 +221,12 @@ export const POST = handler(async (req: NextRequest, { params }: Ctx) => {
       viewerId: user.id,
       counterpartyId: intent.targetUserId,
     });
-    const routerMessages = buildRouterMessages({
-      context,
-      activeDraft: null,
-      history,
-      userText: text,
-      compactionSummary: summary,
-      canonicalLedgerEvidence: explanation,
-    });
-    const promptChars = JSON.stringify(routerMessages).length;
-    let body = formatCanonicalDebtExplanation(explanation);
-    let routerMeta: RouterMeta | null = null;
-    try {
-      const routed = await callRouter({ messages: routerMessages });
-      await requireAiChatGroup(groupId, user.id);
-      routerMeta = routed.meta;
-      const parsed = parseModelOutput(routed.content);
-      if ((parsed.action === "chat" || parsed.action === "clarify") && validateDebtLeadIn(parsed.reply)) {
-        body = `${parsed.reply.trim()}\n\n${formatCanonicalDebtExplanation(explanation)}`;
-      }
-    } catch (error) {
-      if (!(error instanceof RouterError)) throw error;
-      await requireAiChatGroup(groupId, user.id);
-    }
     return complete({
-      body,
+      body: formatCanonicalDebtExplanation(explanation),
       links: explanation.links,
-      routerMeta,
-      promptChars,
-      historyMessagesSent: history.length,
+      routerMeta: null,
+      promptChars: 0,
+      historyMessagesSent: 0,
     });
   }
 

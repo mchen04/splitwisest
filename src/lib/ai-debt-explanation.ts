@@ -108,6 +108,7 @@ const DEBT_SIGNAL = /\b(owe|owes|owed)\b/i;
 const BALANCE_SIGNAL = /\b(balance|balances|settle|settled|settlement)\b/i;
 const QUESTION_SIGNAL = /\b(why|how|explain|tell|break|show|what|detail|breakdown|much)\b/i;
 const ENTRY_SIGNAL = /\b(paid|pay|split|add|record|log|expense|receipt|spent)\b/i;
+const MONEY_AMOUNT = /(?:[$€£¥₹]\s?\d|\b\d+(?:[.,]\d{1,2})?\s?(?:dollars?|euros?|pounds?|yen|won|usd|eur|gbp|jpy|krw)\b)/i;
 const SHORTHAND_PATTERNS = [
   /^why\b/i,
   /^and\b/i,
@@ -117,14 +118,19 @@ const SHORTHAND_PATTERNS = [
   /^how much( now| then| total| again)?\??$/i,
 ];
 
+function looksLikeExpenseReport(text: string): boolean {
+  if (QUESTION_SIGNAL.test(text)) return false;
+  return ENTRY_SIGNAL.test(text) || MONEY_AMOUNT.test(text);
+}
+
 export function hasDebtSignal(text: string): boolean {
   if (DEBT_SIGNAL.test(text)) return true;
   return BALANCE_SIGNAL.test(text) && QUESTION_SIGNAL.test(text);
 }
 
 export function inferTopic(text: string): AiActiveTopic {
-  if (hasDebtSignal(text)) return "debt_explanation";
-  if (ENTRY_SIGNAL.test(text)) return "expense_entry";
+  if (hasDebtSignal(text) && !looksLikeExpenseReport(text)) return "debt_explanation";
+  if (ENTRY_SIGNAL.test(text) || MONEY_AMOUNT.test(text)) return "expense_entry";
   return "general";
 }
 
@@ -211,13 +217,13 @@ export function classifyDebtIntent(args: {
   const hint = groupHint(text);
   const mentionsOtherGroup = hint !== null && !isExcludedHint(hint, args.groupName, args.members);
   const crossGroup = CROSS_GROUP_PATTERNS.some((pattern) => pattern.test(text)) || mentionsOtherGroup;
-  if (crossGroup && (hasDebtSignal(text) || /\bgroup/.test(text.toLowerCase()))) {
+  if (crossGroup && ((hasDebtSignal(text) && !looksLikeExpenseReport(text)) || /\bgroup/.test(text.toLowerCase()))) {
     return { kind: "cross_group_denied", requestedGroupHint: hint };
   }
   const shorthand = args.lastTopic === "debt_explanation" && isShorthand(text);
   const debtSignal = hasDebtSignal(text);
   if (!debtSignal && !shorthand) return { kind: "none" };
-  if (!debtSignal && !shorthand && ENTRY_SIGNAL.test(text)) return { kind: "none" };
+  if (looksLikeExpenseReport(text)) return { kind: "none" };
   const matched = matchMemberIds(text, args.members, args.viewerId);
   if (matched.length > 1) {
     return { kind: "debt_query", targetUserId: null, ambiguousMemberIds: matched, fromShorthand: false };
@@ -617,14 +623,4 @@ export function formatCanonicalDebtExplanation(explanation: DebtExplanation): st
     : [...explanation.attributionDisclosures, scopeNote];
   lines.push(...disclosures);
   return lines.join("\n");
-}
-
-export function validateDebtLeadIn(reply: string): boolean {
-  const text = (reply ?? "").trim();
-  if (!text) return false;
-  if (text.length > 140 || /[\r\n]/.test(text)) return false;
-  if (/\d/.test(text)) return false;
-  if (/[$€£¥₹]/.test(text)) return false;
-  if (/https?:\/\/|\/groups\//i.test(text)) return false;
-  return !/\b(owe|owes|owed|settled|settle|paid|pay|share|shares|balance|balances|repayment|repayments|adjustment|adjustments|netting|net|total|subtotal|cents|dollars)\b/i.test(text);
 }

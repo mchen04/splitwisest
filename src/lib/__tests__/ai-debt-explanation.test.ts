@@ -14,7 +14,6 @@ import {
   inferTopic,
   matchMemberIds,
   resolveDebtContext,
-  validateDebtLeadIn,
   type DebtExplanation,
 } from "../ai-debt-explanation";
 
@@ -139,6 +138,57 @@ describe("debt intent classification", () => {
     expect(classifyDebtIntent({ ...base, text: "I paid $20 for lunch with Ben" }).kind).toBe("none");
     expect(classifyDebtIntent({ ...base, text: "actually Ben paid" }).kind).toBe("none");
   });
+
+  it.each([
+    "I paid $30 for dinner, Ben owes me $15",
+    "Split $40 lunch, Ben owes $20 and Cy owes $20",
+    "Add $25 coffee, Ada paid and Ben owes half",
+    "Ben owes me $12 for tacos I paid for",
+    "Lunch was $24, Ben owes $12",
+  ])("routes a stated expense report to the expense flow: %s", (text) => {
+    expect(classifyDebtIntent({ ...base, text })).toEqual({ kind: "none" });
+    expect(inferTopic(text)).toBe("expense_entry");
+  });
+
+  it.each([
+    "and I paid $20 for lunch with Ben",
+    "and add $15 for snacks",
+  ])("routes an expense report that follows a debt question to the expense flow: %s", (text) => {
+    expect(
+      classifyDebtIntent({ ...base, text, lastTopic: "debt_explanation", lastCounterpartyUserId: 2 })
+    ).toEqual({ kind: "none" });
+    expect(inferTopic(text)).toBe("expense_entry");
+  });
+
+  it("routes an expense report naming a merchant after a preposition to the expense flow", () => {
+    const text = "I paid $30 for lunch from Taco Bell, Ben owes me $15";
+    expect(classifyDebtIntent({ ...base, text })).toEqual({ kind: "none" });
+    expect(inferTopic(text)).toBe("expense_entry");
+  });
+
+  it("keeps explicit balance questions as debt queries", () => {
+    for (const text of [
+      "Why do I owe Ben $20?",
+      "Why do I owe Ben?",
+      "How much do I owe Ben?",
+      "why does Ben owe me?",
+      "Ben owes me — why?",
+      "break down my balance with Ben",
+      "explain my balance with Ben",
+      "Explain my balance",
+    ]) {
+      expect(classifyDebtIntent({ ...base, text }).kind).toBe("debt_query");
+      expect(inferTopic(text)).toBe("debt_explanation");
+    }
+  });
+
+  it.each(["why?", "what about Cy?", "and Cy?", "and what about Cy?", "break that down", "show me the expenses", "how much now?"])(
+    "keeps the shorthand follow-up after a debt question: %s",
+    (text) => {
+      const intent = classifyDebtIntent({ ...base, text, lastTopic: "debt_explanation", lastCounterpartyUserId: 2 });
+      expect(intent.kind).toBe("debt_query");
+    }
+  );
 });
 
 describe("recent-first debt context", () => {
@@ -275,7 +325,7 @@ function explanation(overrides: Partial<DebtExplanation> = {}): DebtExplanation 
   };
 }
 
-describe("canonical explanation formatting and lead-in validation", () => {
+describe("canonical explanation formatting", () => {
   it("states the exact direction and amount", () => {
     const text = formatCanonicalDebtExplanation(explanation());
     expect(text).toContain("You owe Ben $12.34 in Eaters.");
@@ -301,28 +351,6 @@ describe("canonical explanation formatting and lead-in validation", () => {
       adjustments: [{ id: 8, title: "Trip split", kind: "one_to_one", viewerCents: 300, counterpartyCents: -300 }],
     }));
     expect(text).toContain("- Trip split (between you two): Ben owed you $3.00.");
-  });
-
-  it("accepts a short non-financial lead-in", () => {
-    expect(validateDebtLeadIn("Sure, here is the current breakdown.")).toBe(true);
-    expect(validateDebtLeadIn("Let me check the group ledger for you.")).toBe(true);
-  });
-
-  it.each([
-    ["numbers", "You owe Ben 12 dollars."],
-    ["currency symbols", "You owe Ben $12.34."],
-    ["links", "See /groups/7?expense=5 for the details."],
-    ["urls", "See https://example.com for the details."],
-    ["direction claims", "Ben owes you the difference."],
-    ["ledger terms", "After netting, here is the total."],
-    ["multiple lines", "Sure.\nHere is the breakdown."],
-    ["length", "Here is a very long conversational lead-in that keeps going past the allowed budget of one hundred and forty characters in total."],
-  ])("rejects a lead-in with %s", (_label, reply) => {
-    expect(validateDebtLeadIn(reply)).toBe(false);
-  });
-
-  it("rejects an empty lead-in", () => {
-    expect(validateDebtLeadIn("   ")).toBe(false);
   });
 });
 
