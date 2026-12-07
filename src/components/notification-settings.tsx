@@ -1,20 +1,99 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Bell, Smartphone } from "lucide-react";
+import { AlertTriangle, Bell, ChevronDown, Smartphone, type LucideIcon } from "lucide-react";
 import { api, fmtTime, useMe, useSync } from "@/lib/client";
 import { NOTIFICATION_CATEGORIES, type NotificationPreferences, type NotificationSettings } from "@/lib/notification-types";
 import { devicePushStatus, disablePush, enablePush, type DevicePushStatus } from "@/lib/push-client";
 import { Button, Card, CardHeader, ErrorNote, HeaderLink } from "./ui";
 
-const STATUS_TEXT: Record<DevicePushStatus, string> = {
-  on: "Notifications are on for this device.", off: "Notifications are off for this device.",
-  install: "On iPhone or iPad, use Safari → Share → Add to Home Screen. Open that app, then turn on notifications.",
-  denied: "Notifications are blocked. Allow Splitsies notifications in your browser or device settings, then return here.",
-  unsupported: "This browser cannot receive push notifications. Your notification inbox still works.",
-  unavailable: "Phone notifications are not available for this account yet. Your notification inbox still works.",
-  development: "Use the hosted app to turn on notifications. This development preview supports the inbox only.",
+const STATUS_TEXT: Record<"on" | "off", string> = {
+  on: "Notifications are on for this device.",
+  off: "Notifications are off for this device.",
 };
+
+const ACTIVE_STATUS: Record<"on" | "off", {
+  title: string;
+  description: string;
+  icon: LucideIcon;
+  tone: "neutral";
+}> = {
+  on: {
+    title: STATUS_TEXT.on.replace(/\.$/, ""),
+    description: "Alerts can arrive on this device.",
+    icon: Bell,
+    tone: "neutral",
+  },
+  off: {
+    title: STATUS_TEXT.off.replace(/\.$/, ""),
+    description: "Turn notifications on to receive alerts on this device.",
+    icon: Bell,
+    tone: "neutral",
+  },
+};
+
+const INACTIVE_STATUS: Record<"denied" | "unsupported" | "unavailable" | "development" | "install", {
+  title: string;
+  description: string;
+  icon: LucideIcon;
+  tone: "danger" | "neutral";
+}> = {
+  denied: {
+    title: "Notifications are blocked",
+    description: "Open site settings in your browser address bar, set Notifications to Allow, then reload this page.",
+    icon: AlertTriangle,
+    tone: "danger",
+  },
+  unsupported: {
+    title: "Push isn't supported in this browser",
+    description: "Your notification inbox still works here.",
+    icon: Bell,
+    tone: "neutral",
+  },
+  unavailable: {
+    title: "Push notifications aren't available yet",
+    description: "Your notification inbox still works here.",
+    icon: Bell,
+    tone: "neutral",
+  },
+  development: {
+    title: "Notifications are off in this preview",
+    description: "Use the hosted app to turn them on. The notification inbox still works here.",
+    icon: Bell,
+    tone: "neutral",
+  },
+  install: {
+    title: "Add Splitsies to your Home Screen",
+    description: "In Safari, tap Share → Add to Home Screen, then open that app to turn on notifications.",
+    icon: Smartphone,
+    tone: "neutral",
+  },
+};
+
+function Switch({ checked, disabled, label, labelledBy, onChange }: {
+  checked: boolean;
+  disabled?: boolean;
+  label?: string;
+  labelledBy?: string;
+  onChange: (checked: boolean) => void;
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-label={label}
+      aria-labelledby={labelledBy}
+      disabled={disabled}
+      onClick={() => onChange(!checked)}
+      className="inline-flex shrink-0 items-center rounded-full focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent disabled:pointer-events-none"
+    >
+      <span aria-hidden className={`relative h-6 w-10 rounded-full transition-colors ${disabled ? "bg-line-strong" : checked ? "bg-accent" : "bg-line-strong"}`}>
+        <span className={`absolute left-0.5 top-0.5 h-5 w-5 rounded-full bg-card shadow transition-transform ${checked ? "translate-x-4" : ""}`} />
+      </span>
+    </button>
+  );
+}
 
 export function NotificationSettingsCard() {
   const me = useMe();
@@ -24,6 +103,7 @@ export function NotificationSettingsCard() {
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
   const [testId, setTestId] = useState<number | null>(null);
+  const [testOpen, setTestOpen] = useState(false);
   const reload = useCallback(async () => {
     const next = await api<NotificationSettings>("/api/notification-settings");
     setData(next);
@@ -78,44 +158,75 @@ export function NotificationSettingsCard() {
       delaySeconds ? "Test queued for 15 seconds from now. Leave the app, then tap the notification when it arrives."
         : "Test queued. Confirm it appears on this device, then tap it.");
   }
+  const statusCallout = device && device.status !== "on" && device.status !== "off" ? INACTIVE_STATUS[device.status] : null;
+  const activeStatus = device && (device.status === "on" || device.status === "off") ? ACTIVE_STATUS[device.status] : null;
+  const deviceStatus = activeStatus ?? statusCallout;
+  const statusText = device === null ? "Checking this device…" : null;
+  const StatusIcon = deviceStatus?.icon ?? Bell;
 
-  return <section id="notifications"><Card>
-    <CardHeader title={<span className="flex items-center gap-2"><Bell className="h-4 w-4" /> Notifications</span>}
+  return <section id="notifications" data-push-status={device?.status ?? "loading"}><Card>
+    <CardHeader title={<span className="flex items-center gap-2.5">
+      <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-accent-soft text-accent-dark" aria-hidden><Bell className="h-4 w-4" /></span>
+      Notifications
+    </span>}
       action={<HeaderLink href="/notifications">Open inbox</HeaderLink>} />
-    <div className="space-y-3 px-4 py-3">
+    <div className="space-y-3 px-4 py-4">
       <div className="space-y-3">
-        <p className="text-body text-ink-soft" role="status">{device ? STATUS_TEXT[device.status] : "Checking this device…"}</p>
+        {deviceStatus ? (
+          <div role={deviceStatus.tone === "danger" ? "alert" : "status"} className={`rounded-xl border px-3.5 py-3 text-body ${deviceStatus.tone === "danger" ? "border-danger/30 bg-danger-soft text-danger" : "border-line bg-subtle/60 text-ink-soft"}`}>
+            <p className={`flex items-center gap-2 font-semibold ${deviceStatus.tone === "danger" ? "" : "text-ink"}`}><StatusIcon className="h-4 w-4 shrink-0" aria-hidden /> {deviceStatus.title}</p>
+            <p className={`mt-1 ${deviceStatus.tone === "danger" ? "" : "text-ink-soft"}`}>{deviceStatus.description}</p>
+            {device?.status === "denied" && <Button variant="secondary" size="sm" className="mt-2" disabled={busy} onClick={() => void act(reload, "Checked notification permission.")}>Check again</Button>}
+          </div>
+        ) : (
+          <p className="text-body text-ink-soft" role="status">{statusText}</p>
+        )}
         <p className="text-meta text-ink-faint">Alerts hide names, messages, and amounts. Open Splitsies to see the details.</p>
-        {device?.status === "off" && data?.publicKey && me && <Button disabled={busy} onClick={() => {
+        {device?.status === "off" && data?.publicKey && me && <Button className="w-full sm:w-auto" disabled={busy} onClick={() => {
           // act calls work synchronously, so Safari still sees the user's tap.
           void act(() => enablePush(data.publicKey!, me.id), "Notifications are on for this device.");
         }}>Turn on notifications</Button>}
-        {device?.status === "on" && <div className="flex flex-wrap gap-2">
-          <Button variant="secondary" disabled={busy} onClick={() => test(0)}>Send test</Button>
-          <Button variant="secondary" disabled={busy} onClick={() => test(15)}>Test in 15 seconds</Button>
-          <Button variant="ghost" disabled={busy} onClick={() => void act(() => disablePush(device.id), "Notifications are off for this device.")}>Turn off this device</Button>
+        {device?.status === "on" && <div className="space-y-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <Button variant="secondary" className="w-full sm:w-auto" disabled={busy} onClick={() => void act(() => disablePush(device.id), "Notifications are off for this device.")}>Turn off this device</Button>
+            <Button type="button" variant="secondary" className="w-full sm:w-auto" aria-expanded={testOpen} onClick={() => setTestOpen((open) => !open)}>
+              Test notifications
+              <ChevronDown className={`h-4 w-4 transition-transform ${testOpen ? "rotate-180" : ""}`} aria-hidden />
+            </Button>
+          </div>
+          {testOpen && <div className="flex flex-wrap gap-2">
+            <Button size="sm" variant="secondary" disabled={busy} onClick={() => test(0)}>Send test</Button>
+            <Button size="sm" variant="secondary" disabled={busy} onClick={() => test(15)}>Test in 15 seconds</Button>
+          </div>}
         </div>}
       </div>
       {data && <fieldset className="space-y-1 border-t border-line pt-3" disabled={busy}>
-        <legend className="sr-only">Phone alert preferences</legend>
-        <label className="flex min-h-11 items-center justify-between gap-3 text-body font-semibold">
-          Phone alerts on all devices
-          <input type="checkbox" className="h-5 w-5 shrink-0 accent-accent" checked={data.preferences.pushEnabled}
-            onChange={(e) => preference({ pushEnabled: e.target.checked })} />
-        </label>
-        <p className="pb-2 text-meta text-ink-faint">Choose which alerts reach your devices. All activity stays in your notification inbox for 90 days.</p>
-        {Object.entries(NOTIFICATION_CATEGORIES).map(([key, label]) => <label key={key} className="flex min-h-11 items-center justify-between gap-3 text-body text-ink-soft">
-          {label}
-          <input type="checkbox" className="h-5 w-5 shrink-0 accent-accent" disabled={!data.preferences.pushEnabled}
-            checked={data.preferences.categories[key as keyof typeof NOTIFICATION_CATEGORIES]}
-            onChange={(e) => preference({ categories: { ...data.preferences.categories, [key]: e.target.checked } })} />
-        </label>)}
+        <legend className="sr-only">Account-wide preferences</legend>
+        <p className="flex flex-wrap items-center gap-2 px-3 text-body font-semibold text-ink">
+          Account-wide preferences
+          {statusCallout && <span className="inline-flex items-center rounded-full bg-subtle px-2.5 py-0.5 text-meta font-semibold text-ink-soft">Not active on this device</span>}
+        </p>
+        <p className="px-3 pb-1 text-meta text-ink-faint">
+          {statusCallout ? "Saved for your other devices — alerts won't arrive here." : "Saved for devices where notifications are turned on."}
+        </p>
+        <div className="flex min-h-11 items-center justify-between gap-3 rounded-xl bg-subtle/60 px-3 text-body font-semibold text-ink">
+          <span id="push-all-devices">Push notifications on all devices</span>
+          <Switch checked={data.preferences.pushEnabled} labelledBy="push-all-devices"
+            onChange={(checked) => preference({ pushEnabled: checked })} />
+        </div>
+        <p className="px-3 pb-2 pt-1 text-meta text-ink-faint">Choose which alerts reach your devices. All activity stays in your notification inbox for 90 days.</p>
+        {Object.entries(NOTIFICATION_CATEGORIES).map(([key, label]) => <div key={key} className={`flex min-h-11 items-center justify-between gap-3 border-b border-line px-3 text-body last:border-0 ${data.preferences.pushEnabled ? "text-ink-soft" : "text-ink-faint"}`}>
+          <span id={`push-category-${key}`}>{label}</span>
+          <Switch checked={data.preferences.categories[key as keyof typeof NOTIFICATION_CATEGORIES]}
+            disabled={!data.preferences.pushEnabled} labelledBy={`push-category-${key}`}
+            onChange={(checked) => preference({ categories: { ...data.preferences.categories, [key]: checked } })} />
+        </div>)}
       </fieldset>}
       {!!data?.devices.length && <div className="space-y-2 border-t border-line pt-3">
-        <p className="text-body font-semibold">Your devices</p>
-        {data.devices.map((d) => <div key={d.id} className="flex items-center gap-2 text-body">
-          <Smartphone className="h-4 w-4 shrink-0 text-ink-faint" />
-          <div className="min-w-0 flex-1"><p>{d.label}{d.id === device?.id ? " · This device" : ""}</p><p className="text-meta text-ink-faint">Last connected {fmtTime(d.updatedAt)}</p></div>
+        <p className="text-body font-semibold text-ink">Your devices</p>
+        {data.devices.map((d) => <div key={d.id} className="flex items-center gap-3 text-body">
+          <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-subtle text-ink-soft"><Smartphone className="h-4 w-4" aria-hidden /></span>
+          <div className="min-w-0 flex-1"><p className="truncate text-ink">{d.label}{d.id === device?.id ? " · This device" : ""}</p><p className="text-meta text-ink-faint">Last connected {fmtTime(d.updatedAt)}</p></div>
           <Button variant="ghost" disabled={busy} aria-label={`Remove ${d.label}${d.id === device?.id ? " on this device" : " device"}`}
             onClick={() => void act(() => d.id === device?.id ? disablePush(d.id)
               : api("/api/push/subscriptions", { method: "DELETE", body: { id: d.id } }), "Device removed.")}>Remove</Button>
@@ -123,7 +234,7 @@ export function NotificationSettingsCard() {
       </div>}
       <ErrorNote message={error} />
       {error && <Button variant="secondary" disabled={busy} onClick={() => void act(reload, "Settings refreshed.")}>Try again</Button>}
-      {notice && <p role="status" className="text-body text-accent">{notice}</p>}
+      {notice && <p role="status" className="rounded-xl bg-accent-soft px-3.5 py-2.5 text-body text-accent-dark">{notice}</p>}
     </div>
   </Card></section>;
 }

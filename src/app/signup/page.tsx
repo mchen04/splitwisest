@@ -38,18 +38,18 @@ export default function SignupPage() {
 
   return (
     <AuthFrame>
-      <h1 className="text-title font-semibold tracking-tight">Create your account</h1>
+      <h1 className="text-title font-semibold tracking-tight text-ink">Create your account</h1>
       <p className="mt-1 text-body text-ink-soft">Private expense tracking for your friend group.</p>
-      <form onSubmit={submit} className="mt-6 space-y-3">
+      <form onSubmit={submit} className="mt-6 space-y-4">
         <Field label="Display name">
-          <Input value={form.displayName} onChange={set("displayName")} placeholder="Alex Rivera" autoFocus required maxLength={50} />
+          <Input value={form.displayName} onChange={set("displayName")} placeholder="e.g. Alex Rivera" autoFocus required maxLength={50} />
         </Field>
         <div className="grid grid-cols-2 gap-3">
           <Field label="Username">
             <Input
               value={form.username}
               onChange={set("username")}
-              placeholder="alex"
+              placeholder="e.g. alex"
               autoComplete="username"
               required
               pattern="[A-Za-z0-9_]{3,30}"
@@ -61,7 +61,7 @@ export default function SignupPage() {
               type="password"
               value={form.password}
               onChange={set("password")}
-              placeholder="••••••"
+              placeholder="8+ characters"
               autoComplete="new-password"
               required
               minLength={8}
@@ -69,14 +69,14 @@ export default function SignupPage() {
           </Field>
         </div>
         <Field label="Invite code — optional">
-          <Input value={form.inviteCode} onChange={set("inviteCode")} placeholder="Paste an invite code" className="font-mono" />
+          <Input value={form.inviteCode} onChange={set("inviteCode")} placeholder="Paste an invite code" className="font-mono placeholder:font-sans" />
         </Field>
         <ErrorNote message={error} />
         <Button type="submit" busy={busy} className="w-full">
           Create account
         </Button>
       </form>
-      <p className="mt-4 text-center text-body text-ink-soft">
+      <p className="mt-6 border-t border-line pt-5 text-center text-body text-ink-soft">
         Already have an account?{" "}
         <Link href="/login" className="font-semibold text-accent hover:text-accent-dark">
           Log in

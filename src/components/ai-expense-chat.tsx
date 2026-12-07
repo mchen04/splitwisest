@@ -2940,3 +2940,21 @@ function Header({ groupName, onBack }: { groupName: string; onBack?: () => void 
     </div>
   );
 }
+
+export function AiAssistantHeader({ groupName }: { groupName?: string | null }) {
+  const name = groupName?.trim();
+  const title = name ? `${name} Assistant` : "Assistant";
+  return (
+    <div className="flex items-center gap-2.5 border-b border-line py-2 pl-1 pr-3 lg:pl-4">
+      <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-accent-soft text-accent">
+        <Sparkles className="h-5 w-5" aria-hidden />
+      </span>
+      <div className="min-w-0 flex-1">
+        <p className="truncate text-section font-bold tracking-tight text-ink">{title}</p>
+        <p className="break-words text-balance text-meta text-ink-faint">
+          {name ? "Ask about expenses, balances, or plans. Private to you." : "Ask about expenses, balances, or plans."}
+        </p>
+      </div>
+    </div>
+  );
+}

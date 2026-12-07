@@ -62,7 +62,7 @@ export function ReceiptAttachment({
   return (
     <div
       id={`expense-receipt-${attachment.id}`}
-      className={`rounded-lg ${focused ? "ring-2 ring-accent" : ""}`}
+      className={`rounded-xl ${focused ? "ring-2 ring-accent" : ""}`}
     >
       {attachment.mime.startsWith("image/") ? (
         <a
@@ -70,13 +70,13 @@ export function ReceiptAttachment({
           href={`/api/attachments/${attachment.id}`}
           target="_blank"
           rel="noopener noreferrer"
-          className="block rounded-lg"
+          className="block rounded-xl"
         >
           {/* eslint-disable-next-line @next/next/no-img-element */}
           <img
             src={`/api/attachments/${attachment.id}`}
             alt={attachment.filename}
-            className="max-h-56 rounded-lg border border-line object-contain"
+            className="max-h-56 rounded-xl border border-line object-contain"
           />
         </a>
       ) : (
@@ -85,13 +85,34 @@ export function ReceiptAttachment({
           href={`/api/attachments/${attachment.id}`}
           target="_blank"
           rel="noopener noreferrer"
-          className="inline-flex min-h-[var(--control-h)] items-center gap-1.5 rounded-lg border border-line px-3 py-2 text-body text-ink-soft hover:border-accent"
+          className="inline-flex min-h-[var(--control-h)] items-center gap-1.5 rounded-xl border border-line bg-card px-3 py-2 text-body text-ink-soft shadow-card hover:border-accent hover:text-accent-dark"
         >
           <FileText className="h-4 w-4" /> {attachment.filename}
         </a>
       )}
     </div>
   );
+}
+
+function YourPosition({ detail, meId, amountText }: { detail: Detail; meId: number; amountText: (cents: number) => string }) {
+  const myShare = detail.shares.find((s) => s.userId === meId)?.shareCents ?? 0;
+  const lent = detail.payerId === meId ? detail.amountCents - myShare : 0;
+  if (lent > 0) {
+    return (
+      <p className="mt-2.5 inline-block rounded-full bg-owed-soft px-3 py-1 text-body font-semibold text-owed">
+        You lent <span className="tnum">{amountText(lent)}</span>
+      </p>
+    );
+  }
+  if (detail.payerId !== meId && myShare > 0) {
+    const payerName = detail.shares.find((s) => s.userId === detail.payerId)?.displayName ?? "a member";
+    return (
+      <p className="mt-2.5 inline-block rounded-full bg-owe-soft px-3 py-1 text-body font-semibold text-owe">
+        You owe {payerName} <span className="tnum">{amountText(myShare)}</span> for this expense
+      </p>
+    );
+  }
+  return null;
 }
 
 interface EditRecord {
@@ -203,8 +224,9 @@ export function ExpenseDetailModal({
 
   function itemOwners(ids: number[]): string {
     const names = ids.map((id) => {
-      if (id === meId) return "You";
-      return detail?.shares.find((s) => s.userId === id)?.displayName ?? "Someone";
+      const name = detail?.shares.find((s) => s.userId === id)?.displayName;
+      if (!name) return "Someone";
+      return `${name}${id === meId ? " (you)" : ""}`;
     });
     return names.length > 0 ? names.join(", ") : "Nobody";
   }
@@ -221,7 +243,7 @@ export function ExpenseDetailModal({
           <Button variant="danger" onClick={() => onDelete(detail)}>
             <Trash2 className="h-4 w-4" /> Delete
           </Button>
-          <Button variant="secondary" onClick={() => onEdit(detail.id)}>
+          <Button onClick={() => onEdit(detail.id)}>
             <Pencil className="h-4 w-4" /> Edit
           </Button>
         </>
@@ -239,26 +261,27 @@ export function ExpenseDetailModal({
       ) : (
         <div className="space-y-4">
           {/* Header summary */}
-          <div>
+          <div className="rounded-2xl border border-line bg-subtle/60 px-4 py-3.5">
             <div className="flex flex-wrap items-baseline justify-between gap-x-3">
-              <p className="tnum text-amount font-semibold tracking-tight">{amountText(detail.amountCents)}</p>
+              <p className="tnum text-amount font-bold tracking-tight text-ink">{amountText(detail.amountCents)}</p>
               <p className="text-body text-ink-soft">{fmtDate(detail.date)} · {METHOD_LABEL[detail.splitMethod] ?? detail.splitMethod}</p>
             </div>
             <p className="text-body text-ink-soft">
               Paid by{" "}
-              <Link href={`/people/${detail.payerId}`} className="font-semibold hover:text-accent-dark hover:underline">
+              <Link href={`/people/${detail.payerId}`} className="font-semibold text-ink hover:text-accent-dark hover:underline">
                 {detail.shares.find((s) => s.userId === detail.payerId)?.displayName
                   ?? (detail.payerId === meId ? "you" : "a member")}
               </Link>
             </p>
+            <YourPosition detail={detail} meId={meId} amountText={amountText} />
           </div>
 
           {/* Split breakdown */}
           <div>
             <SectionLabel className="mb-1.5">Split breakdown</SectionLabel>
-            <ul className="divide-y divide-line rounded-lg border border-line">
+            <ul className="divide-y divide-line rounded-xl border border-line">
               {detail.shares.map((s) => (
-                <li key={s.userId} className="flex min-h-10 items-center gap-2.5 px-3 py-1.5 text-body">
+                <li key={s.userId} className="flex min-h-10 items-center gap-2.5 px-3 py-2 text-body">
                   <Link href={`/people/${s.userId}`} aria-label={`Open ${s.displayName}'s profile`}>
                     <Avatar name={s.displayName} size="sm" />
                   </Link>
@@ -267,7 +290,7 @@ export function ExpenseDetailModal({
                       {s.displayName}{s.userId === meId ? " (you)" : ""}
                     </Link>
                   </span>
-                  <span className="tnum font-medium">{amountText(s.shareCents)}</span>
+                  <span className="tnum font-semibold text-ink">{amountText(s.shareCents)}</span>
                 </li>
               ))}
             </ul>
@@ -277,7 +300,7 @@ export function ExpenseDetailModal({
           {detail.items.length > 0 && (
             <div>
               <SectionLabel className="mb-1.5">Items</SectionLabel>
-              <ul className="divide-y divide-line rounded-lg border border-line">
+              <ul className="divide-y divide-line rounded-xl border border-line">
                 {detail.items.map((i) => (
                   <li key={i.id} className="flex min-h-10 items-center justify-between gap-2 px-3 py-1.5 text-body">
                     <span className="min-w-0 flex-1">
@@ -307,7 +330,7 @@ export function ExpenseDetailModal({
           {detail.notes.trim() && (
             <div>
               <SectionLabel className="mb-1.5">Notes</SectionLabel>
-              <p className="whitespace-pre-wrap rounded-lg bg-subtle px-3 py-2 text-body text-ink-soft">{detail.notes}</p>
+              <p className="whitespace-pre-wrap rounded-xl bg-subtle/60 px-3.5 py-2.5 text-body text-ink-soft">{detail.notes}</p>
             </div>
           )}
 
@@ -415,7 +438,7 @@ export function ExpenseDetailModal({
                 type="submit"
                 disabled={!draft.trim() || sending}
                 aria-label="Post comment"
-                className="flex h-[var(--control-h)] w-[var(--control-h)] shrink-0 items-center justify-center rounded-lg bg-accent text-on-accent transition-colors hover:bg-accent-dark disabled:opacity-40"
+                className="flex h-[var(--control-h)] w-[var(--control-h)] shrink-0 items-center justify-center rounded-full bg-accent text-on-accent shadow-card transition-colors hover:bg-accent-dark disabled:opacity-40"
               >
                 <SendHorizonal className="h-4.5 w-4.5" />
               </button>

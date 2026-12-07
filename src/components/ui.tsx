@@ -2,20 +2,21 @@
 
 import {
   cloneElement, isValidElement, ReactNode, useEffect, useRef, useState, useSyncExternalStore,
-  ButtonHTMLAttributes, InputHTMLAttributes, KeyboardEvent as ReactKeyboardEvent, SelectHTMLAttributes, TextareaHTMLAttributes,
+  ButtonHTMLAttributes, InputHTMLAttributes, KeyboardEvent as ReactKeyboardEvent, Ref, SelectHTMLAttributes, TextareaHTMLAttributes,
 } from "react";
 import Link from "next/link";
 import { X, Loader2, Inbox, ChevronDown, MoreHorizontal, Check, AlertCircle } from "lucide-react";
 
 /* ── Buttons ───────────────────────────────────────────────────────────── */
 
-type ButtonVariant = "primary" | "secondary" | "ghost" | "danger";
+type ButtonVariant = "primary" | "secondary" | "ghost" | "danger" | "danger-solid";
 
 const BUTTON_VARIANTS: Record<ButtonVariant, string> = {
-  primary: "bg-accent text-on-accent hover:bg-accent-dark",
-  secondary: "bg-card border border-line text-ink hover:bg-subtle hover:border-line-strong",
-  ghost: "text-ink-soft hover:bg-subtle hover:text-ink",
-  danger: "bg-danger-soft text-danger hover:bg-danger hover:text-on-danger",
+  primary: "border border-transparent bg-accent text-on-accent shadow-card hover:bg-accent-dark active:bg-accent-dark disabled:border-line disabled:bg-subtle disabled:text-ink-soft disabled:opacity-100",
+  secondary: "bg-card border border-line text-ink shadow-card hover:bg-subtle hover:border-line-strong disabled:bg-subtle disabled:text-ink-soft",
+  ghost: "border border-transparent text-ink-soft hover:bg-subtle hover:text-ink disabled:bg-transparent disabled:text-ink-faint",
+  danger: "border border-transparent bg-danger-soft text-danger hover:bg-danger hover:text-on-danger disabled:bg-danger-soft disabled:text-danger/70",
+  "danger-solid": "border border-transparent bg-danger text-on-danger shadow-card hover:bg-danger/90 active:bg-danger disabled:bg-danger/40 disabled:text-on-danger/80",
 };
 
 export function Button({
@@ -33,14 +34,14 @@ export function Button({
 }) {
   const sizing = size === "sm"
     ? "min-h-[var(--control-h-sm)] px-2.5 gap-1"
-    : "min-h-[var(--control-h)] px-3.5 gap-1.5";
+    : "min-h-[var(--control-h)] px-4 gap-1.5";
   return (
     <button
-      className={`inline-flex shrink-0 items-center justify-center whitespace-nowrap rounded-lg py-1.5 text-body font-semibold transition-colors focus-visible:outline-none focus-visible:ring-[var(--focus-ring)] focus-visible:ring-accent-soft disabled:pointer-events-none ${
+      className={`inline-flex shrink-0 items-center justify-center whitespace-nowrap rounded-xl py-1.5 text-body font-semibold transition-colors [&_svg]:shrink-0 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent disabled:pointer-events-none disabled:cursor-not-allowed ${
         // Busy keeps the variant color (with a spinner); a genuinely-disabled
-        // (invalid) button uses a readable neutral instead of a low-contrast 50%
-        // tint so its label stays legible.
-        busy ? "opacity-80" : "disabled:bg-subtle disabled:text-ink-soft disabled:shadow-none"
+        // (invalid) button keeps its variant identity instead of a neutral
+        // secondary-looking fill.
+        busy ? "opacity-80" : "disabled:shadow-none"
       } ${sizing} ${BUTTON_VARIANTS[variant]} ${className}`}
       disabled={disabled || busy}
       {...rest}
@@ -78,7 +79,7 @@ export function IconButton({
       type="button"
       aria-label={label}
       title={label}
-      className={`inline-flex shrink-0 items-center justify-center rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-[var(--focus-ring)] focus-visible:ring-accent-soft disabled:pointer-events-none disabled:opacity-40 ${box} ${styles} ${className}`}
+      className={`inline-flex shrink-0 items-center justify-center rounded-xl transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent disabled:pointer-events-none disabled:opacity-40 ${box} ${styles} ${className}`}
       {...rest}
     >
       {children}
@@ -172,7 +173,7 @@ export function Menu({
         <div
           ref={menuRef}
           role="menu"
-          className={`fade-in absolute z-50 mt-1 min-w-52 overflow-hidden rounded-xl border border-line bg-card p-1 shadow-pop ${align === "end" ? "right-0" : "left-0"}`}
+          className={`fade-in absolute z-50 mt-1.5 min-w-52 overflow-hidden rounded-2xl border border-line bg-card p-1.5 shadow-pop ${align === "end" ? "right-0" : "left-0"}`}
           onClick={() => {
             setOpen(false);
             restoreTriggerIfFocusWasLost();
@@ -197,7 +198,7 @@ export function MenuItem({
     <button
       type="button"
       role="menuitem"
-      className={`flex min-h-[var(--control-h)] w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-body font-medium transition-colors focus-visible:outline-none focus-visible:bg-subtle disabled:pointer-events-none disabled:text-ink-faint ${danger ? "text-danger hover:bg-danger-soft" : "text-ink hover:bg-subtle"} ${className}`}
+      className={`flex min-h-[var(--control-h)] w-full items-center gap-2.5 rounded-xl px-2.5 py-1.5 text-left text-body font-medium transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent disabled:pointer-events-none disabled:text-ink-faint ${danger ? "text-danger hover:bg-danger-soft" : "text-ink hover:bg-subtle"} ${className}`}
       {...rest}
     >
       {icon && <span className={`shrink-0 ${danger ? "" : "text-ink-faint"}`}>{icon}</span>}
@@ -220,12 +221,12 @@ export function Field({ label, children, hint }: { label: string; children: Reac
 
 // 16px on phones (iOS zooms into anything smaller), 14px from sm up.
 const inputCls =
-  "w-full min-h-[var(--control-h)] rounded-lg border border-line-strong bg-card py-1.5 text-base text-ink placeholder:text-ink-faint transition-colors focus:border-accent focus:outline-none focus:ring-[var(--focus-ring)] focus:ring-accent-soft disabled:bg-subtle disabled:text-ink-soft read-only:bg-subtle sm:text-sm";
+  "w-full min-h-[var(--control-h)] rounded-xl border border-line-input bg-card py-1.5 text-base text-ink placeholder:text-ink-faint transition-colors focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30 focus-visible:ring-[var(--focus-ring)] focus-visible:ring-accent-soft aria-[invalid=true]:border-danger aria-[invalid=true]:focus:border-danger aria-[invalid=true]:focus:ring-danger/25 disabled:bg-subtle disabled:text-ink-soft sm:text-sm";
 
-export function Input(props: InputHTMLAttributes<HTMLInputElement>) {
+export function Input({ ref, ...props }: InputHTMLAttributes<HTMLInputElement> & { ref?: Ref<HTMLInputElement> }) {
   // Constrain Safari's native date control without replacing its date picker.
-  const dateCls = props.type === "date" ? "px-2 min-w-0 max-w-full appearance-none" : "px-3";
-  return <input {...props} className={`${inputCls} ${dateCls} ${props.className ?? ""}`} />;
+  const dateCls = props.type === "date" ? "px-3 min-w-0 max-w-full appearance-none" : "px-3";
+  return <input ref={ref} {...props} className={`${inputCls} ${dateCls} ${props.className ?? ""}`} />;
 }
 
 /**
@@ -251,7 +252,7 @@ export function DateField({
         className={`${empty ? "text-transparent" : ""} ${className}`}
       />
       {empty && (
-        <span className="pointer-events-none absolute inset-y-0 left-2 flex items-center text-base text-ink-faint sm:text-sm">
+        <span className="pointer-events-none absolute inset-y-0 left-3 flex items-center text-base text-ink-faint sm:text-sm">
           {label}
         </span>
       )}
@@ -312,7 +313,7 @@ export function Segmented<T extends string>({
   className?: string;
 }) {
   return (
-    <div role="radiogroup" aria-label={label} onKeyDown={radioGroupKeyDown} className={`inline-flex max-w-full gap-1 overflow-x-auto rounded-xl border border-line bg-card p-1 ${className}`}>
+    <div role="radiogroup" aria-label={label} onKeyDown={radioGroupKeyDown} className={`inline-flex max-w-full gap-1 overflow-x-auto rounded-full border border-line bg-card p-1 shadow-card ${className}`}>
       {options.map((option, index) => (
         <button
           key={option.value}
@@ -321,8 +322,8 @@ export function Segmented<T extends string>({
           aria-checked={value === option.value}
           tabIndex={radioTabIndex(value === option.value, index, options.some((o) => o.value === value))}
           onClick={() => onChange(option.value)}
-          className={`min-h-[var(--control-h-sm)] min-w-[var(--control-h-sm)] shrink-0 whitespace-nowrap rounded-lg px-3 text-body font-medium transition-colors focus-visible:outline-none focus-visible:ring-[var(--focus-ring)] focus-visible:ring-accent-soft ${
-            value === option.value ? "bg-accent-soft text-accent-dark" : "text-ink-soft hover:bg-subtle hover:text-ink"
+          className={`min-h-[var(--control-h-sm)] min-w-[var(--control-h-sm)] shrink-0 whitespace-nowrap rounded-full px-3.5 text-body transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent ${
+            value === option.value ? "bg-accent-soft font-semibold text-accent-dark" : "font-medium text-ink-soft hover:bg-subtle hover:text-ink"
           }`}
         >
           {option.label}
@@ -336,14 +337,14 @@ export function Segmented<T extends string>({
 
 export function Card({ children, className = "" }: { children: ReactNode; className?: string }) {
   return (
-    <div className={`rounded-xl border border-line bg-card shadow-card ${className}`}>{children}</div>
+    <div className={`rounded-2xl border border-line bg-card shadow-card ${className}`}>{children}</div>
   );
 }
 
 export function CardHeader({ title, action, meta }: { title: ReactNode; action?: ReactNode; meta?: ReactNode }) {
   return (
-    <div className="flex min-h-12 items-center justify-between gap-2 border-b border-line px-4 py-1.5">
-      <h2 className="flex min-w-0 items-baseline gap-2 text-section font-semibold tracking-tight">
+    <div className="flex min-h-14 items-center justify-between gap-2 border-b border-line px-4 py-2">
+      <h2 className="flex min-w-0 items-baseline gap-2 text-section font-semibold tracking-tight text-ink">
         <span className="truncate">{title}</span>
         {meta !== undefined && <span className="shrink-0 text-meta font-medium text-ink-faint">{meta}</span>}
       </h2>
@@ -370,7 +371,7 @@ export function RowMeta({ children, className = "" }: { children: ReactNode; cla
 /** A card-header link to the full view of a preview list. */
 export function HeaderLink({ href, children }: { href: string; children: ReactNode }) {
   return (
-    <Link prefetch={false} href={href} className="inline-flex min-h-[var(--control-h-sm)] items-center rounded-lg px-2 text-body font-medium text-accent hover:bg-accent-soft">
+    <Link prefetch={false} href={href} className="inline-flex min-h-[var(--control-h-sm)] items-center rounded-full px-2.5 text-body font-semibold text-accent hover:bg-accent-soft hover:text-accent-dark focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent">
       {children}
     </Link>
   );
@@ -391,7 +392,7 @@ export function Chip({
     accent: "bg-accent-soft text-accent-dark",
   }[tone];
   return (
-    <span className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-meta font-medium ${tones} ${className}`}>
+    <span className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-meta font-semibold ${tones} ${className}`}>
       {children}
     </span>
   );
@@ -488,7 +489,7 @@ export function Modal({
   if (!open) return null;
   return (
     <div
-      className="fade-in fixed inset-0 z-50 flex items-end justify-center bg-ink/40 p-0 backdrop-blur-[var(--overlay-blur)] sm:items-center sm:p-6"
+      className="fade-in fixed inset-0 z-50 flex w-screen items-end justify-center bg-[var(--scrim)] p-0 backdrop-blur-[var(--overlay-blur)] sm:items-center sm:p-6"
       onMouseDown={(e) => e.target === e.currentTarget && !closeDisabled && onClose()}
       role="dialog"
       aria-modal="true"
@@ -497,17 +498,18 @@ export function Modal({
       <div
         ref={panelRef}
         tabIndex={-1}
-        className={`rise-in flex max-h-[92dvh] w-full flex-col overflow-hidden rounded-t-2xl bg-card pb-[var(--safe-area-bottom)] shadow-pop outline-none sm:rounded-2xl sm:pb-0 ${wide ? "sm:max-w-2xl" : "sm:max-w-md"}`}
+        className={`rise-in flex max-h-[92dvh] w-full flex-col overflow-hidden rounded-t-2xl border border-b-0 border-line bg-card pb-[var(--safe-area-bottom)] shadow-pop outline-none sm:max-h-[calc(100dvh-3rem)] sm:rounded-2xl sm:border-b sm:pb-0 ${wide ? "sm:max-w-2xl" : "sm:max-w-md"}`}
       >
-        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-line py-1.5 pl-4 pr-2">
-          <h2 className="min-w-0 truncate text-title font-semibold tracking-tight">{title}</h2>
+        <span aria-hidden className="mx-auto mt-2 h-1 w-10 shrink-0 rounded-full bg-line-strong sm:hidden" />
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-line py-1.5 pl-4 pr-2 sm:py-2 sm:pl-5">
+          <h2 className="min-w-0 truncate text-title font-semibold tracking-tight text-ink">{title}</h2>
           <IconButton label="Close" onClick={onClose} disabled={closeDisabled}>
             <X className="h-5 w-5" />
           </IconButton>
         </div>
-        <div className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto px-4 py-4">{children}</div>
+        <div className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto px-4 py-4 sm:px-5">{children}</div>
         {footer && (
-          <div className="flex shrink-0 items-center justify-end gap-2 border-t border-line px-4 py-2.5">{footer}</div>
+          <div className="flex shrink-0 items-center justify-end gap-2 border-t border-line bg-paper px-4 py-3 sm:px-5">{footer}</div>
         )}
       </div>
     </div>
@@ -563,9 +565,9 @@ export function Money({
 
 export function EmptyState({ icon, title, hint, action }: { icon?: ReactNode; title: string; hint?: string; action?: ReactNode }) {
   return (
-    <div className="flex flex-col items-center justify-center gap-1.5 px-6 py-8 text-center">
-      <span className="text-ink-faint">{icon ?? <Inbox className="h-6 w-6" />}</span>
-      <p className="text-row font-medium text-ink">{title}</p>
+    <div className="flex flex-col items-center justify-center gap-1.5 px-6 py-10 text-center">
+      <span className="mb-1.5 flex h-12 w-12 items-center justify-center rounded-full bg-subtle text-ink-faint">{icon ?? <Inbox className="h-6 w-6" />}</span>
+      <p className="text-row font-semibold text-ink">{title}</p>
       {hint && <p className="max-w-sm text-body text-ink-faint">{hint}</p>}
       {action && <div className="mt-2">{action}</div>}
     </div>
@@ -579,17 +581,22 @@ export function failureReason(message?: string | null): string {
   if (!message || message === "Could not load data" || message === "Failed to fetch" || message === "Load failed") {
     return "Check your connection and try again.";
   }
+  if (/temporary server failure|internal server error|server error|bad gateway|service unavailable|gateway timeout/i.test(message) || /^HTTP \d{3}$/i.test(message)) {
+    return "Something went wrong on our side. Try again in a moment.";
+  }
   return message;
 }
 
 /** A list that could not load: says so, and offers the retry in place. */
 export function LoadError({ what, message, onRetry }: { what: string; message?: string | null; onRetry: () => void }) {
   return (
-    <div role="alert" className="flex flex-col items-center gap-1.5 px-6 py-8 text-center">
-      <AlertCircle className="h-6 w-6 text-danger" aria-hidden />
-      <p className="text-row font-medium">Could not load {what}</p>
+    <div role="alert" className="flex flex-col items-center gap-1.5 px-6 py-10 text-center">
+      <span className="mb-1.5 flex h-12 w-12 items-center justify-center rounded-full bg-danger-soft text-danger">
+        <AlertCircle className="h-6 w-6" aria-hidden />
+      </span>
+      <p className="text-row font-semibold text-ink">Could not load {what}</p>
       <p className="max-w-sm text-body text-ink-faint">{failureReason(message)}</p>
-      <Button className="mt-2" variant="secondary" onClick={onRetry}>Try again</Button>
+      <Button className="mt-2" variant="primary" onClick={onRetry}>Try again</Button>
     </div>
   );
 }
@@ -602,7 +609,7 @@ export function ActionError({ title, message, onRetry, children }: {
   children?: ReactNode;
 }) {
   return (
-    <div role="alert" className="space-y-2 rounded-xl bg-danger-soft px-3 py-2 text-body text-danger">
+    <div role="alert" className="space-y-2 rounded-2xl bg-danger-soft px-3.5 py-2.5 text-body text-danger">
       <p><span className="font-semibold">{title}</span> {failureReason(message)}</p>
       <div className="flex flex-wrap gap-2">
         {/* Focus stays in the field the user was in: on a phone, leaving the chat
@@ -617,7 +624,7 @@ export function ActionError({ title, message, onRetry, children }: {
 export function ErrorNote({ message }: { message: string | null }) {
   if (!message) return null;
   return (
-    <p role="alert" className="rounded-lg bg-danger-soft px-3 py-2 text-body text-danger">
+    <p role="alert" className="rounded-xl bg-danger-soft px-3.5 py-2.5 text-body text-danger">
       {message}
     </p>
   );
@@ -625,21 +632,34 @@ export function ErrorNote({ message }: { message: string | null }) {
 
 /* ── Toasts ────────────────────────────────────────────────────────────── */
 
-type ToastItem = { id: number; message: string; tone: "success" | "error"; action?: { label: string; href: string } };
+type ToastItem = { id: number; message: string; tone: "success" | "error"; action?: { label: string; href: string }; key?: string };
 let toasts: ToastItem[] = [];
 let toastSeq = 0;
+const toastTimers = new Map<number, number>();
 const toastListeners = new Set<() => void>();
 const emitToasts = () => { for (const listener of toastListeners) listener(); };
 
 /** Confirms a finished action (or reports a failure) without moving the page. */
-export function toast(message: string, opts: { tone?: "success" | "error"; action?: { label: string; href: string } } = {}) {
+export function toast(message: string, opts: { tone?: "success" | "error"; action?: { label: string; href: string }; key?: string } = {}) {
+  if (opts.key) {
+    for (const item of toasts) {
+      if (item.key !== opts.key) continue;
+      const timer = toastTimers.get(item.id);
+      if (timer !== undefined) window.clearTimeout(timer);
+      toastTimers.delete(item.id);
+    }
+    toasts = toasts.filter((item) => item.key !== opts.key);
+  }
   const id = ++toastSeq;
-  toasts = [...toasts.slice(-2), { id, message, tone: opts.tone ?? "success", action: opts.action }];
+  toasts = [...toasts.slice(-2), { id, message, tone: opts.tone ?? "success", action: opts.action, key: opts.key }];
   emitToasts();
-  window.setTimeout(() => dismissToast(id), opts.tone === "error" ? 6000 : 3500);
+  toastTimers.set(id, window.setTimeout(() => dismissToast(id), opts.tone === "error" ? 6000 : 3500));
 }
 
 function dismissToast(id: number) {
+  const timer = toastTimers.get(id);
+  if (timer !== undefined) window.clearTimeout(timer);
+  toastTimers.delete(id);
   toasts = toasts.filter((item) => item.id !== id);
   emitToasts();
 }
@@ -657,18 +677,18 @@ export function ToastRegion() {
       {items.map((item) => (
         <div
           key={item.id}
-          className={`rise-in pointer-events-auto flex max-w-sm items-center gap-2 rounded-xl py-1.5 pl-3 pr-1.5 text-body font-medium shadow-pop ${
+          className={`rise-in pointer-events-auto mx-auto flex w-full max-w-sm items-center gap-2 rounded-2xl py-1.5 pl-3.5 pr-1.5 text-body font-medium shadow-pop md:mx-0 md:w-auto ${
             item.tone === "error" ? "bg-danger text-on-danger" : "bg-ink text-paper"
           }`}
         >
           {item.tone === "error" ? <AlertCircle className="h-4 w-4 shrink-0" aria-hidden /> : <Check className="h-4 w-4 shrink-0" aria-hidden />}
           <span className="min-w-0 flex-1 py-1">{item.message}</span>
           {item.action && (
-            <Link prefetch={false} href={item.action.href} onClick={() => dismissToast(item.id)} className="inline-flex min-h-[var(--control-h-sm)] items-center rounded-lg px-2 font-semibold underline-offset-2 hover:underline">
+            <Link prefetch={false} href={item.action.href} onClick={() => dismissToast(item.id)} className="inline-flex min-h-[var(--control-h-sm)] items-center rounded-xl px-2 font-semibold underline-offset-2 hover:underline">
               {item.action.label}
             </Link>
           )}
-          <button type="button" onClick={() => dismissToast(item.id)} aria-label="Dismiss" className="inline-flex h-[var(--control-h-sm)] w-[var(--control-h-sm)] shrink-0 items-center justify-center rounded-lg opacity-80 hover:opacity-100">
+          <button type="button" onClick={() => dismissToast(item.id)} aria-label="Dismiss" className="inline-flex h-[var(--control-h-sm)] w-[var(--control-h-sm)] shrink-0 items-center justify-center rounded-xl opacity-80 hover:opacity-100">
             <X className="h-4 w-4" />
           </button>
         </div>
@@ -722,7 +742,7 @@ export function ConfirmHost() {
       footer={request && (
         <>
           <Button variant="secondary" onClick={() => settleConfirm(false)}>Cancel</Button>
-          <Button variant={request.danger ? "danger" : "primary"} data-autofocus onClick={() => settleConfirm(true)}>
+          <Button variant={request.danger ? "danger-solid" : "primary"} data-autofocus onClick={() => settleConfirm(true)}>
             {request.confirmLabel}
           </Button>
         </>

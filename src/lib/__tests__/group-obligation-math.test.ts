@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { computeGroupObligation, groupObligationCreatePayload, groupObligationDelta, parseGroupMoney } from "../group-obligation-math";
+import { computeGroupObligation, describeBalanceChange, groupObligationCreatePayload, groupObligationDelta, parseGroupMoney } from "../group-obligation-math";
 import { GroupObligationBody, GroupObligationCreateBody } from "../group-obligation-schema";
 
 const members = new Set([1, 2, 3, 4]);
@@ -224,5 +224,60 @@ describe("group obligations", () => {
     expect([...computeGroupObligation(input, members, "JPY").owes]).toEqual([[1, 300], [2, 200]]);
     expect(() => computeGroupObligation({ ...input, amountCents: 501 }, members, "JPY")).toThrow(/whole units/);
     expect(() => computeGroupObligation({ ...input, receives: exact([3, 250], [2, 250]) }, members, "JPY")).toThrow(/whole units/);
+  });
+});
+
+describe("describeBalanceChange", () => {
+  it("says nothing changed when the balance is unchanged", () => {
+    expect(describeBalanceChange(0, 0, "USD", false)).toBe("No net change");
+    expect(describeBalanceChange(1800, 1800, "USD", true)).toBe("No net change");
+    expect(describeBalanceChange(-1800, -1800, "USD", true)).toBe("No net change");
+  });
+
+  it("clears a non-zero balance to zero", () => {
+    expect(describeBalanceChange(1800, 0, "USD", false)).toBe("Balance clears to $0.00");
+    expect(describeBalanceChange(-1800, 0, "USD", true)).toBe("Balance clears to $0.00");
+  });
+
+  it("describes a larger credit without flipping the direction", () => {
+    expect(describeBalanceChange(1800, 3000, "USD", false)).toBe("is owed $12.00 more");
+    expect(describeBalanceChange(1800, 3000, "USD", true)).toBe("You are owed $12.00 more");
+  });
+
+  it("describes a smaller credit as less owed, never as owing more", () => {
+    expect(describeBalanceChange(1800, 1200, "USD", false)).toBe("is owed $6.00 less");
+    expect(describeBalanceChange(1800, 1200, "USD", true)).toBe("You are owed $6.00 less");
+  });
+
+  it("describes a larger debt without flipping the direction", () => {
+    expect(describeBalanceChange(-1800, -3000, "USD", false)).toBe("owes $12.00 more");
+    expect(describeBalanceChange(-1800, -3000, "USD", true)).toBe("You owe $12.00 more");
+  });
+
+  it("describes a smaller debt as less owed, never as being owed more", () => {
+    expect(describeBalanceChange(-1800, -600, "USD", false)).toBe("owes $12.00 less");
+    expect(describeBalanceChange(-1800, -600, "USD", true)).toBe("You owe $12.00 less");
+  });
+
+  it("describes crossing from credit to debt", () => {
+    expect(describeBalanceChange(1800, -600, "USD", false)).toBe("switches to owing $6.00");
+    expect(describeBalanceChange(1800, -600, "USD", true)).toBe("You switch to owing $6.00");
+  });
+
+  it("describes crossing from debt to credit", () => {
+    expect(describeBalanceChange(-1800, 600, "USD", false)).toBe("switches to owed $6.00");
+    expect(describeBalanceChange(-1800, 600, "USD", true)).toBe("You switch to owed $6.00");
+  });
+
+  it("describes a balance starting from zero", () => {
+    expect(describeBalanceChange(0, 600, "USD", false)).toBe("is owed $6.00");
+    expect(describeBalanceChange(0, 600, "USD", true)).toBe("You are owed $6.00");
+    expect(describeBalanceChange(0, -600, "USD", false)).toBe("owes $6.00");
+    expect(describeBalanceChange(0, -600, "USD", true)).toBe("You owe $6.00");
+  });
+
+  it("formats the change in the group currency", () => {
+    expect(describeBalanceChange(180000, 240000, "JPY", false)).toBe("is owed ¥600 more");
+    expect(describeBalanceChange(1800, 1200, "EUR", false)).toBe("is owed €6.00 less");
   });
 });

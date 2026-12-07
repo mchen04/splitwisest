@@ -1,19 +1,20 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Paperclip, Plus, Check, AlertCircle, Users, ChevronDown, X } from "lucide-react";
+import { Paperclip, Plus, Check, AlertCircle, ChevronDown, X } from "lucide-react";
 import {
   api, ApiClientError, fmtMoney, todayStr, CURRENCIES, amountInputToCents, useApiData, refreshExpenseDetails,
 } from "@/lib/client";
 import { rememberExpenseGroup } from "@/lib/last-group";
 import { writeDraft, clearDraft } from "@/lib/drafts";
 import { currencyStep } from "@/lib/currencies";
-import { splitPercentage } from "@/lib/money";
+import { computeItemizedShares, computeShares, splitEqual, splitPercentage } from "@/lib/money";
 import { formatUnitAmount, formatUnitQuantity } from "@/lib/units";
 import { shareInputValue } from "@/lib/share-input";
 import { ActionError, Button, Field, Input, Select, Textarea, Modal, ErrorNote, toast, confirmAction, radioGroupKeyDown, radioTabIndex } from "./ui";
 import { ParticipantSplit, ItemizedSplit, Method, METHOD_LABELS, ItemRow } from "./expense-splits";
 import { EXPENSE_DRAFT_KEY, readExpenseDraft, type ExpenseDraft, type ExpenseFields } from "./expense-draft";
+import type { GroupDetail } from "@/app/groups/[id]/use-group-page-data";
 export { EXPENSE_DRAFT_KEY, readExpenseDraft } from "./expense-draft";
 export type { ExpenseDraft } from "./expense-draft";
 
@@ -22,6 +23,19 @@ const CALIFORNIA_TAX_RATE = "7.25";
 // Comma-decimal aware (so a "12,34" locale entry isn't truncated to 12 by parseFloat).
 function amountToCents(value: string): number {
   return amountInputToCents(value) ?? 0;
+}
+
+function unassignedItemMessage(items: ItemRow[]): string | null {
+  const names = items.filter((item) => item.participantIds.length === 0).map((item) => item.name.trim() || "Item");
+  if (names.length === 0) return null;
+  const extra = names.length - 1;
+  return `Assign at least one person to "${names[0]}"${extra > 0 ? ` and ${extra} more ${extra === 1 ? "item" : "items"}` : ""}`;
+}
+
+function splitSummaryTone(summary: string): string {
+  if (summary.startsWith("You owe")) return "text-owe";
+  if (/\b(?:owes|owe) you\b/.test(summary)) return "text-owed";
+  return "text-ink-soft";
 }
 
 export interface Member {
@@ -58,6 +72,88 @@ export interface ExistingExpense {
 function adjustmentRate(adjustmentCents: number, subtotalCents: number, fallback: string): string {
   if (adjustmentCents <= 0 || subtotalCents <= 0) return fallback;
   return ((adjustmentCents * 100) / subtotalCents).toFixed(8).replace(/\.?0+$/, "");
+}
+
+function WeightedSplit({
+  members,
+  selected,
+  method,
+  values,
+  amountCents,
+  currency,
+  unitName,
+  meId,
+  onToggle,
+  onValue,
+  idPrefix = "p",
+}: {
+  members: Member[];
+  selected: Set<number>;
+  method: "percentage" | "shares";
+  values: Record<number, string>;
+  amountCents: number;
+  currency: string;
+  unitName: string | null;
+  meId: number | null;
+  onToggle: (id: number) => void;
+  onValue: (id: number, value: string) => void;
+  idPrefix?: string;
+}) {
+  const amountText = (cents: number) => unitName ? formatUnitAmount(cents, unitName) : fmtMoney(cents, currency);
+  const totalShares = members.filter((member) => selected.has(member.id))
+    .reduce((sum, member) => sum + shareInputValue(values[member.id]), 0);
+  return (
+    <fieldset className="min-w-0">
+      <legend className="mb-1.5 block text-body font-medium text-ink-soft">Participants</legend>
+      <div className="divide-y divide-line rounded-lg border border-line">
+        {members.map((member) => {
+          const checked = selected.has(member.id);
+          const value = method === "percentage"
+            ? (parseFloat(values[member.id] || "0") || 0)
+            : shareInputValue(values[member.id]);
+          const cents = !checked || amountCents <= 0
+            ? 0
+            : method === "percentage"
+              ? Math.round((amountCents * value) / 100)
+              : totalShares > 0
+                ? Math.round((amountCents * value) / totalShares)
+                : 0;
+          return (
+            <div key={member.id} className="flex min-h-[var(--row-h)] items-center gap-2 px-3 py-1.5">
+              <input
+                id={`${idPrefix}-${member.id}`}
+                type="checkbox"
+                checked={checked}
+                onChange={() => onToggle(member.id)}
+                aria-label={member.displayName}
+                className="h-4 w-4 shrink-0 accent-[var(--color-accent)]"
+              />
+              <label htmlFor={`${idPrefix}-${member.id}`} className="min-w-0 flex-1 truncate text-body font-medium">
+                {member.displayName}{member.id === meId && <span aria-hidden="true"> (you)</span>}
+              </label>
+              {checked && (
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <Input
+                    inputMode="decimal"
+                    value={values[member.id] ?? ""}
+                    onChange={(e) => onValue(member.id, e.target.value)}
+                    className="!w-20 text-right"
+                    aria-label={`${METHOD_LABELS[method]} for ${member.displayName}`}
+                    placeholder={method === "percentage" ? "0" : "1"}
+                  />
+                  {method === "percentage" && <span className="shrink-0 text-body text-ink-faint">%</span>}
+                  {method === "shares" && <span className="w-11 shrink-0 text-meta text-ink-soft">{shareInputValue(values[member.id]) === 1 ? "share" : "shares"}</span>}
+                  {amountCents > 0 && (
+                    <span className="tnum shrink-0 text-body font-medium text-ink-soft">{amountText(cents)}</span>
+                  )}
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </fieldset>
+  );
 }
 
 export function ExpenseForm({
@@ -122,8 +218,8 @@ export function ExpenseForm({
   const [notes, setNotes] = useState("");
   const [showDetails, setShowDetails] = useState(false);
   const defaultSoloId = members.find((member) => member.id !== meId)?.id ?? meId;
-  const [method, setMethod] = useState<Method>("solo");
-  const [selected, setSelected] = useState<Set<number>>(new Set([defaultSoloId]));
+  const [method, setMethod] = useState<Method>("equal");
+  const [selected, setSelected] = useState<Set<number>>(() => new Set(members.map((member) => member.id)));
   const [values, setValues] = useState<Record<number, string>>({});
   const [items, setItems] = useState<ItemRow[]>([]);
   const [taxEnabled, setTaxEnabled] = useState(false);
@@ -135,6 +231,7 @@ export function ExpenseForm({
     error: categoriesError,
     reload: reloadCategories,
   } = useApiData<{ categories: Category[] }>("/api/categories", 0, { sync: false });
+  const { data: groupDetail } = useApiData<GroupDetail>(`/api/groups/${groupId}`, 0, { sync: false, enabled: open });
   const [addedCategories, setAddedCategories] = useState<Category[]>([]);
   const baseCategories = categoriesData?.categories ?? [];
   const categories = [
@@ -153,6 +250,13 @@ export function ExpenseForm({
   const cycle = useRef(0);
   const shownGroup = useRef(groupId);
   const groupChips = useRef<HTMLDivElement>(null);
+  const filePreviews = useMemo(
+    () => files.map((file) => file.type.startsWith("image/") ? URL.createObjectURL(file) : null),
+    [files]
+  );
+  useEffect(() => () => {
+    for (const url of filePreviews) if (url) URL.revokeObjectURL(url);
+  }, [filePreviews]);
 
   useEffect(() => {
     if (!open) return;
@@ -261,8 +365,8 @@ export function ExpenseForm({
         categoryId: "",
         notes: "",
         showDetails: false,
-        method: "solo",
-        selected: [defaultSoloId],
+        method: "equal",
+        selected: members.map((member) => member.id),
         values: {},
         items: [],
         taxEnabled: false,
@@ -313,8 +417,8 @@ export function ExpenseForm({
     setAddingUnit(false);
     setNewUnit("");
     setPayerId(meId);
-    setMethod("solo");
-    setSelected(new Set([defaultSoloId]));
+    setMethod("equal");
+    setSelected(new Set(members.map((member) => member.id)));
     setValues({});
     setItems([]);
     // Runs only when the group itself changes; member list refreshes must not.
@@ -373,7 +477,7 @@ export function ExpenseForm({
       const sum = participantList.reduce((s, m) => s + (amountInputToCents(values[m.id] || "0") ?? 0), 0);
       const diff = amountCents - sum;
       return diff === 0
-        ? { ok: true, msg: "Amounts match the total" }
+        ? { ok: true, msg: `${amountLabel(amountCents)} of ${amountLabel(amountCents)} assigned` }
         : { ok: false, msg: `${amountLabel(Math.abs(diff))} ${diff > 0 ? "left to assign" : "over the total"}` };
     }
     if (method === "percentage") {
@@ -383,14 +487,18 @@ export function ExpenseForm({
         splitPercentage(amountCents, participantList.map((m) => ({ userId: m.id, value: parseFloat(values[m.id] || "0") || 0 })), selectedUnit ? 1 : currencyStep(currency));
       } catch { valid = false; }
       return valid
-        ? { ok: true, msg: "Adds up to 100%" }
+        ? { ok: true, msg: `${Number(sum.toFixed(1))}% of ${amountLabel(amountCents)} assigned` }
         : { ok: false, msg: `Currently ${sum.toFixed(1)}% — must equal 100%` };
     }
     if (method === "shares") {
       const sum = participantList.reduce((s, m) => s + shareInputValue(values[m.id]), 0);
-      return sum > 0 ? { ok: true, msg: `${sum} total shares` } : { ok: false, msg: "Add at least one share" };
+      return sum > 0
+        ? { ok: true, msg: `${sum} total ${sum === 1 ? "share" : "shares"}`, total: amountLabel(amountCents) }
+        : { ok: false, msg: "Add at least one share" };
     }
     if (method === "itemized") {
+      const unassigned = unassignedItemMessage(items);
+      if (unassigned) return { ok: false, msg: unassigned };
       const sum = itemSubtotalCents + taxCents + tipCents;
       const diff = effectiveAmountCents - sum;
       return diff === 0
@@ -398,7 +506,151 @@ export function ExpenseForm({
         : { ok: false, msg: `Items, tax, and tip ${diff > 0 ? "under" : "over"} by ${amountLabel(Math.abs(diff))}` };
     }
     return null;
-  }, [method, amountCents, participantList, values, itemSubtotalCents, taxCents, tipCents, effectiveAmountCents, currency, selectedUnit]);
+  }, [method, amountCents, participantList, values, items, itemSubtotalCents, taxCents, tipCents, effectiveAmountCents, currency, selectedUnit]);
+  const pinnedSplitMethod = method === "exact" || method === "percentage" || method === "shares";
+
+  const splitAmountLabel = (cents: number) => selectedUnit
+    ? formatUnitAmount(cents, selectedUnit.name)
+    : fmtMoney(cents, currency);
+  let splitSummary: string | null = null;
+  if (method === "solo") {
+    const person = members.find((member) => selected.has(member.id));
+    if (person) {
+      const payee = payerId === meId ? "you" : members.find((member) => member.id === payerId)?.displayName ?? "them";
+      const amount = splitAmountLabel(effectiveAmountCents);
+      splitSummary = person.id === payerId
+        ? "No one owes anything for this expense"
+        : person.id === meId
+          ? `You owe ${payee} ${amount} for this expense`
+          : `${person.displayName} owes ${payee} ${amount} for this expense`;
+    }
+  } else if (method === "equal" && effectiveAmountCents > 0 && participantList.length > 0) {
+    const shares = splitEqual(effectiveAmountCents, participantList.map((member) => member.id), selectedUnit ? 1 : currencyStep(currency));
+    const payee = payerId === meId ? "you" : members.find((member) => member.id === payerId)?.displayName ?? "them";
+    const debtors = participantList.filter((member) => member.id !== payerId);
+    if (debtors.length === 1) {
+      const debtor = debtors[0];
+      const amount = splitAmountLabel(shares.get(debtor.id) ?? 0);
+      splitSummary = debtor.id === meId ? `You owe ${payee} ${amount} for this expense` : `${debtor.displayName} owes ${payee} ${amount} for this expense`;
+    } else if (debtors.length > 1) {
+      splitSummary = `${debtors.length} people owe ${payee} ${splitAmountLabel(effectiveAmountCents - (shares.get(payerId) ?? 0))} for this expense`;
+    }
+  } else if ((method === "exact" || method === "percentage" || method === "shares") && effectiveAmountCents > 0 && participantList.length > 0) {
+    try {
+      const shares = computeShares(
+        method,
+        amountCents,
+        participantList.map((member) => ({
+          userId: member.id,
+          value: method === "exact"
+            ? amountInputToCents(values[member.id] || "0") ?? 0
+            : method === "percentage"
+              ? parseFloat(values[member.id] || "0") || 0
+              : shareInputValue(values[member.id]),
+        })),
+        selectedUnit ? 1 : currencyStep(currency)
+      );
+      const payee = payerId === meId ? "you" : members.find((member) => member.id === payerId)?.displayName ?? "them";
+      const debtors = participantList.filter((member) => member.id !== payerId);
+      if (debtors.length === 1) {
+        const debtor = debtors[0];
+        const amount = splitAmountLabel(shares.get(debtor.id) ?? 0);
+        splitSummary = debtor.id === meId ? `You owe ${payee} ${amount} for this expense` : `${debtor.displayName} owes ${payee} ${amount} for this expense`;
+      } else if (debtors.length > 1) {
+        const owed = debtors.reduce((sum, member) => sum + (shares.get(member.id) ?? 0), 0);
+        splitSummary = `${debtors.length} people owe ${payee} ${splitAmountLabel(owed)} for this expense`;
+      }
+    } catch {
+      splitSummary = null;
+    }
+  } else if (method === "itemized" && effectiveAmountCents > 0 && items.length > 0 && !unassignedItemMessage(items)) {
+    try {
+      const shares = computeItemizedShares(
+        effectiveAmountCents,
+        items.map((item) => ({ amountCents: amountToCents(item.amount), participantIds: item.participantIds })),
+        { taxCents, tipCents },
+        selectedUnit ? 1 : currencyStep(currency)
+      );
+      const payee = payerId === meId ? "you" : members.find((member) => member.id === payerId)?.displayName ?? "them";
+      const debtors = [...shares.entries()].filter(([id, cents]) => id !== payerId && cents > 0);
+      if (debtors.length === 1) {
+        const [debtorId, cents] = debtors[0];
+        const debtorName = members.find((member) => member.id === debtorId)?.displayName ?? "Someone";
+        splitSummary = debtorId === meId
+          ? `You owe ${payee} ${splitAmountLabel(cents)} for this expense`
+          : `${debtorName} owes ${payee} ${splitAmountLabel(cents)} for this expense`;
+      } else if (debtors.length > 1) {
+        const owed = debtors.reduce((sum, [, cents]) => sum + cents, 0);
+        splitSummary = `${debtors.length} people owe ${payee} ${splitAmountLabel(owed)} for this expense`;
+      }
+    } catch {
+      splitSummary = null;
+    }
+  }
+
+  const viewerNetPreview = useMemo(() => {
+    if (existing || selectedUnit !== null || effectiveAmountCents <= 0) return null;
+    if (!groupDetail || groupDetail.group.id !== groupId || currency !== groupDetail.group.currency) return null;
+    const current = groupDetail.balances.find((row) => row.userId === meId)?.netCents;
+    if (current === undefined) return null;
+    let viewerShare = 0;
+    try {
+      if (method === "solo") {
+        const person = members.find((member) => selected.has(member.id));
+        viewerShare = person?.id === meId ? effectiveAmountCents : 0;
+      } else if (method === "equal" && participantList.length > 0) {
+        viewerShare = splitEqual(effectiveAmountCents, participantList.map((member) => member.id), currencyStep(currency)).get(meId) ?? 0;
+      } else if ((method === "exact" || method === "percentage" || method === "shares") && participantList.length > 0) {
+        viewerShare = computeShares(
+          method,
+          amountCents,
+          participantList.map((member) => ({
+            userId: member.id,
+            value: method === "exact"
+              ? amountInputToCents(values[member.id] || "0") ?? 0
+              : method === "percentage"
+                ? parseFloat(values[member.id] || "0") || 0
+                : shareInputValue(values[member.id]),
+          })),
+          currencyStep(currency)
+        ).get(meId) ?? 0;
+      } else if (method === "itemized" && items.length > 0 && !unassignedItemMessage(items)) {
+        viewerShare = computeItemizedShares(
+          effectiveAmountCents,
+          items.map((item) => ({ amountCents: amountToCents(item.amount), participantIds: item.participantIds })),
+          { taxCents, tipCents },
+          currencyStep(currency)
+        ).get(meId) ?? 0;
+      } else {
+        return null;
+      }
+    } catch {
+      return null;
+    }
+    const delta = (payerId === meId ? effectiveAmountCents : 0) - viewerShare;
+    return { before: current, after: current + delta };
+  }, [existing, selectedUnit, effectiveAmountCents, groupDetail, groupId, currency, meId, method, members, selected,
+    participantList, amountCents, values, items, taxCents, tipCents, payerId]);
+  const footerStatus = splitStatus ?? (
+    (method === "solo" || method === "equal") && effectiveAmountCents > 0
+      ? { ok: true, msg: `${splitAmountLabel(effectiveAmountCents)} total` }
+      : null
+  );
+  const signedBalance = (cents: number) =>
+    `${cents > 0 ? "+" : cents < 0 ? "−" : ""}${fmtMoney(Math.abs(cents), currency)}`;
+  const firstUnassignedItem = method === "itemized" ? items.findIndex((item) => item.participantIds.length === 0) : -1;
+
+  function focusFirstUnassignedItem() {
+    if (firstUnassignedItem < 0) return;
+    const row = document.getElementById(`item-row-${firstUnassignedItem}`);
+    row?.scrollIntoView({ block: "center" });
+    row?.querySelector<HTMLInputElement>("input")?.focus();
+  }
+
+  useEffect(() => {
+    if (method !== "itemized" || firstUnassignedItem < 0) return;
+    document.getElementById(`item-row-${firstUnassignedItem}`)?.scrollIntoView({ block: "center" });
+  }, [method, firstUnassignedItem, items.length]);
 
   function toggleMember(id: number) {
     if (method === "solo") {
@@ -474,12 +726,25 @@ export function ExpenseForm({
   async function submit(e: React.FormEvent) {
     e.preventDefault();
     setError(null);
+    if (!title.trim()) {
+      setError("Enter a description");
+      document.getElementById("expense-title")?.focus();
+      return;
+    }
     if (effectiveAmountCents <= 0) {
       setError("Enter a positive amount");
       document.getElementById("expense-amount")?.focus();
       return;
     }
     if (method !== "itemized" && participantList.length === 0) return setError("Pick at least one participant");
+    if (method === "itemized") {
+      const unassigned = unassignedItemMessage(items);
+      if (unassigned) {
+        setError(unassigned);
+        focusFirstUnassignedItem();
+        return;
+      }
+    }
 
     const participants = buildParticipants();
     if (participants.length === 0) return setError("Each item needs participants");
@@ -564,6 +829,10 @@ export function ExpenseForm({
 
   const sectionCls = "min-w-0 space-y-3 rounded-xl border border-line p-3";
   const pickedGroupName = groupOptions?.find((g) => g.id === selectedGroupId)?.name ?? "that group";
+  const descriptionMissing = !title.trim();
+  const splitReady = splitStatus ? splitStatus.ok : true;
+  const showDescriptionHint = descriptionMissing && effectiveAmountCents > 0 && splitReady &&
+    !groupSwitching && (method !== "itemized" || items.length > 0);
   return (
     <Modal open={open} onClose={closeForm} title={existing ? "Edit expense" : "Add expense"} wide returnFocusId={returnFocusId}>
       <form onSubmit={submit} className="space-y-3">
@@ -577,7 +846,8 @@ export function ExpenseForm({
         )}
         {groupOptions && groupOptions.length > 1 && !existing ? (
           <div className="space-y-2">
-          <div ref={groupChips} role="radiogroup" aria-label="Group" onKeyDown={radioGroupKeyDown} className="-mx-1 flex gap-1.5 overflow-x-auto px-1 pb-0.5">
+          <p className="text-body font-medium text-ink-soft">Group</p>
+          <div ref={groupChips} role="radiogroup" aria-label="Group" onKeyDown={radioGroupKeyDown} className="-mx-1 flex flex-wrap gap-1.5 px-1 pb-0.5">
             {groupOptions.map((g, index) => {
               const checked = g.id === (selectedGroupId ?? groupId);
               return (
@@ -590,7 +860,7 @@ export function ExpenseForm({
                   onClick={() => { if (!checked) onGroupChange?.(g.id); }}
                   className={`group-hue-${g.id % 6} inline-flex min-h-[var(--control-h-sm)] max-w-64 shrink-0 items-center gap-1.5 rounded-full border px-3 text-body transition-colors ${
                     checked
-                      ? "border-[var(--group-color)] bg-[var(--group-soft)] font-semibold text-[var(--group-ink)]"
+                      ? "border-accent bg-accent-soft font-semibold text-accent-dark"
                       : "border-line text-ink-soft hover:border-line-strong hover:text-ink"
                   }`}
                 >
@@ -609,11 +879,12 @@ export function ExpenseForm({
           ))}
           </div>
         ) : (
-          <p className={`group-choice group-hue-${groupId % 6} flex min-h-[var(--control-h-sm)] items-center gap-2 rounded-xl bg-[var(--group-soft)] px-3 py-1.5 text-body text-[var(--group-ink)]`}>
-            <Users className="h-4 w-4 shrink-0" aria-hidden />
+          <p className={`group-hue-${groupId % 6} inline-flex min-h-[var(--control-h-sm)] items-center gap-1.5 rounded-full border border-line bg-subtle/60 px-3 py-1 text-ink`}>
+            <span className="h-2 w-2 shrink-0 rounded-full bg-[var(--group-color)]" aria-hidden />
             <span className="sr-only">Group: </span>
-            <span className="truncate font-semibold">{groupName}</span>
-            {unitId === null && <span className="shrink-0 text-[var(--group-muted)]">· {groupCurrency}</span>}
+            <span className="min-w-0 truncate text-body font-semibold">
+              {groupName}{unitId === null ? ` · ${groupCurrency}` : ""}
+            </span>
           </p>
         )}
 
@@ -625,7 +896,7 @@ export function ExpenseForm({
               aria-checked={unitId === null}
               tabIndex={radioTabIndex(unitId === null, 0, true)}
               onClick={() => setUnitId(null)}
-              className={`min-h-[var(--control-h-sm)] rounded-lg border px-2.5 py-1 text-body font-medium transition-colors ${
+              className={`min-h-[var(--control-h-sm)] rounded-full border px-2.5 py-1 text-body font-medium transition-colors ${
                 unitId === null ? "border-accent bg-accent-soft text-accent-dark" : "border-line text-ink-soft hover:border-line-strong hover:text-ink"
               }`}
             >
@@ -641,7 +912,7 @@ export function ExpenseForm({
                 if (allUnits.length > 0) setUnitId(allUnits[0].id);
                 else setAddingUnit(true);
               }}
-              className={`min-h-[var(--control-h-sm)] rounded-lg border px-2.5 py-1 text-body font-medium transition-colors ${
+              className={`min-h-[var(--control-h-sm)] rounded-full border px-2.5 py-1 text-body font-medium transition-colors ${
                 unitId !== null ? "border-accent bg-accent-soft text-accent-dark" : "border-line text-ink-soft hover:border-line-strong hover:text-ink"
               }`}
             >
@@ -723,7 +994,7 @@ export function ExpenseForm({
                 readOnly={method === "itemized" && itemSubtotalCents > 0}
                 placeholder={selectedUnit ? "0" : "0.00"}
                 data-autofocus
-                className="!min-h-14 !text-amount-lg !font-semibold tracking-tight tnum"
+                className="!min-h-14 !text-amount-lg !font-semibold tracking-tight tnum placeholder:font-normal placeholder:text-ink-faint/55"
               />
             </Field>
           </div>
@@ -822,7 +1093,7 @@ export function ExpenseForm({
 
         <fieldset className={`${sectionCls} ${groupSwitching ? "opacity-50" : ""}`} disabled={groupSwitching} aria-busy={groupSwitching}>
           <legend className="sr-only">Split</legend>
-          <div className="flex flex-wrap gap-1.5" role="radiogroup" aria-label="Split method" onKeyDown={radioGroupKeyDown}>
+          <div className="flex flex-wrap gap-1.5 sm:flex-nowrap sm:gap-1" role="radiogroup" aria-label="Split method" onKeyDown={radioGroupKeyDown}>
             {(Object.keys(METHOD_LABELS) as Method[]).map((m, index) => (
               <button
                 key={m}
@@ -833,9 +1104,9 @@ export function ExpenseForm({
                 onClick={() => {
                   if (m === "equal" && method === "solo") setSelected(new Set(members.map((member) => member.id)));
                   setMethod(m);
-                  if (m === "solo") setSelected(new Set([selected.values().next().value ?? defaultSoloId]));
+                  if (m === "solo") setSelected(new Set([[...selected].find((id) => id !== meId) ?? defaultSoloId]));
                 }}
-                className={`min-h-[var(--control-h-sm)] rounded-lg border px-2.5 py-1 text-body font-medium transition-colors ${
+                className={`min-h-[var(--control-h-sm)] shrink-0 whitespace-nowrap rounded-full border px-3 py-1 text-body font-medium transition-colors sm:px-2 ${
                   method === m
                     ? "border-accent bg-accent-soft text-accent-dark"
                     : "border-line text-ink-soft hover:border-line-strong hover:text-ink"
@@ -847,18 +1118,34 @@ export function ExpenseForm({
           </div>
 
           {method !== "itemized" ? (
-            <ParticipantSplit
-              members={members}
-              selected={selected}
-              method={method}
-              values={values}
-              amountCents={amountCents}
-              currency={currency}
-              unitName={selectedUnit?.name ?? null}
-              participantCount={participantList.length}
-              onToggle={toggleMember}
-              onValue={(id, value) => setValues((v) => ({ ...v, [id]: value }))}
-            />
+            method === "percentage" || method === "shares" ? (
+              <WeightedSplit
+                members={members}
+                selected={selected}
+                method={method}
+                values={values}
+                amountCents={amountCents}
+                currency={currency}
+                unitName={selectedUnit?.name ?? null}
+                meId={meId}
+                onToggle={toggleMember}
+                onValue={(id, value) => setValues((v) => ({ ...v, [id]: value }))}
+              />
+            ) : (
+              <ParticipantSplit
+                members={members}
+                selected={selected}
+                method={method}
+                values={values}
+                amountCents={amountCents}
+                currency={currency}
+                unitName={selectedUnit?.name ?? null}
+                meId={meId}
+                participantCount={participantList.length}
+                onToggle={toggleMember}
+                onValue={(id, value) => setValues((v) => ({ ...v, [id]: value }))}
+              />
+            )
           ) : (
             <ItemizedSplit
               members={members}
@@ -866,6 +1153,7 @@ export function ExpenseForm({
               setItems={setItems}
               currency={currency}
               unitName={selectedUnit?.name ?? null}
+              meId={meId}
               subtotalCents={itemSubtotalCents}
               taxEnabled={taxEnabled}
               taxRate={taxRate}
@@ -881,7 +1169,7 @@ export function ExpenseForm({
             />
           )}
 
-          {splitStatus && (
+          {splitStatus && !pinnedSplitMethod && method !== "itemized" && (
             <p
               className={`flex items-center gap-1.5 rounded-lg px-3 py-2 text-body ${splitStatus.ok ? "bg-owed-soft text-owed" : "bg-owe-soft text-owe"}`}
               role="status"
@@ -931,7 +1219,14 @@ export function ExpenseForm({
                     />
                   </label>
                   {files.map((f, i) => (
-                    <span key={i} className="inline-flex max-w-full items-center gap-1 rounded-full bg-accent-soft pl-2.5 text-meta text-accent-dark">
+                    <span key={i} className={`inline-flex max-w-full items-center gap-1 rounded-full bg-accent-soft text-meta text-accent-dark ${filePreviews[i] ? "py-1 pl-1" : "pl-2.5"}`}>
+                      {filePreviews[i] && (
+                        <span
+                          aria-hidden
+                          className="h-8 w-8 shrink-0 rounded-full bg-cover bg-center"
+                          style={{ backgroundImage: `url(${filePreviews[i]})` }}
+                        />
+                      )}
                       <span className="truncate">{f.name}</span>
                       <button type="button" className="inline-flex h-[var(--control-h-sm)] w-[var(--control-h-sm)] items-center justify-center rounded-full hover:bg-card/60" aria-label={`Remove ${f.name}`} onClick={() => setFiles((fs) => fs.filter((_, j) => j !== i))}>
                         <X className="h-3.5 w-3.5" />
@@ -972,13 +1267,52 @@ export function ExpenseForm({
         </div>
 
         <ErrorNote message={error} />
+        <div aria-hidden className="h-16" />
         {/* Sticky so Cancel/Submit stay reachable while the long form scrolls
             (on short screens they used to scroll out of the viewport). */}
         <div className="sticky -bottom-4 -mx-4 -mb-4 flex flex-wrap justify-end gap-2 rounded-b-2xl border-t border-line bg-card px-4 py-2.5">
+          {footerStatus && (
+            <div
+              role="status"
+              className={`w-full min-w-0 rounded-lg px-2.5 py-1.5 text-body ${footerStatus.ok ? (splitSummary?.startsWith("You owe ") ? "border border-line bg-subtle" : "bg-owed-soft") : "bg-owe-soft"}`}
+            >
+              <p className="flex min-w-0 items-start gap-1.5">
+                {footerStatus.ok
+                  ? <Check className="mt-0.5 h-4 w-4 shrink-0 text-owed" />
+                  : <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-owe" />}
+                <span className="min-w-0 break-words">
+                  <span className={`font-medium ${footerStatus.ok ? "text-ink-soft" : "text-owe"}`}>{footerStatus.msg}</span>
+                  {"total" in footerStatus && footerStatus.total && (
+                    <span className={`font-medium ${footerStatus.ok ? "text-ink-soft" : "text-owe"}`}>{` · ${footerStatus.total}`}</span>
+                  )}
+                  {footerStatus.ok && splitSummary && !footerStatus.msg.includes(splitSummary) && (
+                    <span className={`font-medium ${splitSummaryTone(splitSummary)}`}>{` · ${splitSummary}`}</span>
+                  )}
+                </span>
+              </p>
+              {footerStatus.ok && viewerNetPreview && (
+                <p className="mt-1 min-w-0 break-words text-body font-medium text-ink-soft">
+                  Your group balance:{" "}
+                  <span className="tnum">{signedBalance(viewerNetPreview.before)}</span>
+                  <span aria-hidden> → </span>
+                  <span className={`tnum font-semibold ${viewerNetPreview.after > 0 ? "text-owed" : viewerNetPreview.after < 0 ? "text-owe" : "text-ink-soft"}`}>
+                    {signedBalance(viewerNetPreview.after)}
+                  </span>
+                </p>
+              )}
+            </div>
+          )}
+          {showDescriptionHint && (
+            <p role="status" className="w-full text-body font-medium text-ink-soft">Enter a description</p>
+          )}
+          {!footerStatus && !showDescriptionHint && effectiveAmountCents <= 0 && (
+            <p role="status" className="w-full text-body font-medium text-ink-soft">Enter an amount to continue</p>
+          )}
           <Button type="button" variant="secondary" onClick={closeForm}>
             Cancel
           </Button>
-          <Button type="submit" busy={busy} disabled={groupSwitching || (splitStatus ? !splitStatus.ok : false)}>
+          <Button type="submit" busy={busy} disabled={groupSwitching || effectiveAmountCents <= 0 || (splitStatus ? !splitStatus.ok : false)}
+            className="min-w-0 flex-1 sm:flex-none">
             {busy ? "Saving…" : existing ? "Save changes" : "Add expense"}
           </Button>
         </div>

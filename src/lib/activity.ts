@@ -21,15 +21,66 @@ export function activityActionText(row: { summary: string; actorName: string; da
   return row.summary.startsWith(row.actorName) ? row.summary.slice(row.actorName.length).trimStart() : row.summary;
 }
 
-/** The words after the linked actor name in a feed line. A recorded payment's
- *  text is already a whole sentence naming the payer ("Diego paid Maya $120"), so
- *  the actor is named once: as the payer when they recorded it, otherwise as the
- *  person who recorded it. */
-export function activityAfterActor(row: { actorName: string; actionText: string; type?: string }): string {
+export function activityPartyId(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
+}
+
+const OFFLINE_ENDING = " (recorded offline)";
+
+function splitPaymentText(actionText: string): {
+  payerName: string;
+  recipientName: string;
+  amount: string;
+  ending: string;
+} | null {
+  const ending = actionText.endsWith(OFFLINE_ENDING) ? OFFLINE_ENDING : "";
+  const body = ending ? actionText.slice(0, -OFFLINE_ENDING.length) : actionText;
+  const paidAt = body.indexOf(" paid ");
+  if (paidAt <= 0) return null;
+  const payerName = body.slice(0, paidAt);
+  const rest = body.slice(paidAt + " paid ".length);
+  const money = /^(.*) (\S*\d[\d,.]*)$/.exec(rest);
+  if (money) return { payerName, recipientName: money[1], amount: money[2], ending };
+  const unit = /^(.*) (\d+(?:\.\d+)? .+)$/.exec(rest);
+  if (unit) return { payerName, recipientName: unit[1], amount: unit[2], ending };
+  return null;
+}
+
+export function activityAfterActor(row: {
+  actorName: string;
+  actionText: string;
+  type?: string;
+  actorId?: number;
+  viewerId?: number;
+  viewerName?: string;
+  payerId?: number | null;
+  recipientId?: number | null;
+}): string {
   const { actorName, actionText } = row;
   if (row.type !== "settlement.recorded") return ` ${actionText}`;
-  if (actionText.startsWith(`${actorName} paid `)) return actionText.slice(actorName.length);
-  // Rows from before payments stored their own sentence lost the payer's name.
-  if (actionText.startsWith("paid ")) return ` ${actionText}`;
-  return ` recorded that ${actionText}`;
+  const payerId = typeof row.payerId === "number" && Number.isFinite(row.payerId) && row.payerId > 0 ? row.payerId : null;
+  const recipientId = typeof row.recipientId === "number" && Number.isFinite(row.recipientId) && row.recipientId > 0 ? row.recipientId : null;
+  if (payerId === null || recipientId === null) {
+    if (actionText.startsWith("paid ")) return ` ${actionText}`;
+    return ` recorded that ${actionText}`;
+  }
+  const parsed = splitPaymentText(actionText);
+  if (!parsed) {
+    if (actionText.startsWith("paid ")) return ` ${actionText}`;
+    return ` recorded that ${actionText}`;
+  }
+  const { payerName, recipientName, amount, ending } = parsed;
+  const actorIsPayer = row.actorId === payerId;
+  const actorIsRecipient = row.actorId === recipientId;
+  const viewerIsPayer = row.viewerId === payerId;
+  const viewerIsRecipient = row.viewerId === recipientId;
+  if (actorIsPayer) {
+    return ` paid ${viewerIsRecipient ? "you" : recipientName} ${amount}${ending}`;
+  }
+  if (actorIsRecipient) {
+    if (viewerIsPayer) return ` recorded that you paid ${actorName} ${amount} offline`;
+    if (viewerIsRecipient) return ` recorded that ${payerName} paid you ${amount} offline`;
+    return ` recorded that ${payerName} paid ${actorName} ${amount} offline`;
+  }
+  return ` recorded that ${viewerIsPayer ? "you" : payerName} paid ${viewerIsRecipient ? "you" : recipientName} ${amount} offline`;
 }

@@ -5,13 +5,13 @@ import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import {
-  ArrowLeft, Bell, HandCoins, MessageSquare, Receipt, Search, UserMinus, UserPlus, Users, X,
+  ArrowLeft, Bell, ChevronRight, HandCoins, MessageSquare, Receipt, Search, UserMinus, UserPlus, Users, X,
 } from "lucide-react";
 import { api, ApiClientError, fmtDate, fmtMoney, useApiData, useMe } from "@/lib/client";
 import { formatUnitAmount } from "@/lib/units";
 import { obligationKey } from "@/lib/obligation-key";
-import { AppShell } from "@/components/shell";
-import { Avatar, Button, Card, CardHeader, EmptyState, IconButton, Input, Menu, MenuItem, RowMeta, RowTitle, confirmAction, toast } from "@/components/ui";
+import { AppShell, useOffline } from "@/components/shell";
+import { Avatar, Button, Card, CardHeader, Chip, EmptyState, IconButton, Input, Menu, MenuItem, RowMeta, RowTitle, confirmAction, toast } from "@/components/ui";
 import type { PersonProfile } from "@/lib/people";
 import { parsePersonQuery } from "@/components/deep-links";
 
@@ -35,6 +35,7 @@ function PersonQuery({ onQuery }: { onQuery: (searchParams: URLSearchParams) => 
 export default function PersonPage({ params }: { params: Promise<{ userId: string }> }) {
   const { userId } = use(params);
   const me = useMe();
+  const offline = useOffline();
   const { data, error: profileError, status: profileStatus, reload } = useApiData<{ profile: PersonProfile }>(`/api/people/${userId}`);
   const [settleSign, setSettleSign] = useState<-1 | 1 | null>(null);
   const [settleKey, setSettleKey] = useState<string | undefined>(undefined);
@@ -44,6 +45,11 @@ export default function PersonPage({ params }: { params: Promise<{ userId: strin
   const [historyQuery, setHistoryQuery] = useState("");
 
   const profile = data?.profile ?? null;
+  const isSelf = profile?.relationship === "self";
+  const isPending = profile?.relationship === "pending";
+  const hasSharedHistory = (profile?.recentExpenses.length ?? 0) + (profile?.recentPayments.length ?? 0) > 0;
+  const heroDebt = profile ? primaryDebtFor(profile) : null;
+  const heroDebtKey = heroDebt ? obligationKey(heroDebt) : null;
 
   const applyQuery = useCallback((searchParams: URLSearchParams) => {
     const target = parsePersonQuery(searchParams);
@@ -121,21 +127,43 @@ export default function PersonPage({ params }: { params: Promise<{ userId: strin
       </Suspense>
       {profile ? (
         <>
-          <div className="mb-3 flex min-h-11 items-center gap-3 md:shrink-0">
-            <Avatar name={profile.person.displayName} size="lg" />
-            <div className="min-w-0 flex-1">
-              <h1 className="truncate text-title font-semibold tracking-tight">{profile.person.displayName}</h1>
-              <p className="truncate text-meta text-ink-faint">@{profile.person.username} · {relationshipLabel[profile.relationship]}</p>
+          <Card className="mb-3 px-4 py-4 md:shrink-0">
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-3">
+              <span className="rounded-full bg-paper p-1 ring-1 ring-line">
+                <Avatar name={profile.person.displayName} size="lg" />
+              </span>
+              <div className="min-w-0 flex-1 basis-40">
+                <h1 className="truncate text-title font-bold tracking-tight text-ink">{profile.person.displayName}</h1>
+                <div className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+                  <span className="min-w-0 truncate text-meta text-ink-faint">@{profile.person.username}</span>
+                  <Chip tone={profile.relationship === "friend" ? "accent" : "neutral"}>{relationshipLabel[profile.relationship]}</Chip>
+                </div>
+              </div>
+              <ProfileActions profile={profile} offline={offline} onSettle={(sign) => { setSettleKey(undefined); setSettleSign(sign); }} onPayments={() => setPaymentsOpen(true)} onNudge={nudge} onRemove={removeFriend} onRequest={sendFriendRequest} />
             </div>
-            <ProfileActions profile={profile} onSettle={(sign) => { setSettleKey(undefined); setSettleSign(sign); }} onPayments={() => setPaymentsOpen(true)} onNudge={nudge} onRemove={removeFriend} onRequest={sendFriendRequest} />
-          </div>
+          </Card>
 
-          {actionNote && <div role="status" className="mb-3 rounded-lg bg-subtle px-3 py-2 text-body text-ink-soft">{actionNote}</div>}
+          {actionNote && <div role="status" className="mb-3 rounded-xl bg-subtle px-3.5 py-2.5 text-body text-ink-soft">{actionNote}</div>}
+
+          {isSelf && (
+            <Card className="mb-3 px-4 py-4">
+              <p className="text-row font-semibold text-ink">Your account</p>
+              <p className="mt-1 text-body text-ink-soft">
+                Your balances and shared expenses live on Home. Update your name, password, and notifications in Settings.
+              </p>
+              <div className="mt-3 flex flex-wrap gap-2">
+                <Link href="/"><Button>Go to Home</Button></Link>
+                <Link href="/settings"><Button variant="secondary">Settings</Button></Link>
+              </div>
+            </Card>
+          )}
 
           {profile.request && (
-            <Card className="mb-3 px-4 py-2.5">
+            <Card className="mb-3 px-4 py-3">
               <div className="flex flex-wrap items-center gap-3">
-                <UserPlus className="h-4 w-4 text-accent" />
+                <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-accent-soft text-accent-dark">
+                  <UserPlus className="h-4 w-4" aria-hidden />
+                </span>
                 <p className="min-w-0 flex-1 text-body">
                   {profile.request.direction === "incoming"
                     ? `${profile.person.displayName} sent you a friend request.`
@@ -143,17 +171,17 @@ export default function PersonPage({ params }: { params: Promise<{ userId: strin
                 </p>
                 {profile.request.direction === "incoming" ? (
                   <>
-                    <Button size="sm" onClick={() => respondRequest("accept")}>Accept</Button>
-                    <Button size="sm" variant="secondary" onClick={() => respondRequest("decline")}>Decline</Button>
+                    <Button size="sm" onClick={() => respondRequest("accept")} disabled={offline}>Accept</Button>
+                    <Button size="sm" variant="secondary" onClick={() => respondRequest("decline")} disabled={offline}>Decline</Button>
                   </>
                 ) : (
-                  <Button size="sm" variant="secondary" onClick={() => respondRequest("cancel")}>Cancel</Button>
+                  <Button size="sm" variant="secondary" onClick={() => respondRequest("cancel")} disabled={offline}>Cancel</Button>
                 )}
               </div>
             </Card>
           )}
 
-          <div className="grid grid-cols-1 gap-3 lg:min-h-0 lg:flex-1 lg:grid-cols-[minmax(0,1fr)_minmax(18rem,22rem)]">
+          {!isSelf && !isPending && <div className="grid grid-cols-1 gap-3 lg:min-h-0 lg:flex-1 lg:grid-cols-[minmax(0,1fr)_minmax(18rem,22rem)]">
             {/* On a phone the balance comes first: it is why most people open a profile. */}
             <aside className="order-first space-y-3 lg:order-none lg:col-start-2 lg:row-start-1">
               <Card>
@@ -165,31 +193,32 @@ export default function PersonPage({ params }: { params: Promise<{ userId: strin
                     {profile.obligations.map((item) => {
                       const owe = item.netCents < 0;
                       const isUnit = item.kind === "unit";
-                      const canSettleThis = !isUnit && (profile.canSettleDirectly || item.groupId !== null);
+                      const amount = isUnit && item.unitName
+                        ? formatUnitAmount(Math.abs(item.netCents), item.unitName)
+                        : fmtMoney(Math.abs(item.netCents), item.currency);
+                      const canSettleThis = profile.canSettleDirectly || item.groupId !== null;
+                      const isHeroDebt = heroDebtKey === obligationKey(item);
                       return (
-                        <li key={obligationKey(item)} className="flex min-h-[var(--row-h)] items-center gap-3 px-4 py-2">
+                        <li key={obligationKey(item)} className="flex min-h-[var(--row-h)] flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3">
                           <span className="min-w-0 flex-1">
-                            <RowMeta>
-                              {item.groupName ?? "Direct balance"}{isUnit && item.unitName ? ` · ${item.unitName}` : ""} · {owe ? "You owe" : "Owes you"}
-                            </RowMeta>
-                            <span className={`tnum block text-amount font-semibold tracking-tight ${owe ? "text-owe" : "text-owed"}`}>
-                              {isUnit && item.unitName
-                                ? formatUnitAmount(Math.abs(item.netCents), item.unitName)
-                                : fmtMoney(Math.abs(item.netCents), item.currency)}
+                            <span className={`block text-meta font-semibold ${owe ? "text-owe" : "text-owed"}`}>{owe ? "You owe" : "Owes you"}</span>
+                            <span className={`tnum block text-amount font-bold tracking-tight ${owe ? "text-owe" : "text-owed"}`}>
+                              {amount}
                             </span>
+                            <RowMeta>
+                              {item.groupName ?? "Direct balance"}{isUnit && item.unitName ? ` · ${item.unitName}` : ""}
+                            </RowMeta>
                           </span>
-                          {isUnit && item.groupId !== null && (
-                            <Link
-                              href={`/groups/${item.groupId}?tab=balances`}
-                              className="inline-flex min-h-[var(--control-h-sm)] items-center gap-1 rounded-lg border border-line px-2.5 text-body font-medium text-ink-soft hover:border-line-strong hover:text-ink"
-                            >
-                              <HandCoins className="h-4 w-4" /> Open group
-                            </Link>
-                          )}
-                          {owe && canSettleThis && (
-                            <Button size="sm" variant="secondary" onClick={() => { setSettleKey(obligationKey(item)); setSettleSign(-1); }}>
-                              <HandCoins className="h-4 w-4" /> Settle up
-                            </Button>
+                          {owe && canSettleThis && !isHeroDebt && (
+                            isUnit ? (
+                              <Button size="sm" variant="secondary" aria-label={`Record ${amount} payment to ${profile.person.displayName}`} onClick={() => { setSettleKey(obligationKey(item)); setSettleSign(-1); }} disabled={offline} title={offline ? "You're offline. Reconnect to record a payment." : undefined}>
+                                <HandCoins className="h-4 w-4" /> Record {amount}
+                              </Button>
+                            ) : (
+                              <button type="button" className="inline-flex min-h-[var(--control-h-sm)] shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-xl bg-accent-soft px-2.5 py-1.5 text-body font-semibold text-accent-dark transition-colors hover:bg-accent hover:text-on-accent focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent disabled:pointer-events-none disabled:opacity-45" aria-label={`Record ${amount} payment to ${profile.person.displayName}`} onClick={() => { setSettleKey(obligationKey(item)); setSettleSign(-1); }} disabled={offline} title={offline ? "You're offline. Reconnect to record a payment." : undefined}>
+                                <HandCoins className="h-4 w-4" /> Record {amount}
+                              </button>
+                            )
                           )}
                         </li>
                       );
@@ -205,12 +234,13 @@ export default function PersonPage({ params }: { params: Promise<{ userId: strin
                   <ul className="divide-y divide-line">
                     {profile.sharedGroups.map((g) => (
                       <li key={g.id}>
-                        <Link href={`/groups/${g.id}`} className={`group-hue-${g.id % 6} flex min-h-[var(--control-h)] items-center gap-3 px-4 py-1.5 hover:bg-subtle`}>
-                          <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[var(--group-soft)] text-[var(--group-ink)]">
-                            <Users className="h-3.5 w-3.5" />
+                        <Link href={`/groups/${g.id}`} className={`group-hue-${g.id % 6} flex min-h-[var(--row-h)] items-center gap-3 px-4 py-2 transition-colors hover:bg-subtle/60`}>
+                          <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[var(--group-soft)] text-[var(--group-ink)]">
+                            <Users className="h-4 w-4" aria-hidden />
                           </span>
-                          <RowTitle className="min-w-0 flex-1">{g.name}</RowTitle>
+                          <RowTitle className="min-w-0 flex-1 !font-semibold text-ink">{g.name}</RowTitle>
                           <span className="text-meta text-ink-faint">{g.currency}</span>
+                          <ChevronRight className="h-4 w-4 shrink-0 text-ink-faint" aria-hidden />
                         </Link>
                       </li>
                     ))}
@@ -221,15 +251,15 @@ export default function PersonPage({ params }: { params: Promise<{ userId: strin
             <div className="space-y-3 lg:col-start-1 lg:row-start-1 lg:min-h-0 lg:overflow-y-auto">
               <Card>
                 <CardHeader title="Shared history" />
-                <div className="border-b border-line p-3">
+                {(hasSharedHistory || historyQuery) && <div className="border-b border-line p-3">
                   <div className="relative">
-                    <Search className="pointer-events-none absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-faint" />
+                    <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-faint" aria-hidden />
                     <Input
                       value={historyQuery}
                       onChange={(e) => setHistoryQuery(e.target.value)}
                       placeholder="Search expenses and payments"
                       aria-label="Search shared history"
-                      className="pl-8 pr-11"
+                      className="pl-9 pr-11"
                     />
                     {historyQuery && (
                       <IconButton
@@ -242,11 +272,11 @@ export default function PersonPage({ params }: { params: Promise<{ userId: strin
                       </IconButton>
                     )}
                   </div>
-                </div>
-                <HistoryList profile={profile} meId={me?.id ?? 0} query={historyQuery} />
+                </div>}
+                <HistoryList profile={profile} meId={me?.id ?? 0} query={historyQuery} onOpenPayments={() => setPaymentsOpen(true)} />
               </Card>
             </div>
-          </div>
+          </div>}
 
           {settleSign !== null && (
             <DirectSettleModal
@@ -284,8 +314,8 @@ export default function PersonPage({ params }: { params: Promise<{ userId: strin
             </Card>
           ) : (
             <>
-              <div className="skeleton h-16 w-full" />
-              <div className="skeleton h-64 w-full" />
+              <div className="skeleton h-20 w-full rounded-2xl" />
+              <div className="skeleton h-64 w-full rounded-2xl" />
             </>
           )}
         </div>
@@ -294,10 +324,24 @@ export default function PersonPage({ params }: { params: Promise<{ userId: strin
   );
 }
 
+function primaryDebtFor(profile: PersonProfile) {
+  const moneyObligations = profile.obligations.filter((item) => item.kind !== "unit");
+  const theyOweMe = moneyObligations.some((item) => item.netCents > 0);
+  if (theyOweMe && profile.canNudge) return null;
+  const iOweThem = profile.obligations.some((item) => item.netCents < 0);
+  const canSettle = profile.canSettleDirectly || profile.obligations.some((item) => item.groupId !== null);
+  if (!(iOweThem && canSettle)) return null;
+  const settleableDebts = profile.obligations.filter(
+    (item) => item.netCents < 0 && (profile.canSettleDirectly || item.groupId !== null)
+  );
+  return settleableDebts.find((item) => item.kind !== "unit") ?? settleableDebts[0] ?? null;
+}
+
 function ProfileActions({
-  profile, onSettle, onPayments, onNudge, onRemove, onRequest,
+  profile, offline, onSettle, onPayments, onNudge, onRemove, onRequest,
 }: {
   profile: PersonProfile;
+  offline: boolean;
   onSettle: (preferredSign: -1 | 1) => void;
   onPayments: () => void;
   onNudge: () => void;
@@ -308,31 +352,37 @@ function ProfileActions({
   if (profile.relationship === "self") return null;
   const moneyObligations = profile.obligations.filter((item) => item.kind !== "unit");
   const theyOweMe = moneyObligations.some((item) => item.netCents > 0);
-  const iOweThem = moneyObligations.some((item) => item.netCents < 0);
-  const canSettle = profile.canSettleDirectly || moneyObligations.some((item) => item.groupId !== null);
+  const iOweThem = profile.obligations.some((item) => item.netCents < 0);
+  const canSettle = profile.canSettleDirectly || profile.obligations.some((item) => item.groupId !== null);
   const dmHref = `/chat?dm=${profile.person.id}`;
+  const debtAmount = (item: PersonProfile["obligations"][number]) =>
+    item.kind === "unit" && item.unitName
+      ? formatUnitAmount(Math.abs(item.netCents), item.unitName)
+      : fmtMoney(Math.abs(item.netCents), item.currency);
+  const primaryDebt = primaryDebtFor(profile);
 
   // One contextual primary tied to the relationship; everything else overflows.
   let primary: React.ReactNode = null;
   let used = "";
   if (theyOweMe && profile.canNudge) {
-    primary = <Button onClick={onNudge}><Bell className="h-4 w-4" /> Remind</Button>; used = "nudge";
-  } else if (iOweThem && canSettle) {
-    primary = <Button onClick={() => onSettle(-1)}><HandCoins className="h-4 w-4" /> Settle up</Button>; used = "settle";
+    primary = <Button onClick={onNudge} disabled={offline} title={offline ? "You're offline. Reconnect to send a reminder." : undefined}><Bell className="h-4 w-4" /> Remind</Button>; used = "nudge";
+  } else if (iOweThem && canSettle && primaryDebt) {
+    const amount = debtAmount(primaryDebt);
+    primary = <Button variant={primaryDebt.kind === "unit" ? "secondary" : "primary"} aria-label={`Record ${amount} paid to ${profile.person.displayName}`} onClick={() => onSettle(-1)} disabled={offline} title={offline ? "You're offline. Reconnect to record a payment." : undefined}><HandCoins className="h-4 w-4" /> Record {amount} paid to {profile.person.displayName}</Button>; used = "settle";
   } else if (profile.canChat) {
     primary = <Link href={dmHref}><Button><MessageSquare className="h-4 w-4" /> Chat</Button></Link>; used = "chat";
   } else if (profile.canRequestFriend) {
-    primary = <Button onClick={onRequest}><UserPlus className="h-4 w-4" /> Add friend</Button>; used = "request";
+    primary = <Button onClick={onRequest} disabled={offline}><UserPlus className="h-4 w-4" /> Add friend</Button>; used = "request";
   }
 
   const items: React.ReactNode[] = [];
   if (profile.canChat && used !== "chat") items.push(<MenuItem key="chat" icon={<MessageSquare className="h-4 w-4" />} onClick={() => router.push(dmHref)}>Chat</MenuItem>);
-  if (canSettle && iOweThem && used !== "settle") items.push(<MenuItem key="settle" icon={<HandCoins className="h-4 w-4" />} onClick={() => onSettle(-1)}>Settle up</MenuItem>);
-  if (canSettle && theyOweMe) items.push(<MenuItem key="received" icon={<HandCoins className="h-4 w-4" />} onClick={() => onSettle(1)}>Record payment received</MenuItem>);
+  if (canSettle && iOweThem && used !== "settle") items.push(<MenuItem key="settle" icon={<HandCoins className="h-4 w-4" />} onClick={() => onSettle(-1)} disabled={offline}>Record payment</MenuItem>);
+  if (canSettle && theyOweMe) items.push(<MenuItem key="received" icon={<HandCoins className="h-4 w-4" />} onClick={() => onSettle(1)} disabled={offline}>Record payment received</MenuItem>);
   if (profile.canSettleDirectly) items.push(<MenuItem key="pay" icon={<Receipt className="h-4 w-4" />} onClick={onPayments}>Payment history</MenuItem>);
-  if (profile.canNudge && used !== "nudge") items.push(<MenuItem key="nudge" icon={<Bell className="h-4 w-4" />} onClick={onNudge}>Remind</MenuItem>);
-  if (profile.canRequestFriend && used !== "request") items.push(<MenuItem key="req" icon={<UserPlus className="h-4 w-4" />} onClick={onRequest}>Add friend</MenuItem>);
-  if (profile.canRemoveFriend) items.push(<MenuItem key="rm" icon={<UserMinus className="h-4 w-4" />} danger onClick={onRemove}>Remove friend</MenuItem>);
+  if (profile.canNudge && used !== "nudge") items.push(<MenuItem key="nudge" icon={<Bell className="h-4 w-4" />} onClick={onNudge} disabled={offline}>Remind</MenuItem>);
+  if (profile.canRequestFriend && used !== "request") items.push(<MenuItem key="req" icon={<UserPlus className="h-4 w-4" />} onClick={onRequest} disabled={offline}>Add friend</MenuItem>);
+  if (profile.canRemoveFriend) items.push(<MenuItem key="rm" icon={<UserMinus className="h-4 w-4" />} danger onClick={onRemove} disabled={offline}>Remove friend</MenuItem>);
 
   return (
     <div className="flex items-center gap-2">
@@ -342,12 +392,22 @@ function ProfileActions({
   );
 }
 
-function HistoryList({ profile, meId, query }: { profile: PersonProfile; meId: number; query: string }) {
+function HistoryList({ profile, meId, query, onOpenPayments }: { profile: PersonProfile; meId: number; query: string; onOpenPayments: () => void }) {
   const normalizedQuery = query.trim().toLowerCase();
   const amountText = (item: { amountCents: number; currency: string; unitId?: number | null; unitName?: string | null }) =>
     item.unitId && item.unitName
       ? formatUnitAmount(item.amountCents, item.unitName)
       : fmtMoney(item.amountCents, item.currency);
+  const shareText = (item: { amountCents: number; viewerShareCents: number; payerId: number; currency: string; unitId?: number | null; unitName?: string | null }) => {
+    const mine = item.payerId === meId;
+    const share = item.viewerShareCents;
+    const value = mine ? item.amountCents - share : share;
+    if (value <= 0) return { text: "not involved", tone: "text-ink-faint" };
+    const formatted = item.unitId && item.unitName ? formatUnitAmount(value, item.unitName) : fmtMoney(value, item.currency);
+    return mine
+      ? { text: `you lent ${formatted}`, tone: "text-owed" }
+      : { text: `your share ${formatted}`, tone: "text-owe" };
+  };
   const rows = [
     ...profile.recentExpenses.map((e) => ({ type: "expense" as const, key: `e-${e.id}`, date: e.date, item: e })),
     ...profile.recentPayments.map((p) => ({ type: "payment" as const, key: `p-${p.id}`, date: p.date, item: p })),
@@ -368,34 +428,64 @@ function HistoryList({ profile, meId, query }: { profile: PersonProfile; meId: n
 
   return (
     <ul className="divide-y divide-line">
-      {rows.map((row) => row.type === "expense" ? (
-        <li key={row.key}>
-          <Link href={`/groups/${row.item.groupId}?expense=${row.item.id}`} className="flex min-h-[var(--row-h)] items-center gap-3 px-4 py-2 hover:bg-subtle">
-            <Receipt className="h-4 w-4 shrink-0 text-accent" />
+      {rows.map((row) => {
+        if (row.type === "expense") {
+          return (
+            <li key={row.key}>
+              <Link href={`/groups/${row.item.groupId}?expense=${row.item.id}`} className="flex min-h-[var(--row-h)] items-center gap-3 px-4 py-2 transition-colors hover:bg-subtle/60">
+                <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-accent-soft text-accent-dark">
+                  <Receipt className="h-4 w-4" aria-hidden />
+                </span>
+                <span className="min-w-0 flex-1">
+                  <RowTitle className="text-ink">{row.item.title}</RowTitle>
+                  <RowMeta>
+                    {row.item.groupName} · paid by {row.item.payerId === meId ? "you" : row.item.payerName} · {fmtDate(row.item.date)}
+                  </RowMeta>
+                </span>
+                <span className="max-w-[45%] shrink-0 text-right">
+                  <span className="tnum block text-body font-semibold">{amountText(row.item)}</span>
+                  <span className={`block text-meta font-medium ${shareText(row.item).tone}`}>{shareText(row.item).text}</span>
+                </span>
+                <ChevronRight className="h-4 w-4 shrink-0 text-ink-faint" aria-hidden />
+              </Link>
+            </li>
+          );
+        }
+        const paymentBody = (
+          <>
+            <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-owed-soft text-owed">
+              <HandCoins className="h-4 w-4" aria-hidden />
+            </span>
             <span className="min-w-0 flex-1">
-              <RowTitle>{row.item.title}</RowTitle>
+              <span className="block truncate text-row text-ink">
+                <strong className="font-medium">{row.item.payerId === meId ? "You" : row.item.payerName}</strong> paid{" "}
+                <strong className="font-medium">{row.item.recipientId === meId ? "you" : row.item.recipientName}</strong>
+              </span>
               <RowMeta>
-                {row.item.groupName} · paid by {row.item.payerId === meId ? "you" : row.item.payerName} · {fmtDate(row.item.date)}
+                {row.item.groupName ?? "Direct"} · {fmtDate(row.item.date)}{row.item.note ? ` · ${row.item.note}` : ""}
               </RowMeta>
             </span>
-            <span className="tnum text-body font-semibold">{amountText(row.item)}</span>
-          </Link>
-        </li>
-      ) : (
-        <li key={row.key} className="flex min-h-[var(--row-h)] items-center gap-3 px-4 py-2">
-          <HandCoins className="h-4 w-4 shrink-0 text-owed" />
-          <span className="min-w-0 flex-1">
-            <span className="block truncate text-row">
-              <strong className="font-medium">{row.item.payerId === meId ? "You" : row.item.payerName}</strong> paid{" "}
-              <strong className="font-medium">{row.item.recipientId === meId ? "you" : row.item.recipientName}</strong>
+            <span className={`tnum text-body font-semibold ${row.item.recipientId === meId || row.item.payerId === meId ? "text-owed" : "text-ink"}`}>
+              {row.item.recipientId === meId ? "+" : row.item.payerId === meId ? "−" : ""}{amountText(row.item)}
             </span>
-            <RowMeta>
-              {row.item.groupName ?? "Direct"} · {fmtDate(row.item.date)}{row.item.note ? ` · ${row.item.note}` : ""}
-            </RowMeta>
-          </span>
-          <span className="tnum text-body font-semibold">{amountText(row.item)}</span>
-        </li>
-      ))}
+            <ChevronRight className="h-4 w-4 shrink-0 text-ink-faint" aria-hidden />
+          </>
+        );
+        const paymentClass = "flex w-full min-h-[var(--row-h)] items-center gap-3 px-4 py-2 text-left transition-colors hover:bg-subtle/60";
+        return (
+          <li key={row.key}>
+            {row.item.groupId !== null ? (
+              <Link href={`/groups/${row.item.groupId}?tab=balances&payment=${row.item.id}`} className={paymentClass}>
+                {paymentBody}
+              </Link>
+            ) : (
+              <button type="button" onClick={onOpenPayments} className={paymentClass}>
+                {paymentBody}
+              </button>
+            )}
+          </li>
+        );
+      })}
     </ul>
   );
 }

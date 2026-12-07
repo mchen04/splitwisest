@@ -3,12 +3,12 @@
 import { Suspense, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { ArrowLeft, MessageSquare, Pin, PinOff, Search, Sparkles, Users } from "lucide-react";
+import { MessageSquare, Pin, PinOff, Plus, Search, Sparkles, Users } from "lucide-react";
 import { useApiData, useMe, useSync } from "@/lib/client";
-import { AppShell } from "@/components/shell";
-import { Card, Chip, EmptyState, Avatar, Button, IconButton, Input, SectionLabel } from "@/components/ui";
+import { AppShell, requestSyncRefresh } from "@/components/shell";
+import { Card, Chip, EmptyState, Avatar, Button, IconButton, Input, Modal } from "@/components/ui";
 import { ChatPane } from "@/components/chat";
-import { AiExpenseChatPane } from "@/components/ai-expense-chat";
+import { AiAssistantHeader, AiExpenseChatPane } from "@/components/ai-expense-chat";
 import { parseChatQuery } from "@/components/deep-links";
 
 interface Conversation {
@@ -69,7 +69,10 @@ function ChatPageInner() {
   const aiChats = data?.aiChats ?? null;
   const [query, setQuery] = useState("");
   const [pins, setPins] = useState<string[]>([]);
+  const [locallyRead, setLocallyRead] = useState<string[]>([]);
   const [refreshKey, setRefreshKey] = useState(0);
+  const [newOpen, setNewOpen] = useState(false);
+  const [newQuery, setNewQuery] = useState("");
 
   const groupId = Number(params.get("g"));
   const dmId = Number(params.get("dm"));
@@ -86,6 +89,16 @@ function ChatPageInner() {
     reload();
   }
 
+  function markLocallyRead(key: string) {
+    setLocallyRead((prev) => (prev.includes(key) ? prev : [...prev, key]));
+  }
+
+  function handleMarkedRead() {
+    if (selectedKey) markLocallyRead(selectedKey);
+    load();
+    requestSyncRefresh();
+  }
+
   useEffect(() => {
     // Load per-device pinned chats.
     // eslint-disable-next-line react-hooks/set-state-in-effect
@@ -93,19 +106,10 @@ function ChatPageInner() {
   }, []);
   useSync((c, prev) => {
     if (c.messageCursor === prev.messageCursor) return;
+    setLocallyRead([]);
     load();
     setRefreshKey((k) => k + 1);
   });
-
-  // On desktop, open the most recent conversation by default rather than
-  // landing on an empty pane. Mobile keeps the list-first view.
-  useEffect(() => {
-    if (selectedKey || !conversations || conversations.length === 0) return;
-    if (typeof window === "undefined" || !window.matchMedia("(min-width: 1024px)").matches) return;
-    const top = [...conversations].sort((a, b) => b.lastId - a.lastId)[0];
-    if (top) router.replace(top.kind === "group" ? `/chat?g=${top.id}` : `/chat?dm=${top.id}`, { scroll: false });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [conversations, selectedKey]);
 
   function togglePin(c: Conversation) {
     setPins((prev) => {
@@ -140,16 +144,50 @@ function ChatPageInner() {
     });
   }, [conversations, query, pins]);
 
+  const newRows = useMemo(() => {
+    const q = newQuery.trim().toLowerCase();
+    const matches = (name: string, subtitle = "") =>
+      !q || name.toLowerCase().includes(q) || subtitle.toLowerCase().includes(q);
+    return {
+      friends: (conversations ?? []).filter((c) => c.kind === "dm" && matches(c.name, c.subtitle)),
+      groups: (conversations ?? []).filter((c) => c.kind === "group" && matches(c.name, c.subtitle)),
+      assistants: (aiChats ?? []).filter((chat) => matches(`${chat.groupName} Assistant`, chat.title)),
+    };
+  }, [conversations, aiChats, newQuery]);
+
+  function closeNew() {
+    setNewOpen(false);
+    setNewQuery("");
+  }
+
+  function openNewChat(href: string) {
+    closeNew();
+    router.push(href, { scroll: false });
+  }
+
   function open(c: Conversation) {
+    markLocallyRead(convKey(c));
     // push (not replace) so hardware/browser back returns to the chat list
     router.push(c.kind === "group" ? `/chat?g=${c.id}` : `/chat?dm=${c.id}`, { scroll: false });
   }
 
   const listPane = (
-    <div className={`flex min-h-0 flex-col lg:w-80 lg:shrink-0 lg:border-r lg:border-line ${selectedKey ? "hidden lg:flex" : "flex"}`}>
+    <div className={`flex min-h-0 flex-1 flex-col lg:w-80 lg:flex-none lg:shrink-0 lg:border-r lg:border-line ${selectedKey ? "hidden lg:flex" : "flex"}`}>
+      <div className="shrink-0 space-y-2.5 border-b border-line px-3 pb-3 pt-3.5">
+        <h2 className="px-1 text-title font-bold tracking-tight text-ink">Conversations</h2>
+        <div className="relative">
+          <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-faint" aria-hidden />
+          <Input
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="Search chats"
+            aria-label="Search chats"
+            className="!border-transparent !bg-subtle/60 pl-9 focus:!border-accent focus:!bg-card"
+          />
+        </div>
+      </div>
       {aiChats && aiChats.length > 0 && (
         <section aria-label="AI Chat" className="shrink-0 border-b border-line">
-          <div className="px-3 pb-0.5 pt-2"><SectionLabel>AI Chat</SectionLabel></div>
           <ul>
             {aiChats.map((chat) => {
               const active = `ai:${chat.groupId}` === selectedKey;
@@ -158,23 +196,28 @@ function ChatPageInner() {
                   <button
                     onClick={() => router.push(`/chat?ai=${chat.groupId}`, { scroll: false })}
                     aria-current={active ? "true" : undefined}
-                    className={`flex min-h-[var(--row-h)] w-full items-center gap-2.5 px-3 py-1.5 text-left transition-colors ${
+                    className={`flex w-full items-start gap-3 px-3 py-3 text-left transition-colors ${
                       active ? "bg-accent-soft" : "hover:bg-subtle"
                     }`}
                   >
-                    <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-accent text-on-accent">
-                      <Sparkles className="h-4.5 w-4.5" />
+                    <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-accent-soft text-accent">
+                      <Sparkles className="h-5 w-5" aria-hidden />
                     </span>
                     <span className="min-w-0 flex-1">
                       <span className="flex items-baseline justify-between gap-2">
-                        <span className={`truncate text-row ${active ? "font-semibold" : "font-medium"}`}>{chat.title}</span>
+                        <span className="truncate text-row font-semibold text-ink">{`${chat.groupName} Assistant`}</span>
                         {chat.lastAt && <span className="shrink-0 text-meta text-ink-faint">{fmtRowTime(chat.lastAt)}</span>}
                       </span>
-                      <span className="flex items-center gap-1.5">
-                        <span className="truncate text-body text-ink-faint">
-                          {chat.lastBody ?? "Private expense assistant"}
+                      <span className="flex items-center gap-1 text-meta text-ink-faint">
+                        <Sparkles className="h-3 w-3 shrink-0" aria-hidden />
+                        <span className="sr-only">{chat.title} · </span>
+                        Assistant
+                      </span>
+                      <span className="mt-0.5 flex items-center gap-1.5">
+                        <span className="truncate text-body text-ink-soft">
+                          {chat.lastBody ?? "Ask about expenses, balances, or plans."}
                         </span>
-                        {chat.hasDraft && <Chip tone="accent" className="shrink-0">Preview</Chip>}
+                        {chat.hasDraft && <Chip tone="accent" className="ml-auto shrink-0">Preview</Chip>}
                       </span>
                     </span>
                   </button>
@@ -184,19 +227,7 @@ function ChatPageInner() {
           </ul>
         </section>
       )}
-      <div className="border-b border-line px-3 py-1.5">
-        <div className="relative">
-          <Search className="pointer-events-none absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-faint" />
-          <Input
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search chats"
-            aria-label="Search chats"
-            className="!min-h-[var(--control-h-sm)] !py-1 pl-8"
-          />
-        </div>
-      </div>
-      <div className="min-h-0 flex-1 overflow-y-auto">
+      <div className="min-h-0 flex-1 overflow-y-auto pb-2 md:pb-0">
         {conversations === null && !error ? (
           <div className="space-y-3 p-3">{[...Array(5)].map((_, i) => <div key={i} className="skeleton h-12 w-full" />)}</div>
         ) : error && conversations === null ? (
@@ -218,40 +249,49 @@ function ChatPageInner() {
               const key = convKey(c);
               const pinned = pins.includes(key);
               const active = key === selectedKey;
+              const unread = c.unread && !locallyRead.includes(key);
               return (
                 <li key={key} className="group/row relative border-b border-line last:border-b-0">
                   <button
                     onClick={() => open(c)}
                     aria-current={active ? "true" : undefined}
-                    className={`flex min-h-[var(--row-h)] w-full items-center gap-2.5 py-1.5 pl-3 pr-12 text-left transition-colors [@media(hover:hover)]:pr-3 ${
+                    className={`flex w-full items-start gap-3 py-3 pl-3 text-left transition-colors ${pinned ? "pr-12 [@media(hover:hover)]:pr-3" : "pr-3"} ${
                       active ? "bg-accent-soft" : "hover:bg-subtle"
                     }`}
                   >
                     {c.kind === "group" ? (
-                      <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-accent-soft text-accent-dark">
-                        <Users className="h-4.5 w-4.5" />
+                      <span className={`group-hue-${c.id % 6} flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[var(--group-soft)] text-[var(--group-ink)]`}>
+                        <Users className="h-5 w-5" aria-hidden />
                       </span>
                     ) : (
-                      <Avatar name={c.name} />
+                      <Avatar name={c.name} size="lg" />
                     )}
                     <span className="min-w-0 flex-1">
                       <span className="flex items-baseline justify-between gap-2">
-                        <span className={`truncate text-row ${c.unread ? "font-semibold" : "font-medium"}`}>{c.name}</span>
+                        <span className={`truncate text-row text-ink ${unread ? "font-bold" : "font-semibold"}`}>{c.name}</span>
                         {c.lastAt && (
-                          <span className="shrink-0 text-meta text-ink-faint transition-opacity [@media(hover:hover)]:group-hover/row:opacity-0">
+                          <span className={`shrink-0 text-meta transition-opacity [@media(hover:hover)]:group-hover/row:opacity-0 ${unread ? "font-semibold text-accent" : "text-ink-faint"}`}>
                             {fmtRowTime(c.lastAt)}
                           </span>
                         )}
                       </span>
-                      <span className="flex items-center gap-1.5">
-                        {pinned && <Pin className="h-3 w-3 shrink-0 text-ink-faint" aria-label="Pinned" />}
-                        <span className={`truncate text-body ${c.unread ? "font-medium text-ink" : "text-ink-faint"}`}>
+                      <span className="flex items-center gap-1 text-meta text-ink-faint">
+                        {c.kind === "group"
+                          ? <Users className="h-3 w-3 shrink-0" aria-hidden />
+                          : <MessageSquare className="h-3 w-3 shrink-0" aria-hidden />}
+                        <span className="truncate">{c.kind === "group" ? `Group · ${c.subtitle}` : `Private message · ${c.subtitle}`}</span>
+                        {pinned && <Pin className="ml-0.5 h-3 w-3 shrink-0" aria-label="Pinned" />}
+                      </span>
+                      <span className="mt-0.5 flex items-center gap-2">
+                        <span className={`truncate text-body ${unread ? "font-medium text-ink" : "text-ink-soft"}`}>
                           {c.lastBody
-                            ? c.kind === "dm" ? c.lastBody : `${c.lastSender}: ${c.lastBody}`
-                            : c.subtitle}
+                            ? c.kind === "dm"
+                              ? `${c.lastSender === "You" ? "You: " : ""}${c.lastBody}`
+                              : `${c.lastSender}: ${c.lastBody}`
+                            : "No messages yet"}
                         </span>
-                        {c.unread && (
-                          <span className="ml-auto h-2 w-2 shrink-0 rounded-full bg-accent" aria-label="Unread messages" />
+                        {unread && (
+                          <span className="ml-auto h-2.5 w-2.5 shrink-0 rounded-full bg-accent ring-2 ring-accent-soft" aria-label="Unread messages" />
                         )}
                       </span>
                     </span>
@@ -260,8 +300,7 @@ function ChatPageInner() {
                     size="sm"
                     onClick={() => togglePin(c)}
                     label={pinned ? `Unpin ${c.name}` : `Pin ${c.name}`}
-                    // Touch screens cannot hover, so the pin stays visible there; with a mouse it appears on hover or focus.
-                    className="absolute right-0.5 top-1/2 -translate-y-1/2 text-ink-faint [@media(hover:hover)]:right-1.5 [@media(hover:hover)]:top-1 [@media(hover:hover)]:hidden [@media(hover:hover)]:translate-y-0 [@media(hover:hover)]:group-hover/row:inline-flex [@media(hover:hover)]:focus-visible:inline-flex"
+                    className={`absolute right-0.5 top-1/2 -translate-y-1/2 text-ink-faint [@media(hover:hover)]:right-1.5 [@media(hover:hover)]:top-1 [@media(hover:hover)]:translate-y-0 ${pinned ? "" : "!hidden [@media(hover:hover)]:group-hover/row:!inline-flex [@media(hover:hover)]:focus-visible:!inline-flex"}`}
                   >
                     {pinned ? <PinOff className="h-4 w-4" /> : <Pin className="h-4 w-4" />}
                   </IconButton>
@@ -271,6 +310,113 @@ function ChatPageInner() {
           </ul>
         )}
       </div>
+      <div className="shrink-0 border-t border-line p-3">
+        <Button className="w-full" onClick={() => setNewOpen(true)}>
+          <Plus className="h-4 w-4" aria-hidden />
+          New conversation
+        </Button>
+      </div>
+      <Modal open={newOpen} onClose={closeNew} title="New conversation">
+        <div className="space-y-4">
+          <div className="relative">
+            <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-faint" aria-hidden />
+            <Input
+              value={newQuery}
+              onChange={(e) => setNewQuery(e.target.value)}
+              placeholder="Search people and groups"
+              aria-label="Search people and groups"
+              className="pl-9"
+              data-autofocus
+            />
+          </div>
+          {conversations === null ? (
+            <div className="space-y-2">{[...Array(3)].map((_, i) => <div key={i} className="skeleton h-10 w-full" />)}</div>
+          ) : (
+            <div className="space-y-4">
+              {newRows.assistants.length > 0 && (
+                <section aria-label="Assistants" className="space-y-1">
+                  <p className="px-1 text-meta font-semibold uppercase tracking-wide text-ink-faint">Assistants</p>
+                  <ul className="overflow-hidden rounded-xl border border-line">
+                    {newRows.assistants.map((chat) => (
+                      <li key={`ai:${chat.groupId}`} className="border-b border-line last:border-b-0">
+                        <button
+                          type="button"
+                          onClick={() => openNewChat(`/chat?ai=${chat.groupId}`)}
+                          className="flex w-full items-center gap-3 px-3 py-2.5 text-left transition-colors hover:bg-subtle"
+                        >
+                          <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-accent-soft text-accent">
+                            <Sparkles className="h-4 w-4" aria-hidden />
+                          </span>
+                          <span className="min-w-0 flex-1">
+                            <span className="block truncate text-row font-semibold text-ink">{chat.groupName} Assistant</span>
+                            <span className="block truncate text-meta text-ink-faint">Assistant</span>
+                          </span>
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                </section>
+              )}
+              {newRows.groups.length > 0 && (
+                <section aria-label="Groups" className="space-y-1">
+                  <p className="px-1 text-meta font-semibold uppercase tracking-wide text-ink-faint">Groups</p>
+                  <ul className="overflow-hidden rounded-xl border border-line">
+                    {newRows.groups.map((group) => (
+                      <li key={`group:${group.id}`} className="border-b border-line last:border-b-0">
+                        <button
+                          type="button"
+                          onClick={() => openNewChat(`/chat?g=${group.id}`)}
+                          className="flex w-full items-center gap-3 px-3 py-2.5 text-left transition-colors hover:bg-subtle"
+                        >
+                          <span className={`group-hue-${group.id % 6} flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--group-soft)] text-[var(--group-ink)]`}>
+                            <Users className="h-4 w-4" aria-hidden />
+                          </span>
+                          <span className="min-w-0 flex-1">
+                            <span className="block truncate text-row font-semibold text-ink">{group.name}</span>
+                            <span className="block truncate text-meta text-ink-faint">{group.subtitle}</span>
+                          </span>
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                </section>
+              )}
+              {newRows.friends.length > 0 && (
+                <section aria-label="Friends" className="space-y-1">
+                  <p className="px-1 text-meta font-semibold uppercase tracking-wide text-ink-faint">Friends</p>
+                  <ul className="overflow-hidden rounded-xl border border-line">
+                    {newRows.friends.map((friend) => (
+                      <li key={`dm:${friend.id}`} className="border-b border-line last:border-b-0">
+                        <button
+                          type="button"
+                          onClick={() => openNewChat(`/chat?dm=${friend.id}`)}
+                          className="flex w-full items-center gap-3 px-3 py-2.5 text-left transition-colors hover:bg-subtle"
+                        >
+                          <Avatar name={friend.name} size="md" />
+                          <span className="min-w-0 flex-1">
+                            <span className="block truncate text-row font-semibold text-ink">{friend.name}</span>
+                            <span className="block truncate text-meta text-ink-faint">{friend.subtitle}</span>
+                          </span>
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                </section>
+              )}
+              {newRows.assistants.length === 0 && newRows.groups.length === 0 && newRows.friends.length === 0 && (
+                <p className="rounded-xl bg-subtle px-3 py-4 text-center text-body text-ink-soft">No conversations match.</p>
+              )}
+            </div>
+          )}
+          <p className="text-meta text-ink-faint">
+            Need someone new?{" "}
+            <Link prefetch={false} href="/balances" onClick={closeNew} className="font-semibold text-accent hover:underline">
+              Add a friend in Friends
+            </Link>
+            .
+          </p>
+        </div>
+      </Modal>
     </div>
   );
 
@@ -289,29 +435,28 @@ function ChatPageInner() {
             <div className="skeleton h-10 w-48" />
           </div>
         ) : (
-          <div className="flex flex-1 items-center justify-center p-8 text-center">
-            <div>
-              <Sparkles className="mx-auto h-8 w-8 text-ink-faint" />
-              <p className="mt-3 text-row font-medium text-ink-soft">AI Chat not available</p>
-              <p className="mt-1 text-body text-ink-faint">
-                This group does not have AI chat enabled, or you no longer have access.
-              </p>
+          <div className="flex min-h-0 flex-1 flex-col">
+            <AiAssistantHeader />
+            <div className="flex flex-1 items-center justify-center p-6">
+              <EmptyState
+                icon={<Sparkles className="h-8 w-8" />}
+                title="AI chat not available"
+                hint="This group does not have AI chat enabled, or you no longer have access."
+                action={
+                  <Button variant="secondary" onClick={() => router.replace("/chat", { scroll: false })}>
+                    Back to conversations
+                  </Button>
+                }
+              />
             </div>
           </div>
         )
       ) : selected ? (
         <>
           <div className="flex items-center gap-2 border-b border-line py-1 pl-1 pr-2 lg:pl-3">
-            <IconButton
-              onClick={() => router.replace("/chat", { scroll: false })}
-              label="Back to all chats"
-              className="lg:hidden"
-            >
-              <ArrowLeft className="h-5 w-5" />
-            </IconButton>
             {selected.kind === "group" ? (
-              <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-accent-soft text-accent-dark">
-                <Users className="h-4 w-4" />
+              <span className={`group-hue-${selected.id % 6} flex h-8 w-8 items-center justify-center rounded-full bg-[var(--group-soft)] text-[var(--group-ink)]`}>
+                <Users className="h-4 w-4" aria-hidden />
               </span>
             ) : (
               <Avatar name={selected.name} size="sm" />
@@ -339,6 +484,7 @@ function ChatPageInner() {
               emptyHint="No messages yet — start the conversation."
               readScope={selected.kind === "group" ? `msg:group:${selected.id}` : `msg:dm:${selected.id}`}
               focusMessageId={chatMessageId}
+              onMarkedRead={handleMarkedRead}
               fill
             />
           )}
@@ -364,8 +510,11 @@ function ChatPageInner() {
   );
 
   return (
-    <AppShell title="Chat">
-      <Card className="flex min-h-0 flex-1 flex-col overflow-hidden lg:flex-row">
+    <AppShell
+      title="Chat"
+      mobileBack={selectedKey ? { label: "Back to all chats", onClick: () => router.replace("/chat", { scroll: false }) } : undefined}
+    >
+      <Card className="mb-4 flex min-h-0 flex-1 flex-col overflow-hidden md:mb-0 lg:flex-row">
         {listPane}
         {detailPane}
       </Card>

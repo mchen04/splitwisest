@@ -49,8 +49,11 @@ function syncTheme(theme: Theme) {
 }
 
 function startBrowserListeners() {
-  if (stopBrowserListeners || typeof window === "undefined") return;
+  if (stopBrowserListeners || typeof window === "undefined" || typeof document === "undefined") return;
   const media = window.matchMedia?.(SYSTEM_QUERY);
+  const observer = typeof MutationObserver === "function"
+    ? new MutationObserver(() => notify())
+    : null;
   const onStorage = (event: StorageEvent) => {
     if (event.key !== STORAGE_KEY) return;
     sessionTheme = null;
@@ -64,15 +67,17 @@ function startBrowserListeners() {
   window.addEventListener("storage", onStorage);
   if (media?.addEventListener) media.addEventListener("change", onSystemChange);
   else media?.addListener(onSystemChange);
+  observer?.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
   stopBrowserListeners = () => {
     window.removeEventListener("storage", onStorage);
     if (media?.removeEventListener) media.removeEventListener("change", onSystemChange);
     else media?.removeListener(onSystemChange);
+    observer?.disconnect();
     stopBrowserListeners = null;
   };
 }
 
-function subscribe(subscriber: () => void) {
+export function subscribeToTheme(subscriber: () => void) {
   subscribers.add(subscriber);
   startBrowserListeners();
   return () => {
@@ -94,7 +99,7 @@ function apply(theme: Theme) {
 
 /** Read and toggle the active theme across every mounted theme control. */
 export function useTheme() {
-  const theme = useSyncExternalStore(subscribe, current, () => "light");
+  const theme = useSyncExternalStore(subscribeToTheme, current, () => "light");
   const toggle = () => apply(theme === "dark" ? "light" : "dark");
   return { theme, toggle };
 }

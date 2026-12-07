@@ -12,7 +12,7 @@ Group balances show what each member owes after expenses and recorded payments.
 
 - Open a group and choose its `Balances` tab.
 - Member net balances also appear in the desktop group sidebar.
-- The global Balances page shows balances across groups.
+- The Friends page (`/balances`) shows balances across groups.
 
 ## Driving it with Playwright
 

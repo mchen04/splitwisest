@@ -75,7 +75,7 @@ They need no ledger run or previous account password.
 The executable path override avoids downloading Chromium or changing shared caches.
 
 The Shares route is `/groups/<fixture id>`.
-The harness clicks the bottom `button[aria-label="Add expense"]`, scopes to the `Add expense` dialog, and selects the `Shares` radio.
+The harness uses a phone viewport (`430x1100`), clicks the bottom `button[aria-label="Add expense"]` (desktop uses the sidebar `Add expense` button), scopes to the `Add expense` dialog, and selects the `Shares` radio.
 It fills `#expense-amount`, `Description`, and `Shares for Ann`; Ben and Cat stay empty.
 It checks `4 total shares`, then uses the form's `Add expense` button to submit.
 It opens `Balances`, checks each debtor's `Record payment: <name> pays Ann` row, and reads the group API and SQL balances.

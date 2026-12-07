@@ -4,12 +4,12 @@ import { Suspense, useEffect, useRef, useState } from "react";
 import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { Copy, MessageSquare, UserPlus, UserMinus, HandCoins, Scale, Receipt, Bell, X, Search, UserRound } from "lucide-react";
-import { api, ApiClientError, fmtTime, useApiData, useFormState, useMe } from "@/lib/client";
-import { AppShell } from "@/components/shell";
+import { Copy, MessageSquare, UserPlus, UserMinus, HandCoins, Scale, Receipt, Bell, X, Search, UserRound, Users } from "lucide-react";
+import { api, ApiClientError, fmtMoney, fmtTime, useApiData, useFormState, useMe } from "@/lib/client";
+import { AppShell, useOffline } from "@/components/shell";
 import {
-  Card, CardHeader, EmptyState, Button, Avatar, Modal, Field, Input, ErrorNote, Menu, MenuItem, IconButton,
-  RowMeta, SectionLabel, toast, confirmAction,
+  Card, CardHeader, EmptyState, Button, Avatar, Modal, Field, Input, Menu, MenuItem, IconButton,
+  RowMeta, toast, confirmAction,
 } from "@/components/ui";
 import { FriendBalanceRow, sortByUrgency, useRemind, type FriendWithBalances } from "@/components/friend-balances";
 import type { FriendObligation } from "@/lib/balances";
@@ -66,12 +66,17 @@ function BalancesFeed() {
   const inviteCode = data?.myInviteCode ?? "";
   const [addOpen, setAddOpen] = useState(false);
   const [code, setCode] = useState("");
+  const codeRef = useRef<HTMLInputElement>(null);
   const [settle, setSettle] = useState<{ friendId: number; key?: string; sign: -1 | 1 } | null>(null);
   const [historyFriend, setHistoryFriend] = useState<Friend | null>(null);
   const [query, setQuery] = useState("");
   const me = useMe();
+  const offline = useOffline();
   const { error, setError, busy, run } = useFormState();
   const { remind, sentTo } = useRemind();
+  useEffect(() => {
+    if (addOpen && error) codeRef.current?.focus();
+  }, [addOpen, error]);
 
   const { data: nudgeData, reload: reloadNudges } =
     useApiData<{ nudges: Nudge[] }>("/api/nudges");
@@ -84,6 +89,7 @@ function BalancesFeed() {
   const settledFriends = filteredFriends.filter((f) => f.obligations.length === 0);
   const settleFriend = friends?.find((friend) => friend.id === settle?.friendId) ?? null;
   const attention = incomingRequests.length + outgoingRequests.length + reminders.length;
+  const isTotallyEmpty = friends !== null && friends.length === 0 && incomingRequests.length === 0 && outgoingRequests.length === 0;
 
   useEffect(() => {
     if (targetFriendRequestId === null || !data || focusedRequest.current === targetFriendRequestId) return;
@@ -106,7 +112,11 @@ function BalancesFeed() {
   function addFriend(e: React.FormEvent) {
     e.preventDefault();
     run(async () => {
-      const r = await api<{ status: string; displayName: string }>("/api/friends", { body: { code } });
+      const match = code.trim().match(/[?&]invite=([^&#\s]+)/);
+      const rawCode = match?.[1] ?? code.trim();
+      let inviteCode = rawCode;
+      try { inviteCode = decodeURIComponent(rawCode); } catch {}
+      const r = await api<{ status: string; displayName: string }>("/api/friends", { body: { code: inviteCode } });
       setCode(""); setAddOpen(false);
       toast(r.status === "accepted" ? `You and ${r.displayName} are now friends` : `Friend request sent to ${r.displayName}`);
       reload();
@@ -151,13 +161,13 @@ function BalancesFeed() {
     return (
       <Menu label={`More actions for ${f.displayName}`} size="sm">
         {theyOweMe && (
-          <MenuItem icon={<HandCoins className="h-4 w-4" />} onClick={() => setSettle({ friendId: f.id, sign: 1 })}>Record payment received</MenuItem>
+          <MenuItem icon={<HandCoins className="h-4 w-4" />} onClick={() => setSettle({ friendId: f.id, sign: 1 })} disabled={offline}>Record payment received</MenuItem>
         )}
         <MenuItem icon={<Receipt className="h-4 w-4" />} onClick={() => setHistoryFriend(f)}>Payment history</MenuItem>
         <MenuItem icon={<MessageSquare className="h-4 w-4" />} onClick={() => router.push(`/chat?dm=${f.id}`)}>Chat</MenuItem>
         <MenuItem icon={<UserRound className="h-4 w-4" />} onClick={() => router.push(`/people/${f.id}`)}>View profile</MenuItem>
         {f.canRemoveFriend && (
-          <MenuItem icon={<UserMinus className="h-4 w-4" />} danger onClick={() => removeFriend(f)}>Remove friend</MenuItem>
+          <MenuItem icon={<UserMinus className="h-4 w-4" />} danger onClick={() => removeFriend(f)} disabled={offline}>Remove friend</MenuItem>
         )}
       </Menu>
     );
@@ -172,29 +182,43 @@ function BalancesFeed() {
       onRemind={remind}
       reminded={sentTo === f.id}
       menu={friendMenu(f)}
+      offline={offline}
     />
   ));
 
   return (
-    <AppShell title="Friends">
-      <div className="mb-2.5 flex items-center gap-2 md:mb-3 md:shrink-0">
-        <div className="relative min-w-0 flex-1">
-          <Search className="pointer-events-none absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-faint" />
+    <AppShell>
+      <div className="mb-3 flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between md:shrink-0">
+        <div className="min-w-0 px-1">
+          <h1 className="text-title font-bold tracking-tight text-ink">Friends</h1>
+          <p className="text-meta text-ink-faint">
+            {friends && friends.length > 0 ? `${friends.length} ${friends.length === 1 ? "friend" : "friends"}` : " "}
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <Button variant="secondary" onClick={copyInviteLink} disabled={!inviteCode} aria-label="Copy invite link" className="max-sm:!px-2.5">
+            <Copy className="h-4 w-4" /> <span>Copy invite link</span>
+          </Button>
+          {!isTotallyEmpty && (
+            <Button variant={friends?.length === 0 ? "secondary" : "primary"} onClick={() => { setAddOpen(true); setError(null); }} disabled={offline} aria-label="Add friend">
+              <UserPlus className="h-4 w-4" /> Add friend
+            </Button>
+          )}
+        </div>
+      </div>
+
+      {!isTotallyEmpty && (
+        <div className="relative mb-3 md:shrink-0">
+          <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-faint" aria-hidden />
           <Input
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Search friends"
             aria-label="Search friends"
-            className="pl-8"
+            className="pl-9 shadow-card"
           />
         </div>
-        <Button onClick={() => { setAddOpen(true); setError(null); }} aria-label="Add friend" className="max-sm:!px-2.5">
-          <UserPlus className="h-4 w-4" /> <span className="hidden sm:inline">Add friend</span>
-        </Button>
-        <Button variant="secondary" onClick={copyInviteLink} disabled={!inviteCode} aria-label="Copy invite link" className="max-sm:!px-2.5">
-          <Copy className="h-4 w-4" /> <span className="hidden sm:inline">Copy invite link</span>
-        </Button>
-      </div>
+      )}
 
       {attention > 0 && (
         <Card className="mb-3 md:shrink-0">
@@ -205,7 +229,7 @@ function BalancesFeed() {
                 key={`in-${r.id}`}
                 id={`friend-request-${r.id}`}
                 tabIndex={rowMatchesId(r, targetFriendRequestId) ? -1 : undefined}
-                className={`flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-2 focus-visible:outline-none ${rowMatchesId(r, targetFriendRequestId) ? TARGET_ROW_CLASS : ""}`}
+                className={`flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-2.5 focus-visible:outline-none ${rowMatchesId(r, targetFriendRequestId) ? TARGET_ROW_CLASS : ""}`}
               >
                 <Avatar name={r.displayName} />
                 <span className="min-w-0 flex-1 basis-48">
@@ -215,17 +239,20 @@ function BalancesFeed() {
                   <RowMeta>@{r.username}</RowMeta>
                 </span>
                 <div className="ml-auto flex gap-2">
-                  <Button size="sm" onClick={() => respondRequest(r, "accept")}>Accept</Button>
-                  <Button size="sm" variant="secondary" onClick={() => respondRequest(r, "decline")}>Decline</Button>
+                  <Button size="sm" variant="ghost" className="!bg-accent-soft !text-accent-dark hover:!bg-accent/20" onClick={() => respondRequest(r, "accept")} disabled={offline}>Accept</Button>
+                  <Button size="sm" variant="secondary" onClick={() => respondRequest(r, "decline")} disabled={offline}>Decline</Button>
                 </div>
               </li>
             ))}
             {reminders.map((n) => {
-              const from = friends?.find((f) => f.id === n.fromId);
+              const fromId = Number(n.fromId);
+              const from = Number.isFinite(fromId) ? friends?.find((f) => f.id === fromId) : undefined;
               const iOwe = from?.obligations.some((o) => o.kind !== "unit" && o.netCents < 0);
+              const singleDebt = from?.obligations.filter((o) => o.kind !== "unit" && o.netCents < 0) ?? [];
+              const debt = singleDebt.length === 1 ? singleDebt[0] : null;
               return (
-                <li key={`n-${n.id}`} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-2">
-                  <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-accent-soft text-accent-dark"><Bell className="h-4 w-4" /></span>
+                <li key={`n-${n.id}`} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-2.5">
+                  <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-owe-soft text-owe"><Bell className="h-4 w-4" aria-hidden /></span>
                   <span className="min-w-0 flex-1 basis-48">
                     <span className="block text-body">
                       <strong>{n.fromName}</strong> reminded you to settle up{n.groupName ? <span className="text-ink-faint"> in {n.groupName}</span> : ""}
@@ -235,11 +262,22 @@ function BalancesFeed() {
                   </span>
                   <span className="ml-auto flex items-center gap-1">
                     {iOwe && from && (
-                      <Button size="sm" variant="secondary" onClick={() => setSettle({ friendId: from.id, sign: -1 })}>
-                        <HandCoins className="h-4 w-4" /> Settle up
-                      </Button>
+                      debt ? (
+                        <button
+                          type="button"
+                          onClick={() => setSettle({ friendId: from.id, sign: -1 })}
+                          disabled={offline}
+                          className="inline-flex min-h-[var(--control-h-sm)] shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-xl border border-transparent bg-accent-soft px-2.5 py-1.5 text-body font-semibold text-accent-dark transition-colors hover:bg-accent hover:text-on-accent focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent disabled:pointer-events-none disabled:cursor-not-allowed disabled:opacity-45"
+                        >
+                          <HandCoins className="h-4 w-4" /> Record {fmtMoney(Math.abs(debt.netCents), debt.currency)}
+                        </button>
+                      ) : (
+                        <Link href={`/people/${from.id}`}>
+                          <Button size="sm" variant="secondary">View balance</Button>
+                        </Link>
+                      )
                     )}
-                    <IconButton size="sm" label="Dismiss reminder" onClick={() => dismissReminder(n.id)}>
+                    <IconButton size="sm" label="Dismiss reminder" onClick={() => dismissReminder(n.id)} disabled={offline}>
                       <X className="h-4 w-4" />
                     </IconButton>
                   </span>
@@ -251,7 +289,7 @@ function BalancesFeed() {
                 key={`out-${r.id}`}
                 id={`friend-request-${r.id}`}
                 tabIndex={rowMatchesId(r, targetFriendRequestId) ? -1 : undefined}
-                className={`flex items-center gap-3 px-4 py-2 focus-visible:outline-none ${rowMatchesId(r, targetFriendRequestId) ? TARGET_ROW_CLASS : ""}`}
+                className={`flex items-center gap-3 px-4 py-2.5 focus-visible:outline-none ${rowMatchesId(r, targetFriendRequestId) ? TARGET_ROW_CLASS : ""}`}
               >
                 <Avatar name={r.displayName} />
                 <span className="min-w-0 flex-1">
@@ -260,66 +298,73 @@ function BalancesFeed() {
                   </span>
                   <RowMeta>@{r.username} · waiting for them to accept</RowMeta>
                 </span>
-                <Button size="sm" variant="secondary" onClick={() => respondRequest(r, "cancel")}>Cancel</Button>
+                <Button size="sm" variant="secondary" onClick={() => respondRequest(r, "cancel")} disabled={offline}>Cancel</Button>
               </li>
             ))}
           </ul>
         </Card>
       )}
 
-      <Card className="flex flex-col md:min-h-0 md:flex-1">
-        <CardHeader title="Friends" meta={friends ? friends.length : undefined} />
-        <div className="md:min-h-0 md:flex-1 md:overflow-y-auto">
+      <div className="space-y-3 md:min-h-0 md:flex-1 md:overflow-y-auto">
         {friendsError && friends === null ? (
-          <EmptyState
-            icon={<Scale className="h-6 w-6" />}
-            title="Could not load friends"
-            hint={friendsError}
-            action={<Button variant="secondary" onClick={reload}>Try again</Button>}
-          />
+          <Card>
+            <EmptyState
+              icon={<Scale className="h-6 w-6" />}
+              title="Could not load friends"
+              hint={friendsError}
+              action={<Button variant="secondary" onClick={reload}>Try again</Button>}
+            />
+          </Card>
         ) : friends === null ? (
-          <div className="space-y-2 p-3">{[...Array(3)].map((_, i) => <div key={i} className="skeleton h-12 w-full" />)}</div>
+          <Card className="space-y-2 p-3">{[...Array(3)].map((_, i) => <div key={i} className="skeleton h-12 w-full" />)}</Card>
         ) : friends.length === 0 ? (
-          <EmptyState
-            icon={<Scale className="h-6 w-6" />}
-            title="No friends yet"
-            hint="Copy your invite link, or add a friend with their code."
-            action={<Button variant="secondary" onClick={() => setAddOpen(true)}><UserPlus className="h-4 w-4" /> Add friend</Button>}
-          />
+          <Card>
+            <EmptyState
+              icon={<Users className="h-6 w-6" />}
+              title="No friends yet"
+              hint="Copy your invite link, or add a friend with their code."
+              action={<Button onClick={() => setAddOpen(true)} disabled={offline}><UserPlus className="h-4 w-4" /> Add friend</Button>}
+            />
+          </Card>
         ) : filteredFriends.length === 0 ? (
-          <EmptyState
-            icon={<Search className="h-6 w-6" />}
-            title="No matching friends"
-            hint="Try a different name or username."
-          />
+          <Card>
+            <EmptyState
+              icon={<Search className="h-6 w-6" />}
+              title="No matching friends"
+              hint="Try a different name or username."
+            />
+          </Card>
         ) : (
-          <div>
+          <>
             {activeFriends.length > 0 && (
-              <section aria-label="Active balances">
-                <SectionLabel className="border-b border-line bg-subtle px-4 py-1.5">Active balances</SectionLabel>
-                <ul className="divide-y divide-line">{renderRows(activeFriends)}</ul>
-              </section>
+              <Card>
+                <section aria-label="Active balances">
+                  <CardHeader title="Active balances" meta={activeFriends.length} />
+                  <ul className="divide-y divide-line">{renderRows(activeFriends)}</ul>
+                </section>
+              </Card>
             )}
             {settledFriends.length > 0 && (
-              <section aria-label="Settled up">
-                <SectionLabel className="border-y border-line bg-subtle px-4 py-1.5">Settled up</SectionLabel>
-                <ul className="divide-y divide-line">{renderRows(settledFriends)}</ul>
-              </section>
+              <Card>
+                <section aria-label="Settled up">
+                  <CardHeader title="Settled up" meta={settledFriends.length} />
+                  <ul className="divide-y divide-line">{renderRows(settledFriends)}</ul>
+                </section>
+              </Card>
             )}
-          </div>
+          </>
         )}
-        </div>
-      </Card>
+      </div>
 
       <Modal open={addOpen} onClose={() => setAddOpen(false)} title="Add a friend">
         <form onSubmit={addFriend} className="space-y-3">
-          <Field label="Friend's invite code" hint="They can find it by tapping Copy invite link on their Friends page.">
-            <Input value={code} onChange={(e) => setCode(e.target.value)} required data-autofocus autoCapitalize="off" autoCorrect="off" spellCheck={false} />
+          <Field label="Friend's invite link or code" hint={error ? undefined : "They can find it by tapping Copy invite link on their Friends page."}>
+            <Input ref={codeRef} value={code} onChange={(e) => setCode(e.target.value)} placeholder="Paste an invite link or code" required data-autofocus autoCapitalize="off" autoCorrect="off" spellCheck={false} aria-invalid={error ? true : undefined} aria-describedby={error ? "add-friend-error" : undefined} />
           </Field>
-          <ErrorNote message={error} />
+          {error && <p id="add-friend-error" role="alert" className="rounded-xl bg-danger-soft px-3.5 py-2.5 text-body text-danger">{error}</p>}
           <div className="flex justify-end gap-2">
             <Button type="button" variant="secondary" onClick={() => setAddOpen(false)}>Cancel</Button>
-            <Button type="submit" busy={busy}>Send request</Button>
+            <Button type="submit" busy={busy} disabled={offline || !code.trim()}>Send request</Button>
           </div>
         </form>
       </Modal>

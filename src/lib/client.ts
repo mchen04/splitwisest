@@ -240,7 +240,10 @@ export function stateOnShow<T>(current: ReadState<T>, path: string, cached: T | 
 export { fmtMoney, amountInputToCents } from "./money";
 
 export function fmtDate(d: string | Date): string {
-  return new Date(typeof d === "string" && d.length === 10 ? d + "T00:00:00" : d).toLocaleDateString(
+  const date = typeof d === "string" && /^\d{4}-\d{2}-\d{2}/.test(d)
+    ? new Date(d.slice(0, 10) + "T00:00:00")
+    : new Date(d);
+  return date.toLocaleDateString(
     "en-US",
     { month: "short", day: "numeric", year: "numeric" }
   );
@@ -284,8 +287,22 @@ export interface SyncCursors {
 // Mark a read scope ('activity', 'msg:group:<id>', 'msg:dm:<friendId>') seen up
 // to lastId. Fire-and-forget — a failed mark just leaves the badge until the
 // next view.
-export function markRead(scope: string, lastId: number) {
-  api("/api/read", { body: { scope, lastId } }).catch(() => {});
+export function markRead(scope: string, lastId: number): Promise<void> {
+  if (scope === "activity" && lastSync?.unread && lastSync.unread.activity > 0) {
+    lastSync = { ...lastSync, unread: { ...lastSync.unread, activity: 0 } };
+    if (!document.hidden) for (const listener of [...syncListeners]) listener(lastSync);
+  }
+  const groupScope = scope.startsWith("msg:group:");
+  if (groupScope) {
+    window.dispatchEvent(new CustomEvent("splitwisest:group-read", { detail: { groupId: Number(scope.slice("msg:group:".length)) } }));
+  }
+  return api("/api/read", { body: { scope, lastId } }).then(() => {
+    if (groupScope) {
+      forgetReads(["/api/groups"]);
+      window.dispatchEvent(new Event("splitwisest:sync"));
+    }
+    requestSync(true);
+  }).catch(() => {});
 }
 
 // --- Shared sync poller ----------------------------------------------------
@@ -369,11 +386,16 @@ function onSyncResume() {
   requestSync();
 }
 
+function onSyncRefresh() {
+  requestSync(true);
+}
+
 function ensureSyncLoop() {
   if (syncLoopRunning) return;
   syncLoopRunning = true;
   for (const event of INPUT_EVENTS) window.addEventListener(event, onSyncInput, { passive: true, capture: true });
   for (const event of RESUME_EVENTS) window.addEventListener(event, onSyncResume);
+  window.addEventListener("splitwisest:sync", onSyncRefresh);
   document.addEventListener("visibilitychange", onSyncResume);
   requestSync();
 }
@@ -389,6 +411,7 @@ function subscribeSync(listener: (c: SyncCursors) => void): () => void {
     clearSyncTimer();
     for (const event of INPUT_EVENTS) window.removeEventListener(event, onSyncInput, true);
     for (const event of RESUME_EVENTS) window.removeEventListener(event, onSyncResume);
+    window.removeEventListener("splitwisest:sync", onSyncRefresh);
     document.removeEventListener("visibilitychange", onSyncResume);
   };
 }

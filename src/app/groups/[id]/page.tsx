@@ -6,14 +6,14 @@ import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import {
   Plus, HandCoins, Download, Pencil, Trash2, Receipt, Paperclip,
-  RefreshCcw, MessageSquare, ScrollText, Scale, Search, X, PieChart, Settings, Copy, ChevronDown, Users,
-  SlidersHorizontal, MoreHorizontal,
+  RefreshCcw, MessageSquare, ScrollText, Scale, Search, X, PieChart, Settings, Copy, ChevronDown, ChevronRight, Users,
+  SlidersHorizontal, MoreHorizontal, CalendarPlus, CircleStop,
 } from "lucide-react";
 import {
   api, ApiClientError, fmtMoney, fmtDate, fmtTime, useMe, useFilters, useApiData, useSync,
   forgetExpenseDetails, refreshExpenseDetails,
 } from "@/lib/client";
-import { AppShell } from "@/components/shell";
+import { AppShell, useOffline } from "@/components/shell";
 import {
   Card, CardHeader, Money, EmptyState, Button, Avatar, Input, Select, Modal, Menu, MenuItem, DateField, IconButton,
   RowMeta, RowTitle, SectionLabel, toast, confirmAction,
@@ -22,11 +22,14 @@ import { readExpenseDraft } from "@/components/expense-draft";
 import type { ExistingExpense } from "@/components/expense-form";
 import type { ExistingGroupBalance } from "@/components/group-balance-form";
 import type { ExistingRecurring } from "@/components/recurring-modal";
-import { ActivitySummary } from "@/components/activity-summary";
+import { ActivityIcon, ActivitySummary } from "@/components/activity-summary";
 import { parseGroupQuery } from "@/components/deep-links";
 import { TARGET_ROW_CLASS, positiveRecordId } from "@/components/ai-chat/record-targets";
+import { UnitDebts } from "@/components/group-net";
 import { Expense, Recurring, Settlement, useGroupPageData } from "./use-group-page-data";
-import { formatUnitAmount, formatUnitQuantity } from "@/lib/units";
+import { formatUnitAmount } from "@/lib/units";
+import { describeGroupHeaderBalance, describeGroupHeaderUnitBalances } from "@/lib/group-header-balance";
+import { groupBalanceAfterRow } from "@/lib/settlement-copy";
 
 const ExpenseForm = dynamic(() => import("@/components/expense-form").then((m) => m.ExpenseForm));
 const GroupBalanceForm = dynamic(() => import("@/components/group-balance-form").then((m) => m.GroupBalanceForm));
@@ -74,6 +77,7 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
   const groupId = Number(id);
   const router = useRouter();
   const me = useMe();
+  const offline = useOffline();
   const [expenseLimit, setExpenseLimit] = useState(50);
   const [settlementLimit, setSettlementLimit] = useState(50);
   const [tab, setTab] = useState<Tab>("expenses");
@@ -170,6 +174,7 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
   const [unitFocusId, setUnitFocusId] = useState<number | null>(null);
   const [activityFocusId, setActivityFocusId] = useState<number | null>(null);
   const [chatFocusMessageId, setChatFocusMessageId] = useState<number | null>(null);
+  const [detailFromHome, setDetailFromHome] = useState(false);
   const [recurringOpen, setRecurringOpen] = useState(false);
   const [recurringListOpen, setRecurringListOpen] = useState(false);
   const [editingRecurring, setEditingRecurring] = useState<ExistingRecurring | null>(null);
@@ -254,6 +259,7 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
     }
     if (target.expenseId) {
       setDetailFocus({ commentId: target.commentId, receiptId: target.receiptId });
+      setDetailFromHome(searchParams.get("from") === "home");
       setDetailId(target.expenseId);
     }
     if (target.messageId) {
@@ -432,6 +438,16 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
     }
   }
 
+  function editRecurring(r: Recurring) {
+    setEditingRecurring({
+      id: r.id, title: r.title, amountCents: r.amountCents, payerId: r.payerId,
+      currency: r.currency, unitId: r.unitId, unitName: r.unitName,
+      categoryId: r.categoryId, participantIds: r.participantIds,
+      notes: r.notes, cadence: r.cadence as "weekly" | "monthly", nextDate: r.nextDate,
+      anchorDay: r.anchorDay, active: r.active, updatedAt: r.updatedAt,
+    });
+  }
+
   async function deletePayment(s: Settlement) {
     if (!(await confirmAction({
       title: "Delete payment?",
@@ -496,13 +512,66 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
   const unitRows = detail?.unitBalances.flatMap((unit) => unit.reconcile ? unit.transfers : unit.obligations) ?? [];
   const openNets = detail?.unitBalances.flatMap((unit) => unit.reconcile ? unit.nets.filter((row) => row.netCents !== 0) : []) ?? [];
   const unitsOpen = unitRows.length > 0 || openNets.length > 0;
+  const groupFullySettled = canSettle && detail != null && detail.balances.every((b) => b.netCents === 0) && !unitsOpen;
   const myUnitsOpen = unitRows.some((row) => row.from === me?.id || row.to === me?.id) || openNets.some((row) => row.userId === me?.id);
   const myGroupBalance = me && detail
     ? detail.balances.find((balance) => balance.userId === me.id)?.netCents ?? 0
     : 0;
   const mySuggestions = me && detail ? detail.suggestions.filter((s) => s.from === me.id || s.to === me.id) : [];
-  const oneDirection = mySuggestions.every((s) => (s.from === me?.id) === (mySuggestions[0]?.from === me?.id));
   const currency = detail?.group.currency ?? "USD";
+  const headerBalance = describeGroupHeaderBalance({
+    meId: me?.id ?? 0,
+    myGroupBalance,
+    currency,
+    myUnitsOpen,
+    mySuggestions,
+    memberName,
+    formatAmount: (cents) => fmtMoney(cents, currency),
+  });
+  const memberUnsettled: Record<number, { text: string; tone: "owe" | "owed" | "neutral" }> = {};
+  if (detail) {
+    for (const member of detail.members) {
+      const parts: string[] = [];
+      let tone: "owe" | "owed" | "neutral" = "neutral";
+      const net = detail.balances.find((balance) => balance.userId === member.id)?.netCents ?? 0;
+      if (net !== 0) {
+        if (net < 0) {
+          parts.push(`Owes ${fmtMoney(-net, detail.group.currency)}`);
+          tone = "owe";
+        } else {
+          parts.push(`Is owed ${fmtMoney(net, detail.group.currency)}`);
+          tone = "owed";
+        }
+      }
+      for (const unit of detail.unitBalances) {
+        const unitNet = unit.reconcile
+          ? Math.abs(unit.nets.find((row) => row.userId === member.id)?.netCents ?? 0)
+          : 0;
+        const gross = unit.reconcile ? null : unit.gross.find((row) => row.userId === member.id);
+        const quantities = unit.reconcile ? [unitNet] : [gross?.owesCents ?? 0, gross?.owedCents ?? 0];
+        for (const quantity of quantities) {
+          if (quantity <= 0) continue;
+          const label = formatUnitAmount(quantity, unit.name);
+          if (!parts.includes(label)) parts.push(label);
+        }
+      }
+      if (parts.length > 0) memberUnsettled[member.id] = { text: `${parts.join(" + ")} — settle first`, tone };
+    }
+  }
+  const openUnitLabels = detail?.unitBalances.flatMap((unit) => {
+    const total = unit.reconcile
+      ? unit.nets.reduce((sum, row) => sum + Math.max(row.netCents, 0), 0)
+      : unit.obligations.reduce((sum, row) => sum + row.amountCents, 0);
+    return total > 0 ? [formatUnitAmount(total, unit.name)] : [];
+  }) ?? [];
+  const myUnitDebts = me && detail
+    ? describeGroupHeaderUnitBalances({
+        meId: me.id,
+        units: detail.unitBalances,
+        memberName,
+        formatAmount: (cents, unitName) => formatUnitAmount(cents, unitName),
+      })
+    : [];
 
   function openSettle() {
     setSettleUnit(null);
@@ -520,7 +589,6 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
     }
   }
   function settleCustom() {
-    setSettleUnit(null);
     setSettleChooserOpen(false);
     setSettlePrefill(null);
     setSettleOpen(true);
@@ -535,6 +603,7 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
   const monthOf = (date: string) => new Date(String(date).slice(0, 10) + "T00:00:00")
     .toLocaleDateString("en-US", { month: "long", year: "numeric" });
   const filterCount = [filters.cat, filters.payer, filters.from, filters.to].filter(Boolean).length;
+  const hideExpenseTools = expenses !== null && expenses.length === 0;
 
   const suggestionText = (s: { from: number; to: number }) => (
     <>
@@ -547,7 +616,10 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
   return (
     <AppShell title={detail?.group.name ?? "Group"}>
       {query}
-      <div className="@container mb-2.5 md:shrink-0">
+      <div className={tab === "chat"
+        ? "flex min-h-0 flex-col max-md:h-[calc(100dvh-10.5rem-var(--safe-area-top)-var(--safe-area-bottom))] max-md:overflow-hidden md:flex-1"
+        : "flex flex-col md:min-h-0 md:flex-1"}>
+      <div className="@container mb-2.5 shrink-0">
         <section className={`group-context group-hue-${groupId % 6} lg:@min-[44rem]:grid lg:@min-[44rem]:grid-cols-[minmax(min(14rem,30%),1fr)_auto_minmax(9rem,auto)] lg:@min-[44rem]:items-center lg:@min-[44rem]:gap-x-4`} aria-label="Current group">
           <div className="flex items-center gap-1.5">
             {detail ? (
@@ -586,57 +658,64 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
               Measuring the header in rem keeps large text on the stacked layout. */}
           <div className="mt-1.5 flex flex-wrap items-center justify-between gap-x-3 gap-y-2 lg:@min-[44rem]:mt-0 lg:@min-[44rem]:contents">
             {detail ? (
-              <p className={`tnum whitespace-nowrap text-amount font-semibold tracking-tight lg:@min-[44rem]:whitespace-normal ${myGroupBalance > 0 ? "text-owed" : myGroupBalance < 0 ? "text-owe" : "text-[var(--group-ink)]"}`}>
-                {myGroupBalance === 0 ? (myUnitsOpen ? "Money settled" : "Settled up") : (
-                  <>{myGroupBalance > 0 ? "Owed " : "You owe "}<Money cents={Math.abs(myGroupBalance)} currency={detail.group.currency} /></>
+              <div className="min-w-0">
+                <p className="text-meta font-medium text-[var(--group-muted)]">Your balance</p>
+                <p className={`tnum whitespace-nowrap text-amount font-bold tracking-tight lg:@min-[44rem]:whitespace-normal ${headerBalance.tone === "owe" ? "text-owe" : headerBalance.tone === "owed" ? "text-owed" : "text-ink"}`}>
+                  {headerBalance.headline}
+                </p>
+                {headerBalance.breakdown && (
+                  <p className="mt-0.5 text-meta font-medium text-[var(--group-muted)]">{headerBalance.breakdown}</p>
                 )}
-              </p>
+                {myUnitDebts.map((debt) => (
+                  <p key={debt.text} className={`tnum mt-0.5 whitespace-nowrap text-meta font-medium ${debt.tone === "owe" ? "text-owe" : "text-owed"}`}>
+                    {debt.text}
+                  </p>
+                ))}
+              </div>
             ) : (
-              <div className="skeleton h-8 w-44" />
+              <div className="skeleton h-12 w-44" />
             )}
-            <Button
-              /* The group color is per-instance, so it comes in as an inline style:
-                 a utility class for it loses to the shared disabled: styling that every
-                 Button carries. Dropping the style when disabled lets that grey show. */
-              variant="ghost"
-              /* opacity is the one hover affordance an inline background cannot swallow. */
-              className="shrink-0 hover:opacity-90 lg:@min-[44rem]:w-full"
-              style={canSettle ? { background: "var(--group-color)", color: "var(--color-white)" } : undefined}
-              disabled={!canSettle}
-              title={canSettle ? undefined : "Invite a friend first"}
-              onClick={openSettle}
-            >
-              <HandCoins className="h-4 w-4" /> Settle up
-            </Button>
+            {canSettle && (groupFullySettled ? (
+              <div className="flex shrink-0 flex-wrap items-center gap-2">
+                <Button
+                  className="shrink-0"
+                  variant={tab === "insights" ? "secondary" : "primary"}
+                  onClick={() => { setEditing(null); setExpenseOpen(true); }}
+                  disabled={offline}
+                  title={offline ? "You're offline. Reconnect to add an expense." : undefined}
+                >
+                  <Plus className="h-4 w-4" /> Add expense
+                </Button>
+                <Button
+                  className="shrink-0"
+                  variant="secondary"
+                  onClick={openSettle}
+                  disabled={offline}
+                  title={offline ? "You're offline. Reconnect to record a payment." : undefined}
+                >
+                  <HandCoins className="h-4 w-4" /> Record payment
+                </Button>
+              </div>
+            ) : (
+              <Button
+                className="shrink-0 lg:@min-[44rem]:w-full"
+                variant={tab === "insights" ? "secondary" : "primary"}
+                onClick={openSettle}
+                disabled={offline}
+                title={offline ? "You're offline. Reconnect to record a payment." : undefined}
+              >
+                <HandCoins className="h-4 w-4" /> Record payment
+              </Button>
+            ))}
           </div>
-          {detail && mySuggestions.length > 0 && (
-            <button
-              type="button"
-              onClick={() => setTab("balances")}
-              title="Show who owes who"
-              className="mt-0.5 flex min-h-[var(--control-h)] max-w-full flex-wrap items-center gap-x-1.5 py-1 text-left text-body text-[var(--group-muted)] hover:underline lg:@min-[44rem]:col-span-full lg:@min-[44rem]:mt-0 lg:@min-[44rem]:min-h-0 lg:@min-[44rem]:justify-self-end lg:@min-[44rem]:py-0"
-            >
-              {oneDirection && <span>{mySuggestions[0].from === me?.id ? "to" : "from"}</span>}
-              {mySuggestions.slice(0, 3).map((s, i) => (
-                <span key={i} className="flex gap-x-1.5 whitespace-nowrap">
-                  {i > 0 && <span aria-hidden>·</span>}
-                  <span>
-                    {oneDirection ? "" : s.from === me?.id ? "to " : "from "}
-                    {memberName(s.from === me?.id ? s.to : s.from)} <span className="tnum font-semibold">{fmtMoney(s.amountCents, currency)}</span>
-                  </span>
-                </span>
-              ))}
-              {mySuggestions.length > 3 && <span className="whitespace-nowrap">· +{mySuggestions.length - 3} more</span>}
-            </button>
-          )}
         </section>
       </div>
 
       {/* Members rail (wide screens) — a nested sidebar instead of a full-width
           horizontal strip. Below lg it would squeeze the list, so member nets
           move into the Balances tab there, as on phones. */}
-      <div className="md:flex md:min-h-0 md:flex-1 md:gap-2.5">
-      <Card className="hidden lg:flex lg:min-h-0 lg:w-64 lg:shrink-0 lg:flex-col">
+      <div className={`md:flex md:min-h-0 md:flex-1 md:gap-2.5 ${tab === "chat" ? "max-md:flex max-md:min-h-0 max-md:flex-1 max-md:flex-col" : ""}`}>
+      <Card className="hidden self-start lg:flex lg:min-h-0 lg:w-64 lg:shrink-0 lg:flex-col">
         <CardHeader title="Members" meta={detail ? detail.members.length : undefined} />
         {detail && detail.balances.length > 8 && (
           <div className="border-b border-line p-2">
@@ -665,7 +744,7 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
               {detail.unitBalances.length > 0 && (
                 <div className="border-t border-line">
                   <SectionLabel className="px-3 py-1.5">Units</SectionLabel>
-                  <UnitNets units={detail.unitBalances} meId={me?.id} />
+                  <UnitNets units={detail.unitBalances} meId={me?.id} memberName={memberName} />
                 </div>
               )}
             </>
@@ -673,8 +752,8 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
         </div>
       </Card>
 
-      <div className="flex min-w-0 flex-col md:min-h-0 md:flex-1">
-      <div role="tablist" aria-label="Group sections" className="mb-2 grid grid-cols-5 gap-0.5 rounded-xl border border-line bg-card p-1 md:shrink-0">
+      <div className={`flex min-w-0 flex-col md:min-h-0 md:flex-1 ${tab === "chat" ? "max-md:min-h-0 max-md:flex-1" : ""}`}>
+      <div role="tablist" aria-label="Group sections" className="mb-2.5 grid grid-cols-5 gap-0.5 rounded-2xl border border-line bg-card p-1 shadow-card sm:rounded-full md:shrink-0 max-md:shrink-0">
         {TABS.map(({ key, label, icon: Icon }) => (
           <button
             key={key}
@@ -685,8 +764,8 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
             tabIndex={tab === key ? 0 : -1}
             onClick={() => setTab(key)}
             onKeyDown={(event) => moveTabFocus(event, key)}
-            className={`flex min-h-[var(--control-h)] min-w-0 flex-col items-center justify-center gap-0.5 rounded-lg px-0.5 py-1 text-meta font-medium transition-colors focus-visible:outline-none focus-visible:ring-[var(--focus-ring)] focus-visible:ring-accent-soft sm:flex-row sm:gap-1.5 sm:text-body ${
-              tab === key ? "bg-accent-soft text-accent-dark" : "text-ink-soft hover:bg-subtle hover:text-ink"
+            className={`flex min-h-[var(--control-h)] min-w-0 flex-col items-center justify-center gap-0.5 rounded-xl px-0.5 py-1 text-meta transition-colors focus-visible:outline-none focus-visible:ring-[var(--focus-ring)] focus-visible:ring-accent-soft sm:flex-row sm:gap-1.5 sm:rounded-full sm:text-body ${
+              tab === key ? "bg-accent-soft font-semibold text-accent-dark" : "font-medium text-ink-soft hover:bg-subtle hover:text-ink"
             }`}
           >
             <Icon className="h-4 w-4 shrink-0" aria-hidden />
@@ -695,15 +774,15 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
         ))}
       </div>
 
-      <div id="group-tab-panel" role="tabpanel" aria-label={`${TABS.find(({ key }) => key === tab)?.label} section`} className="md:min-h-0 md:flex-1 md:overflow-hidden">
+      <div id="group-tab-panel" role="tabpanel" aria-label={`${TABS.find(({ key }) => key === tab)?.label} section`} className={`md:min-h-0 md:flex-1 md:overflow-hidden ${tab === "chat" ? "max-md:flex max-md:min-h-0 max-md:flex-1 max-md:flex-col" : ""}`}>
       {tab === "expenses" && (
         <Card className="flex flex-col md:h-full md:min-h-0">
           {/* Search, filters, and the group's repeating expenses sit on the list
               they act on, not in a card of their own above it. */}
-          <div className="flex items-center gap-1.5 border-b border-line p-2 md:shrink-0">
+          <div className={`${hideExpenseTools ? "hidden" : "flex"} items-center gap-1.5 border-b border-line p-2 md:shrink-0`}>
             <div className="relative min-w-0 flex-1">
               <Search className="pointer-events-none absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-faint" />
-              <Input value={filters.q} onChange={setFilter("q")} placeholder="Search expenses" className="pl-8" aria-label="Search expenses" />
+              <Input value={filters.q} onChange={setFilter("q")} placeholder="Search" className="pl-8" aria-label="Search expenses" />
             </div>
             <Button
               variant={showFilters || filtersActive ? "secondary" : "ghost"}
@@ -713,7 +792,7 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
               className="min-w-[var(--control-h)] !px-2.5"
             >
               <SlidersHorizontal className="h-4 w-4" />
-              <span className="hidden sm:inline">Filters</span>
+              <span>Filters</span>
               {filterCount > 0 && <span className="flex h-5 min-w-5 items-center justify-center rounded-full bg-accent px-1 text-meta font-bold text-on-accent">{filterCount}</span>}
             </Button>
             <Button
@@ -723,11 +802,11 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
               className="min-w-[var(--control-h)] !px-2.5"
             >
               <RefreshCcw className="h-4 w-4" />
-              <span className="hidden sm:inline">Recurring</span>
+              <span>Recurring</span>
               {recurring.length > 0 && <span className="flex h-5 min-w-5 items-center justify-center rounded-full bg-subtle px-1 text-meta font-semibold text-ink-soft">{recurring.length}</span>}
             </Button>
           </div>
-          {(showFilters || filterCount > 0) && (
+          {!hideExpenseTools && (showFilters || filterCount > 0) && (
             <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,11rem),1fr))] gap-2 border-b border-line p-2 md:shrink-0">
               <Select value={filters.cat} onChange={setFilter("cat")} aria-label="Filter by category">
                 <option value="">All categories</option>
@@ -758,14 +837,36 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
             <EmptyState
               icon={<Receipt className="h-6 w-6" />}
               title={filtersActive ? "No expenses match your filters" : "No expenses yet"}
-              hint={filtersActive ? "Try clearing the filters." : "Add the first shared expense to get rolling."}
+              hint={filtersActive
+                ? "Try clearing the filters."
+                : (detail?.members.length ?? 0) <= 1
+                  ? "Invite someone to join this group, then add your first shared expense."
+                  : "Add the first shared expense to get rolling."}
               action={
                 filtersActive ? (
                   <Button variant="secondary" onClick={resetFilters}><X className="h-4 w-4" /> Clear filters</Button>
                 ) : (
-                  <Button id="add-expense-trigger" onClick={() => { setEditing(null); setExpenseOpen(true); }}>
-                    <Plus className="h-4 w-4" /> Add expense
-                  </Button>
+                  <div className="flex flex-wrap items-center justify-center gap-2">
+                    {(detail?.members.length ?? 0) <= 1 ? (
+                      <>
+                        <Button onClick={copyInviteLink} disabled={!detail}>
+                          <Copy className="h-4 w-4" /> Copy invite link
+                        </Button>
+                        <Button id="add-expense-trigger" variant="secondary" onClick={() => { setEditing(null); setExpenseOpen(true); }}>
+                          <Plus className="h-4 w-4" /> Add expense
+                        </Button>
+                      </>
+                    ) : (
+                      <>
+                        <Button id="add-expense-trigger" onClick={() => { setEditing(null); setExpenseOpen(true); }}>
+                          <Plus className="h-4 w-4" /> Add expense
+                        </Button>
+                        <Button variant="secondary" onClick={copyInviteLink} disabled={!detail}>
+                          <Copy className="h-4 w-4" /> Copy invite link
+                        </Button>
+                      </>
+                    )}
+                  </div>
                 )
               }
             />
@@ -781,7 +882,7 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
                     {newMonth && <SectionLabel className="border-b border-line bg-subtle px-3.5 py-1">{month}</SectionLabel>}
                     <div className="group flex min-h-[var(--row-h)] items-stretch gap-2 border-b border-line px-3.5">
                       <button
-                        onClick={() => { setDetailFocus(null); setDetailId(e.id); }}
+                        onClick={() => { setDetailFocus(null); setDetailFromHome(false); setDetailId(e.id); }}
                         className="flex min-w-0 flex-1 items-center gap-3 rounded-lg py-1.5 text-left focus-visible:outline-none focus-visible:ring-[var(--focus-ring)] focus-visible:ring-accent-soft"
                         aria-label={`View ${e.title}`}
                       >
@@ -851,7 +952,7 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
       )}
 
       {tab === "insights" && (
-        <div className="md:h-full md:overflow-y-auto">
+        <div className="pb-44 md:h-full md:overflow-y-auto md:pb-24">
           {insightExpenses === null && !insightError && (
             <div role="status" className="grid grid-cols-1 gap-3 lg:grid-cols-3">
               <span className="sr-only">Loading insights…</span>
@@ -867,10 +968,25 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
             </Card>
           )}
           {insightExpenses && insightExpenses.length > 0 && detail && (
-            <SpendCharts expenses={insightExpenses.filter((expense) => !expense.unitId)} currency={detail.group.currency} />
+            <SpendCharts expenses={insightExpenses} currency={detail.group.currency} />
           )}
           {insightExpenses?.length === 0 && (
             <Card><EmptyState icon={<PieChart className="h-6 w-6" />} title="No insights yet" hint="Add a few expenses to see spending by category, over time, and by person." /></Card>
+          )}
+          {detail && (
+            <Card className="mt-3">
+              <CardHeader title="Recurring" meta={recurring.length > 0 ? recurring.length : undefined} />
+              {recurring.length === 0 ? (
+                <p className="px-4 py-3 text-body text-ink-faint">No recurring expenses. Rent, subscriptions, and bills can repeat weekly or monthly.</p>
+              ) : (
+                <RecurringRows recurring={recurring} onEdit={editRecurring} onStop={stopRecurring} />
+              )}
+              <div className="border-t border-line p-3">
+                <Button className="w-full" onClick={() => setRecurringOpen(true)}>
+                  <CalendarPlus className="h-4 w-4" aria-hidden /> Add recurring expense
+                </Button>
+              </div>
+            </Card>
           )}
         </div>
       )}
@@ -878,7 +994,7 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
       {tab === "balances" && detail && (
         <div className="space-y-2.5 md:h-full md:overflow-y-auto">
         <Card>
-          <CardHeader title="Who owes who" />
+          <CardHeader title="Who owes whom" meta={detail.group.currency} />
           {detail.suggestions.length === 0 ? (
             unitsOpen
               ? <EmptyState icon={<Scale className="h-6 w-6" />} title="No money owed" hint="Unit balances are listed below." />
@@ -888,21 +1004,23 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
               {detail.suggestions.map((s, i) => {
                 const mine = me?.id === s.from || me?.id === s.to;
                 return (
-                  <li key={i} className="flex min-h-[var(--row-h)] items-center gap-3 px-4 py-1.5">
+                  <li key={i} className="flex min-h-[var(--row-h)] flex-wrap items-center gap-x-3 gap-y-1 px-4 py-1.5">
                     <Avatar name={memberName(s.from)} size="sm" />
-                    <span className="min-w-0 flex-1 text-body">{suggestionText(s)}</span>
+                    <span className="min-w-[8rem] flex-1 text-body">{suggestionText(s)}</span>
                     <span className={`tnum shrink-0 text-row font-semibold ${s.from === me?.id ? "text-owe" : s.to === me?.id ? "text-owed" : ""}`}>{fmtMoney(s.amountCents, detail.group.currency)}</span>
                     {mine && (
                       <Button
+                        type="button"
                         size="sm"
                         variant="secondary"
+                        className="ml-auto"
                         onClick={() => {
                           setSettlePrefill({ payerId: s.from, recipientId: s.to, amountCents: s.amountCents });
                           setSettleOpen(true);
                         }}
                         aria-label={`Record payment: ${memberName(s.from)} pays ${memberName(s.to)}`}
                       >
-                        <HandCoins className="h-4 w-4" /> <span className="hidden sm:inline">Record payment</span><span className="sm:hidden">Record</span>
+                        <HandCoins className="h-4 w-4" /> Record {fmtMoney(s.amountCents, detail.group.currency)}
                       </Button>
                     )}
                   </li>
@@ -923,7 +1041,7 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
               className={unitFocusId === unit.unitId ? "rounded-xl ring-2 ring-accent" : undefined}
             >
             <Card>
-              <CardHeader title={unit.name} meta={unit.reconcile ? "simplified" : "not simplified"} />
+              <CardHeader title={unit.name.charAt(0).toUpperCase() + unit.name.slice(1)} meta={unit.reconcile ? "Custom unit · simplified" : "Custom unit"} />
               {formerOpen && rows.length > 0 && <p className="px-4 pt-3 text-body text-ink-faint">{formerNote}</p>}
               {rows.length === 0 ? (
                 <p className="px-4 py-3 text-body text-ink-faint">{formerOpen ? formerNote : `Nobody owes any ${unit.name}.`}</p>
@@ -936,7 +1054,7 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
                         <Avatar name={memberName(row.from)} size="sm" />
                         <span className="min-w-[8rem] flex-1 text-body">{suggestionText(row)}</span>
                         <span className={`tnum shrink-0 text-row font-semibold ${row.from === me?.id ? "text-owe" : row.to === me?.id ? "text-owed" : ""}`}>
-                          {formatUnitQuantity(row.amountCents)}<span className="sr-only"> {unit.name}</span>
+                          {formatUnitAmount(row.amountCents, unit.name)}
                         </span>
                         {mine && (
                           <Button
@@ -946,7 +1064,7 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
                             onClick={() => openUnitSettle({ id: unit.unitId, name: unit.name }, row.from, row.to, row.amountCents)}
                             aria-label={`Record ${unit.name} payment: ${memberName(row.from)} pays ${memberName(row.to)}`}
                           >
-                            <HandCoins className="h-4 w-4" /> <span className="hidden sm:inline">Record payment</span><span className="sm:hidden">Record</span>
+                            <HandCoins className="h-4 w-4" /> Record {formatUnitAmount(row.amountCents, unit.name)}
                           </Button>
                         )}
                       </li>
@@ -1012,14 +1130,16 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
             <ul className="divide-y divide-line">
               {settlements.map((s) => {
                 const updating = paymentUpdating(s.id);
+                const involved = s.payerId === me?.id || s.recipientId === me?.id;
+                const sign = s.payerId === me?.id ? "−" : s.recipientId === me?.id ? "+" : "";
                 return (
                 <li key={s.id} aria-busy={updating} className="flex min-h-[var(--row-h)] items-center gap-2 px-4 py-1.5">
                   <HandCoins className="h-4 w-4 shrink-0 text-owed" />
                   <span className="min-w-0 flex-1">
                     <span className="block text-body">
-                      <Link href={`/people/${s.payerId}`} className="font-semibold hover:text-accent-dark hover:underline">{s.payerName}</Link>{" "}
+                      <Link href={`/people/${s.payerId}`} className="font-semibold hover:text-accent-dark hover:underline">{s.payerId === me?.id ? "You" : s.payerName}</Link>{" "}
                       paid{" "}
-                      <Link href={`/people/${s.recipientId}`} className="font-semibold hover:text-accent-dark hover:underline">{s.recipientName}</Link>
+                      <Link href={`/people/${s.recipientId}`} className="font-semibold hover:text-accent-dark hover:underline">{s.recipientId === me?.id ? "you" : s.recipientName}</Link>
                     </span>
                     <RowMeta>
                       {fmtDate(s.date)}
@@ -1030,11 +1150,8 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
                   {updating
                     ? <span role="status" className="shrink-0 text-meta text-ink-faint">Updating…</span>
                     : s.unitId && s.unitName
-                      ? <span className="flex min-w-0 max-w-[35%] shrink-0 flex-col items-end text-right">
-                        <span className="tnum text-body font-semibold">{formatUnitQuantity(s.amountCents)}</span>
-                        <span className="max-w-full truncate text-meta text-ink-faint">{s.unitName}</span>
-                      </span>
-                      : <span className="tnum shrink-0 text-body font-semibold">{fmtMoney(s.amountCents, s.currency)}</span>}
+                      ? <span className={`tnum text-body font-semibold shrink-0 ${involved ? "text-owed" : "text-ink"}`}>{sign}{formatUnitAmount(s.amountCents, s.unitName)}</span>
+                      : <span className={`tnum shrink-0 text-body font-semibold ${involved ? "text-owed" : "text-ink"}`}>{sign}{fmtMoney(s.amountCents, s.currency)}</span>}
                   <IconButton size="sm" variant="accent" label="Edit payment" onClick={() => setEditingSettlement(s)}>
                     <Pencil className="h-4 w-4" />
                   </IconButton>
@@ -1056,7 +1173,7 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
       )}
 
       {tab === "chat" && me && (
-        <Card className="md:flex md:h-full md:min-h-0 md:flex-col">
+        <Card className="flex h-[calc(100dvh-12.5rem)] flex-col md:h-[calc(100dvh-14rem)] md:min-h-0 max-md:h-auto max-md:min-h-0 max-md:flex-1">
           <ChatPane
             endpoint={`/api/groups/${groupId}/messages`}
             meId={me.id}
@@ -1064,6 +1181,7 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
             emptyHint="No messages yet. Say hi or hash out that bill."
             readScope={`msg:group:${groupId}`}
             focusMessageId={chatFocusMessageId}
+            fill
           />
         </Card>
       )}
@@ -1078,17 +1196,41 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
             <EmptyState icon={<ScrollText className="h-6 w-6" />} title="No activity yet" />
           ) : (
             <ul className="divide-y divide-line">
-              {activity.map((a) => (
-                <li
-                  key={a.id}
-                  id={`group-activity-${a.id}`}
-                  tabIndex={a.id === activityFocusId ? -1 : undefined}
-                  className={`px-4 py-2 focus-visible:outline-none ${a.id === activityFocusId ? TARGET_ROW_CLASS : ""}`}
-                >
-                  <ActivitySummary activity={a} />
-                  <RowMeta>{fmtTime(a.createdAt)}</RowMeta>
-                </li>
-              ))}
+              {activity.map((a) => {
+                const expenseId = (a as typeof a & { expenseId?: number | null }).expenseId;
+                const focused = a.id === activityFocusId;
+                return (
+                  <li
+                    key={a.id}
+                    id={`group-activity-${a.id}`}
+                    tabIndex={focused ? -1 : undefined}
+                    className={`focus-visible:outline-none ${focused ? TARGET_ROW_CLASS : ""}`}
+                  >
+                    {expenseId ? (
+                      <Link
+                        prefetch={false}
+                        href={`/groups/${groupId}?expense=${expenseId}`}
+                        className="flex w-full items-start gap-3 px-4 py-2 text-left transition-colors hover:bg-subtle/60 focus-visible:outline-none focus-visible:ring-[var(--focus-ring)] focus-visible:ring-accent-soft"
+                      >
+                        <ActivityIcon type={a.type} />
+                        <span className="min-w-0 flex-1">
+                          <ActivitySummary activity={a} meId={me?.id} meName={me?.displayName} />
+                          <RowMeta>{fmtTime(a.createdAt)}</RowMeta>
+                        </span>
+                        <ChevronRight className="h-4 w-4 shrink-0 self-center text-ink-faint" aria-hidden />
+                      </Link>
+                    ) : (
+                      <div className="flex items-start gap-3 px-4 py-2">
+                        <ActivityIcon type={a.type} />
+                        <div className="min-w-0 flex-1">
+                          <ActivitySummary activity={a} meId={me?.id} meName={me?.displayName} />
+                          <RowMeta>{fmtTime(a.createdAt)}</RowMeta>
+                        </div>
+                      </div>
+                    )}
+                  </li>
+                );
+              })}
             </ul>
           )}
           </div>
@@ -1097,28 +1239,50 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
       </div>
       </div>
       </div>
+      </div>
 
-      {/* Settle up with several suggested payments: pick one, or record another. */}
-      <Modal open={settleChooserOpen} onClose={() => setSettleChooserOpen(false)} title="Settle up">
-        <p className="mb-2 text-body text-ink-soft">These payments clear your balance in this group.</p>
+      <Modal open={settleChooserOpen} onClose={() => setSettleChooserOpen(false)} title="Record payment">
+        <p className="mb-1 text-body text-ink-soft">
+          {mySuggestions.length === 2
+            ? `Record both payments to clear your ${fmtMoney(Math.abs(myGroupBalance), currency)} balance in ${detail?.group.name ?? "this group"}. Each button records only that payment.`
+            : mySuggestions.length > 2
+              ? `Record all ${mySuggestions.length} payments to clear your ${fmtMoney(Math.abs(myGroupBalance), currency)} balance in ${detail?.group.name ?? "this group"}. Each button records only that payment.`
+              : `This payment clears your balance in ${detail?.group.name ?? "this group"}.`}
+        </p>
+        <p className="mb-3 text-meta text-ink-faint">Records a payment made outside Splitsies. No money moves.</p>
         <ul className="divide-y divide-line rounded-xl border border-line">
-          {mySuggestions.map((s, i) => (
-            <li key={i} className="flex min-h-[var(--row-h)] items-center gap-3 px-3 py-1.5">
-              <span className="min-w-0 flex-1 text-body">{suggestionText(s)}</span>
-              <span className={`tnum shrink-0 text-row font-semibold ${s.from === me?.id ? "text-owe" : "text-owed"}`}>{fmtMoney(s.amountCents, currency)}</span>
-              <Button
-                size="sm"
-                onClick={() => {
-                  setSettleChooserOpen(false);
-                  setSettlePrefill({ payerId: s.from, recipientId: s.to, amountCents: s.amountCents });
-                  setSettleOpen(true);
-                }}
-                aria-label={`Record payment: ${memberName(s.from)} pays ${memberName(s.to)}`}
-              >
-                Record
-              </Button>
-            </li>
-          ))}
+          {mySuggestions.map((s, i) => {
+            const amount = fmtMoney(s.amountCents, currency);
+            const remainingAfterRow = groupBalanceAfterRow(myGroupBalance, s.from, me?.id ?? 0, s.amountCents);
+            return (
+              <li key={i} className="grid min-h-[var(--row-h)] grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-3 px-3 py-1.5">
+                <span className="min-w-0 text-body">
+                  {suggestionText(s)}
+                  {mySuggestions.length > 1 && myGroupBalance !== 0 && remainingAfterRow !== 0 && (
+                    <span className="mt-0.5 block text-meta text-ink-faint">
+                      Leaves {fmtMoney(Math.abs(remainingAfterRow), currency)} {remainingAfterRow < 0 ? "owed" : "owed to you"} in {detail?.group.name ?? "group"}
+                    </span>
+                  )}
+                </span>
+                <span className={`text-right tabular-nums text-row font-semibold ${s.from === me?.id ? "text-owe" : "text-owed"}`}>{amount}</span>
+                <Button
+                  size="sm"
+                  variant={i === 0 ? "primary" : "secondary"}
+                  className="min-w-[8.5rem] justify-center"
+                  onClick={() => {
+                    setSettleChooserOpen(false);
+                    setSettlePrefill({ payerId: s.from, recipientId: s.to, amountCents: s.amountCents });
+                    setSettleOpen(true);
+                  }}
+                  aria-label={s.from === me?.id
+                    ? `Record ${amount} payment to ${memberName(s.to)}`
+                    : `Record ${amount} payment from ${memberName(s.from)}`}
+                >
+                  Record payment
+                </Button>
+              </li>
+            );
+          })}
         </ul>
         <button type="button" onClick={settleCustom} className="mt-2 inline-flex min-h-[var(--control-h-sm)] items-center rounded-lg px-1 text-body font-medium text-accent hover:bg-accent-soft">
           Record a different payment
@@ -1135,37 +1299,7 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
         {recurring.length === 0 ? (
           <p className="text-body text-ink-faint">No recurring expenses. Rent, subscriptions, and bills can repeat weekly or monthly.</p>
         ) : (
-          <ul className="divide-y divide-line rounded-xl border border-line">
-            {recurring.map((r) => (
-              <li key={r.id} className="flex min-h-[var(--row-h)] items-center gap-2 px-3 py-1.5">
-                <RefreshCcw className="h-4 w-4 shrink-0 text-ink-faint" />
-                <span className="min-w-0 flex-1">
-                  <RowTitle>{r.title}</RowTitle>
-                  <RowMeta>{r.cadence === "weekly" ? "Weekly" : "Monthly"} · next {fmtDate(r.nextDate)} · {r.payerName} pays</RowMeta>
-                </span>
-                <span className="tnum shrink-0 text-body font-semibold">{r.unitId && r.unitName
-                  ? formatUnitAmount(r.amountCents, r.unitName)
-                  : fmtMoney(r.amountCents, r.currency)}</span>
-                <IconButton
-                  size="sm"
-                  variant="accent"
-                  label={`Edit ${r.title}`}
-                  onClick={() => setEditingRecurring({
-                    id: r.id, title: r.title, amountCents: r.amountCents, payerId: r.payerId,
-                    currency: r.currency, unitId: r.unitId, unitName: r.unitName,
-                    categoryId: r.categoryId, participantIds: r.participantIds,
-                    notes: r.notes, cadence: r.cadence as "weekly" | "monthly", nextDate: r.nextDate,
-                    anchorDay: r.anchorDay, active: r.active, updatedAt: r.updatedAt,
-                  })}
-                >
-                  <Pencil className="h-4 w-4" />
-                </IconButton>
-                <IconButton size="sm" variant="danger" label={`Stop ${r.title}`} onClick={() => stopRecurring(r)}>
-                  <Trash2 className="h-4 w-4" />
-                </IconButton>
-              </li>
-            ))}
-          </ul>
+          <RecurringRows recurring={recurring} onEdit={editRecurring} onStop={stopRecurring} className="rounded-xl border border-line" />
         )}
       </Modal>
 
@@ -1193,6 +1327,7 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
             <GroupBalanceForm
               groupId={groupId} groupName={detail.group.name} currency={detail.group.currency}
               members={detail.members} meId={me.id} balances={detail.balances}
+              openUnitLabels={openUnitLabels}
               balanceListCursor={groupBalancesData?.changeCursor ?? null}
               existing={editingGroupBalance} open={groupBalanceOpen}
               onClose={() => setGroupBalanceOpen(false)}
@@ -1209,6 +1344,7 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
               onClose={() => { setSettleOpen(false); setSettleStart(null); setSettleUnit(null); }}
               onSaved={refreshAll}
               groupId={groupId}
+              groupName={detail.group.name}
               members={detail.members}
               people={settleUnit && !detail.group.autoReconcileUnits
                 ? (detail.unitPeople ?? []).map((p) => ({ id: p.userId, displayName: p.displayName }))
@@ -1230,6 +1366,7 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
                 refreshAll();
               }}
               groupId={groupId}
+              groupName={detail.group.name}
               members={detail.members}
               people={editingSettlement?.unitId && !detail.group.autoReconcileUnits
                 ? (detail.unitPeople ?? []).map((p) => ({ id: p.userId, displayName: p.displayName }))
@@ -1260,6 +1397,7 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
               members={detail.members}
               meId={me.id}
               units={detail.units}
+              unsettled={memberUnsettled}
               autoReconcileUnits={detail.group.autoReconcileUnits}
               onChanged={() => { loadDetail(); }}
               onGone={() => router.push("/groups")}
@@ -1275,11 +1413,19 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
           open={detailId !== null}
           focusCommentId={detailFocus?.commentId ?? null}
           focusReceiptId={detailFocus?.receiptId ?? null}
-          onClose={() => { setDetailFocus(null); setDetailId(null); }}
-          onEdit={(eid) => { setDetailFocus(null); setDetailId(null); openEdit(eid); }}
+          onClose={() => {
+            setDetailFocus(null);
+            setDetailId(null);
+            if (detailFromHome) {
+              setDetailFromHome(false);
+              router.push("/");
+            }
+          }}
+          onEdit={(eid) => { setDetailFocus(null); setDetailId(null); setDetailFromHome(false); openEdit(eid); }}
           onDelete={(expense) => {
             setDetailFocus(null);
             setDetailId(null);
+            setDetailFromHome(false);
             void deleteExpense(expense);
           }}
         />
@@ -1288,10 +1434,61 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
   );
 }
 
+function RecurringRows({ recurring, onEdit, onStop, className = "" }: {
+  recurring: Recurring[];
+  onEdit: (r: Recurring) => void;
+  onStop: (r: Recurring) => void;
+  className?: string;
+}) {
+  return (
+    <ul className={`divide-y divide-line ${className}`}>
+      {recurring.map((r) => {
+        const amount = r.unitId && r.unitName
+          ? formatUnitAmount(r.amountCents, r.unitName)
+          : fmtMoney(r.amountCents, r.currency);
+        const meta = `${r.cadence === "weekly" ? "Weekly" : "Monthly"} · next ${fmtDate(r.nextDate)} · ${r.payerName} pays`;
+        return (
+          <li key={r.id} className="px-3 py-2">
+            <div className="flex items-center gap-2.5">
+              <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-accent-soft text-accent-dark">
+                <RefreshCcw className="h-4 w-4" aria-hidden />
+              </span>
+              <RowTitle className="min-w-0 flex-1 !font-semibold text-ink">{r.title}</RowTitle>
+              <span className="tnum shrink-0 text-body font-semibold text-ink">{amount}</span>
+            </div>
+            <span className="mt-1 block truncate whitespace-nowrap pl-11 text-meta text-ink-faint">{meta}</span>
+            <div className="mt-1 flex items-center justify-end gap-0.5">
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => onEdit(r)}
+                aria-label={`Edit ${r.title}`}
+                className="!px-2 !text-accent hover:bg-accent-soft hover:!text-accent-dark"
+              >
+                <Pencil className="h-3.5 w-3.5" /> Edit
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => onStop(r)}
+                aria-label={`Stop ${r.title}`}
+                className="!px-2 !text-owe hover:bg-owe-soft hover:!text-owe"
+              >
+                <CircleStop className="h-3.5 w-3.5" /> Stop
+              </Button>
+            </div>
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
 /** Each member's net in the group: sign, word for screen readers, and color. */
 function MemberNets({ balances, units, currency, meId, compact = false }: {
   balances: { userId: number; displayName: string; netCents: number }[];
   units: {
+    name: string;
     reconcile: boolean;
     nets?: { userId: number; netCents: number }[];
     transfers: { from: number; to: number; amountCents: number }[];
@@ -1310,18 +1507,42 @@ function MemberNets({ balances, units, currency, meId, compact = false }: {
             || (unit.reconcile && (unit.nets ?? []).some((row) => row.userId === b.userId && row.netCents !== 0));
         });
         const settled = b.netCents === 0 && !unitOpen;
+        const unitParts: { text: string; tone: "text-owe" | "text-owed" }[] = [];
+        if (b.netCents === 0 && unitOpen) {
+          for (const unit of units) {
+            if (unit.reconcile) {
+              const net = (unit.nets ?? []).find((row) => row.userId === b.userId)?.netCents ?? 0;
+              if (net < 0) unitParts.push({ text: `owes ${formatUnitAmount(-net, unit.name)}`, tone: "text-owe" });
+              else if (net > 0) unitParts.push({ text: `owed ${formatUnitAmount(net, unit.name)}`, tone: "text-owed" });
+            } else {
+              const owesCents = unit.obligations
+                .filter((row) => row.from === b.userId)
+                .reduce((sum, row) => sum + row.amountCents, 0);
+              const owedCents = unit.obligations
+                .filter((row) => row.to === b.userId)
+                .reduce((sum, row) => sum + row.amountCents, 0);
+              if (owesCents > 0) unitParts.push({ text: `owes ${formatUnitAmount(owesCents, unit.name)}`, tone: "text-owe" });
+              if (owedCents > 0) unitParts.push({ text: `owed ${formatUnitAmount(owedCents, unit.name)}`, tone: "text-owed" });
+            }
+          }
+        }
         return (
         <li key={b.userId}>
           <Link href={`/people/${b.userId}`} className={`flex min-h-[var(--control-h)] items-center gap-2 hover:bg-subtle ${compact ? "px-3 py-1" : "px-4 py-1.5"}`}>
             <Avatar name={b.displayName} size="sm" />
             <span className={`min-w-0 flex-1 truncate font-medium ${compact ? "text-body" : "text-row"}`} title={b.displayName}>
-              {b.displayName}{b.userId === meId && !compact ? " (you)" : ""}
+              {b.displayName}
             </span>
+            {b.userId === meId && <span className="shrink-0 text-meta text-ink-faint">(you)</span>}
             <span className="tnum shrink-0 text-body font-semibold">
               {settled ? (
                 <span className="font-normal text-ink-faint">settled</span>
               ) : b.netCents === 0 ? (
-                <span className="font-normal text-ink-faint">unit debt</span>
+                <span className="font-normal">
+                  {unitParts.map((part, index) => (
+                    <span key={`${part.tone}-${index}`} className={part.tone}>{index > 0 ? " · " : ""}{part.text}</span>
+                  ))}
+                </span>
               ) : (
                 <>
                   <span className="sr-only">{b.netCents > 0 ? "is owed " : "owes "}</span>
@@ -1337,7 +1558,7 @@ function MemberNets({ balances, units, currency, meId, compact = false }: {
   );
 }
 
-function UnitNets({ units, meId }: {
+function UnitNets({ units, meId, memberName }: {
   units: {
     unitId: number; name: string; reconcile: boolean;
     nets: { userId: number; netCents: number }[];
@@ -1346,6 +1567,7 @@ function UnitNets({ units, meId }: {
     obligations: { from: number; to: number; amountCents: number }[];
   }[];
   meId?: number;
+  memberName: (id: number) => string;
 }) {
   return (
     <ul className="divide-y divide-line">
@@ -1354,19 +1576,32 @@ function UnitNets({ units, meId }: {
         const gross = unit.gross.find((row) => row.userId === meId);
         const owesCents = gross?.owesCents ?? 0;
         const owedCents = gross?.owedCents ?? 0;
-        const parts = unit.reconcile
-          ? [netCents < 0 ? { text: `owes ${formatUnitQuantity(-netCents)}`, tone: "text-owe" } : null,
-            netCents > 0 ? { text: `owed ${formatUnitQuantity(netCents)}`, tone: "text-owed" } : null]
-          : [owesCents > 0 ? { text: `owes ${formatUnitQuantity(owesCents)}`, tone: "text-owe" } : null,
-            owedCents > 0 ? { text: `owed ${formatUnitQuantity(owedCents)}`, tone: "text-owed" } : null];
-        const shown = parts.filter((part): part is { text: string; tone: string } => part !== null);
         const openRows = unit.reconcile ? unit.transfers : unit.obligations;
+        const mine = meId === undefined ? [] : openRows.filter((row) => row.from === meId || row.to === meId);
+        const oweRows = mine.filter((row) => row.from === meId);
+        const owedRows = mine.filter((row) => row.to === meId);
+        const oweAmount = unit.reconcile ? Math.max(0, -netCents) : owesCents;
+        const owedAmount = unit.reconcile ? Math.max(0, netCents) : owedCents;
+        const part = (amount: number, rows: typeof mine, direction: "owe" | "owed") => {
+          if (amount <= 0) return null;
+          const names = [...new Set(rows.map((row) => row.from === meId ? row.to : row.from))].map(memberName);
+          if (names.length === 1) {
+            return direction === "owe"
+              ? { text: `You owe ${names[0]} ${formatUnitAmount(amount, unit.name)}`, tone: "text-owe" }
+              : { text: `${names[0]} owes you ${formatUnitAmount(amount, unit.name)}`, tone: "text-owed" };
+          }
+          return direction === "owe"
+            ? { text: `You owe ${formatUnitAmount(amount, unit.name)}`, tone: "text-owe" }
+            : { text: `Owed ${formatUnitAmount(amount, unit.name)}`, tone: "text-owed" };
+        };
+        const parts = [part(oweAmount, oweRows, "owe"), part(owedAmount, owedRows, "owed")];
+        const shown = parts.filter((part): part is { text: string; tone: string } => part !== null);
         const settled = openRows.length === 0 && shown.length === 0;
         const even = openRows.length > 0 && shown.length === 0;
         return (
           <li key={unit.unitId} className="flex min-h-[var(--control-h-sm)] flex-wrap items-center gap-x-2 px-3 py-1 text-body">
             <span className="min-w-[5rem] flex-1 truncate font-medium" title={unit.name}>{unit.name}</span>
-            <span className="tnum ml-auto shrink-0 text-right font-semibold">
+            <span className="tnum ml-auto min-w-0 text-right font-semibold">
               {settled
                 ? <span className="text-ink-faint">settled</span>
                 : even
@@ -1404,6 +1639,14 @@ function GroupSwitcher({
     currency: string;
     memberCount: number;
     myNetCents: number;
+    unitNets?: {
+      unitId: number;
+      name: string;
+      reconcile: boolean;
+      netCents: number;
+      owesCents: number;
+      owedCents: number;
+    }[];
     unreadMessages?: number;
   }[] }>("/api/groups");
   const groups = data?.groups ?? [];
@@ -1445,6 +1688,7 @@ function GroupSwitcher({
 
   return (
     <div className="relative">
+      <div className="flex min-w-0 items-center gap-2">
       <button
         ref={triggerRef}
         onClick={(e) => { e.stopPropagation(); setOpen((o) => !o); }}
@@ -1458,21 +1702,16 @@ function GroupSwitcher({
         aria-expanded={open}
         aria-controls="group-switcher-listbox"
         aria-label={`Switch group (current: ${currentName})`}
-        className="flex w-full items-center gap-2 rounded-lg text-left text-[var(--group-ink)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--group-color)]"
+        className="flex min-w-0 items-center gap-1.5 rounded-xl text-left text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--group-color)]"
       >
-        {/* From sm up, name and metadata share one baseline while they fit. When
-            they don't, the metadata wraps below so the name keeps the row. */}
-        <span className="flex min-w-0 flex-1 flex-col sm:flex-row sm:flex-wrap sm:items-baseline sm:gap-x-1.5">
-          <span className="min-w-0 max-w-full truncate text-title font-semibold tracking-tight">{currentName}</span>
-          <span className="shrink-0 text-meta font-medium text-[var(--group-muted)]">{memberCount} {memberCount === 1 ? "member" : "members"} · {currency}</span>
-        </span>
-        <span className="group-context-control shrink-0">
-          <ChevronDown className={`h-5 w-5 transition-transform ${open ? "rotate-180" : ""}`} />
-        </span>
+        <span className="min-w-0 max-w-full truncate text-title font-bold tracking-tight">{currentName}</span>
+        <ChevronDown className={`h-5 w-5 shrink-0 text-[var(--group-muted)] transition-transform ${open ? "rotate-180" : ""}`} aria-hidden />
       </button>
+      <span className="min-w-0 truncate text-meta font-medium text-[var(--group-muted)]">{memberCount} {memberCount === 1 ? "member" : "members"} · {currency}</span>
+      </div>
       {open && (
         <div
-          className="absolute left-0 right-0 top-full z-50 mt-2 max-h-[60dvh] overflow-y-auto rounded-xl border border-line bg-card p-1.5 text-ink shadow-pop"
+          className="absolute left-0 right-0 top-full z-40 mt-1.5 max-h-[60dvh] overflow-y-auto rounded-xl border border-line bg-card p-1.5 text-ink shadow-pop"
         >
           <div
             ref={listRef}
@@ -1500,8 +1739,22 @@ function GroupSwitcher({
                   <RowTitle>{g.name}</RowTitle>
                   <RowMeta>{g.memberCount} {g.memberCount === 1 ? "member" : "members"} · {g.currency}</RowMeta>
                 </span>
-                <span className={`tnum text-body font-semibold ${g.myNetCents > 0 ? "text-owed" : g.myNetCents < 0 ? "text-owe" : "text-ink-faint"}`}>
-                  {g.myNetCents === 0 ? "settled" : <Money cents={g.myNetCents} currency={g.currency} signed />}
+                <span
+                  className={`flex min-w-0 shrink-0 flex-col items-end text-right text-body font-semibold ${g.myNetCents > 0 ? "text-owed" : g.myNetCents < 0 ? "text-owe" : "text-ink-faint"}`}
+                  title={g.myNetCents === 0 && g.unitNets?.length ? g.unitNets.map((unit) => unit.name).join(", ") : undefined}
+                >
+                  <span className="tnum">
+                    {g.myNetCents === 0
+                      ? g.unitNets && g.unitNets.length > 0
+                        ? <span className="whitespace-nowrap font-normal text-ink-faint">Money settled</span>
+                        : "settled"
+                      : <Money cents={g.myNetCents} currency={g.currency} signed />}
+                  </span>
+                  {g.unitNets && g.unitNets.length > 0 && (
+                    <span className="text-meta font-normal">
+                      <UnitDebts units={g.unitNets} />
+                    </span>
+                  )}
                 </span>
                 {!!g.unreadMessages && <span className="h-2 w-2 shrink-0 rounded-full bg-accent" aria-label="Unread messages" />}
               </Link>

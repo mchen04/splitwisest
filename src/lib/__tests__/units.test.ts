@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  computeUnitBalances, directedObligation, formatUnitAmount, formatUnitQuantity,
+  computeUnitBalances, directedObligation, formatUnitAmount, formatUnitLabel, formatUnitQuantity,
   normalizeUnitName, unitNameError, unitSummaryText, validateUnitRepayment,
 } from "../units";
 
@@ -17,6 +17,30 @@ describe("unit formatting", () => {
     expect(formatUnitQuantity(34)).toBe("0.34");
     expect(formatUnitQuantity(-150)).toBe("-1.5");
     expect(formatUnitAmount(250, "drinks")).toBe("2.5 drinks");
+  });
+
+  it("uses a singular unit name for exactly one whole unit", () => {
+    expect(formatUnitLabel(100, "drinks")).toBe("1 drink");
+    expect(formatUnitLabel(100, "Drinks")).toBe("1 Drink");
+    expect(formatUnitLabel(100, "DRINKS")).toBe("1 DRINK");
+    expect(formatUnitLabel(200, "drinks")).toBe("2 drinks");
+    expect(formatUnitLabel(0, "drinks")).toBe("0 drinks");
+    expect(formatUnitLabel(150, "drinks")).toBe("1.5 drinks");
+    expect(formatUnitLabel(-100, "drinks")).toBe("-1 drink");
+    expect(formatUnitAmount(100, "coffees")).toBe("1 coffee");
+    expect(formatUnitAmount(100, "points")).toBe("1 point");
+    expect(formatUnitAmount(100, "glass")).toBe("1 glass");
+    expect(formatUnitAmount(200, "glasses")).toBe("2 glasses");
+    expect(formatUnitAmount(100, "bus")).toBe("1 bus");
+  });
+
+  it("preserves custom names that are not in the safe singular dictionary", () => {
+    expect(formatUnitLabel(100, "passes")).toBe("1 passes");
+    expect(formatUnitLabel(100, "boxes")).toBe("1 boxes");
+    expect(formatUnitAmount(100, "glasses")).toBe("1 glasses");
+    expect(formatUnitAmount(100, "tacos")).toBe("1 tacos");
+    expect(formatUnitAmount(100, "kudos")).toBe("1 kudos");
+    expect(formatUnitAmount(100, "lens")).toBe("1 lens");
   });
 
   it("summarizes a member's unit position in words", () => {

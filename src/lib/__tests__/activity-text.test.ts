@@ -71,21 +71,87 @@ describe("activityActionText", () => {
 });
 
 describe("activityAfterActor", () => {
-  const paid = "Diego Romero paid Maya Chen $120.00 (recorded offline)";
-
-  it("names the payer once when they recorded the payment", () => {
-    const rest = activityAfterActor({ actorName: "Diego Romero", actionText: paid, type: "settlement.recorded" });
-    expect(`Diego Romero${rest}`).toBe(paid);
+  const paid = "Alex paid Maya $5.00 (recorded offline)";
+  const recorded = (over: {
+    actorName?: string;
+    actionText?: string;
+    actorId?: number;
+    viewerId?: number;
+    viewerName?: string;
+    payerId?: number | null;
+    recipientId?: number | null;
+  } = {}) => activityAfterActor({
+    actorName: "Maya",
+    actionText: paid,
+    type: "settlement.recorded",
+    payerId: 1,
+    recipientId: 2,
+    ...over,
   });
 
-  it("keeps who recorded a payment when someone else paid", () => {
-    const rest = activityAfterActor({ actorName: "Maya Chen", actionText: paid, type: "settlement.recorded" });
-    expect(`Maya Chen${rest}`).toBe(`Maya Chen recorded that ${paid}`);
+  it("names the payer once when they recorded their own payment", () => {
+    expect(`Alex${recorded({ actorName: "Alex", actorId: 1, viewerId: 1, viewerName: "Alex" })}`).toBe(paid);
   });
 
-  it("does not take a longer name for the actor's own", () => {
-    const rest = activityAfterActor({ actorName: "Diego", actionText: paid, type: "settlement.recorded" });
-    expect(`Diego${rest}`).toBe(`Diego recorded that ${paid}`);
+  it("credits the viewer when the payer recorded it and the recipient is viewing", () => {
+    expect(`Alex${recorded({ actorName: "Alex", actorId: 1, viewerId: 2, viewerName: "Maya" })}`).toBe(
+      "Alex paid you $5.00 (recorded offline)"
+    );
+  });
+
+  it("tells the payer they paid when the recipient recorded it", () => {
+    expect(recorded({ actorId: 2, viewerId: 1, viewerName: "Alex" })).toBe(
+      " recorded that you paid Maya $5.00 offline"
+    );
+  });
+
+  it("tells the recipient a payer paid them when the recipient recorded it", () => {
+    expect(recorded({ actorId: 2, viewerId: 2, viewerName: "Maya" })).toBe(
+      " recorded that Alex paid you $5.00 offline"
+    );
+  });
+
+  it("names both parties for a third-party viewer with a duplicate display name", () => {
+    expect(recorded({ actorId: 2, viewerId: 99, viewerName: "Alex" })).toBe(
+      " recorded that Alex paid Maya $5.00 offline"
+    );
+  });
+
+  it("names both parties for any other third-party viewer", () => {
+    expect(recorded({ actorId: 2, viewerId: 3, viewerName: "Sam" })).toBe(
+      " recorded that Alex paid Maya $5.00 offline"
+    );
+    expect(recorded({ actorId: 2, viewerId: 99, viewerName: "Alex" })).not.toMatch(/\byou\b|\byour\b/i);
+  });
+
+  it("uses ids for a third-party actor who is neither payer nor recipient", () => {
+    expect(recorded({ actorName: "Sam", actorId: 3, viewerId: 1, viewerName: "Alex" })).toBe(
+      " recorded that you paid Maya $5.00 offline"
+    );
+    expect(recorded({ actorName: "Sam", actorId: 3, viewerId: 3, viewerName: "Sam" })).toBe(
+      " recorded that Alex paid Maya $5.00 offline"
+    );
+  });
+
+  it("shows a self-recorded payment to the payer, recipient, and a duplicate-name viewer", () => {
+    expect(recorded({ actorName: "Alex", actorId: 1, viewerId: 1, viewerName: "Alex" })).toBe(
+      " paid Maya $5.00 (recorded offline)"
+    );
+    expect(recorded({ actorName: "Alex", actorId: 1, viewerId: 2, viewerName: "Maya" })).toBe(
+      " paid you $5.00 (recorded offline)"
+    );
+    expect(recorded({ actorName: "Alex", actorId: 1, viewerId: 99, viewerName: "Alex" })).toBe(
+      " paid Maya $5.00 (recorded offline)"
+    );
+  });
+
+  it("uses a neutral factual fallback for legacy rows without payer and recipient ids", () => {
+    const legacy = { actorName: "Maya", actionText: paid, type: "settlement.recorded" };
+    for (const viewerId of [1, 99]) {
+      const rest = activityAfterActor({ ...legacy, viewerId, viewerName: "Alex" });
+      expect(rest).toBe(" recorded that Alex paid Maya $5.00 (recorded offline)");
+      expect(rest).not.toMatch(/\byou\b|\byour\b/i);
+    }
   });
 
   it("leaves other activity and older payment rows unchanged", () => {

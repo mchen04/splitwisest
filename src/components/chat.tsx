@@ -42,6 +42,11 @@ function MessageBody({ text, mine }: { text: string; mine: boolean }) {
   );
 }
 
+function markConversationRead(scope: string | undefined, id: number, onMarkedRead?: () => void) {
+  if (!scope || id <= 0) return;
+  void Promise.resolve(markRead(scope, id)).then(() => onMarkedRead?.());
+}
+
 export function ChatPane({
   endpoint,
   meId,
@@ -50,6 +55,7 @@ export function ChatPane({
   readScope,
   fill,
   focusMessageId = null,
+  onMarkedRead,
 }: {
   endpoint: string; // e.g. /api/groups/1/messages
   meId: number;
@@ -58,6 +64,7 @@ export function ChatPane({
   readScope?: string; // e.g. msg:group:1 — marks the conversation read on view
   fill?: boolean; // fill the parent's height instead of the fixed mobile height
   focusMessageId?: number | null;
+  onMarkedRead?: () => void;
 }) {
   const { data: initialData, error: initialError, reload: reloadInitial } = useApiData<{ messages: Message[]; hasMore?: boolean }>(
     endpoint, 0, { sync: false }
@@ -77,6 +84,11 @@ export function ChatPane({
   const lastId = useRef(0);
   const inflight = useRef<Promise<void> | null>(null);
   const searchSeq = useRef(0);
+  const markedRead = useRef(onMarkedRead);
+
+  useEffect(() => {
+    markedRead.current = onMarkedRead;
+  }, [onMarkedRead]);
   // A send that got no reply may still have been saved. Before sending the same
   // text again, look for it after the newest message seen then, so a retry never
   // posts it twice.
@@ -91,7 +103,7 @@ export function ChatPane({
     setMessages(initialData?.messages ?? null);
     setHasMoreOlder(!!initialData?.hasMore);
     lastId.current = initialData?.messages.at(-1)?.id ?? 0;
-    if (readScope && lastId.current > 0) markRead(readScope, lastId.current);
+    if (readScope && lastId.current > 0) markConversationRead(readScope, lastId.current, markedRead.current);
   }, [endpoint, initialData, readScope]);
 
   // Prepend an older page of history while preserving scroll position.
@@ -131,7 +143,7 @@ export function ChatPane({
           return [...(m ?? []), ...r.messages.filter((x) => !have.has(x.id))];
         });
         lastId.current = Math.max(lastId.current, r.messages.at(-1)!.id);
-        if (readScope && lastId.current > 0) markRead(readScope, lastId.current);
+        if (readScope && lastId.current > 0) markConversationRead(readScope, lastId.current, markedRead.current);
       }
     })().finally(() => {
       inflight.current = null;
@@ -243,7 +255,7 @@ export function ChatPane({
   const sendFailure = sendError?.endpoint === endpoint ? sendError : null;
 
   return (
-    <div className={`flex flex-col md:h-full md:min-h-0 ${fill ? "min-h-0 flex-1" : "h-[28rem]"}`}>
+    <div className={`flex flex-col md:h-full md:min-h-0 ${fill ? "min-h-0 flex-1" : "h-[21rem] sm:h-[28rem]"}`}>
       <div className="border-b border-line px-3 py-1.5">
         <div className="relative">
           <Search className="pointer-events-none absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-faint" />
@@ -251,7 +263,7 @@ export function ChatPane({
             value={query}
             onChange={(e) => runSearch(e.target.value)}
             placeholder="Search messages"
-            className="!min-h-[var(--control-h-sm)] !py-1 pl-8"
+            className="!min-h-[var(--control-h-sm)] !border-transparent !bg-subtle/60 !py-1 pl-8 focus:!border-accent focus:!bg-card"
             aria-label="Search messages"
           />
         </div>
@@ -300,7 +312,7 @@ export function ChatPane({
                   <div className={`max-w-[78%] ${mine ? "text-right" : ""}`}>
                     <div
                       className={`inline-block rounded-2xl px-3.5 py-2 text-left text-row ${
-                        mine ? "rounded-br-md bg-accent text-on-accent" : "rounded-bl-md bg-subtle text-ink"
+                        mine ? "rounded-br-sm bg-accent text-on-accent" : "rounded-bl-sm bg-subtle/70 text-ink"
                       } ${highlightMessageId === m.id ? "ring-2 ring-accent" : ""}`}
                     >
                       <MessageBody text={m.body} mine={mine} />
@@ -324,7 +336,7 @@ export function ChatPane({
           onChange={(e) => setDraft(e.target.value)}
           placeholder="Write a message…"
           aria-label="Message"
-          className="chat-composer-input"
+          className="chat-composer-input !rounded-full !bg-subtle/60 px-4 focus:!bg-card"
           maxLength={4000}
         />
         <button
@@ -335,7 +347,7 @@ export function ChatPane({
           // brought the bottom navigation back mid-tap, the composer jumped up,
           // and the tap landed beside Send instead of on it.
           onMouseDown={(e) => e.preventDefault()}
-          className="flex h-[var(--control-h)] w-[var(--control-h)] shrink-0 items-center justify-center rounded-lg bg-accent text-on-accent transition-colors hover:bg-accent-dark disabled:opacity-40"
+          className="flex h-[var(--control-h)] w-[var(--control-h)] shrink-0 items-center justify-center rounded-full bg-accent text-on-accent shadow-card transition-colors hover:bg-accent-dark disabled:opacity-40"
         >
           <SendHorizonal className="h-4.5 w-4.5" />
         </button>

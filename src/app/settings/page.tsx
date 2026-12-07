@@ -1,12 +1,12 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { type ReactNode, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { Copy, Check, KeyRound, LogOut, ShieldCheck, UserCog, Palette, Moon, Sun } from "lucide-react";
 import { api, useApiData, useFormState } from "@/lib/client";
 import { useTheme } from "@/lib/theme";
 import { AppShell } from "@/components/shell";
-import { Card, CardHeader, Button, Field, Input, ErrorNote, Segmented, confirmAction, failureReason } from "@/components/ui";
+import { Avatar, Card, CardHeader, Button, Field, Input, ErrorNote, Segmented, confirmAction, failureReason } from "@/components/ui";
 import { NotificationSettingsCard } from "@/components/notification-settings";
 
 interface Me {
@@ -28,21 +28,25 @@ export default function SettingsPage() {
   }
 
   return (
-    <AppShell title="Settings">
+    <AppShell>
+      <h1 className="mb-3 px-1 text-title font-bold tracking-tight text-ink md:shrink-0">Settings</h1>
       {/* Two balanced columns so everything fits one screen on desktop. */}
-      <div className="md:min-h-0 md:flex-1 md:overflow-y-auto md:pb-2">
+      <div className="pb-8 md:min-h-0 md:flex-1 md:overflow-y-auto md:pb-10">
         <div className="grid grid-cols-1 items-start gap-3 lg:grid-cols-2">
-          <div className="space-y-3">
+          <div className="min-w-0 space-y-3">
             <ProfileCard me={me} onSaved={setSavedMe} />
             <AppearanceCard />
-            <Card className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5">
-              <p className="text-row font-medium">{me ? <>Signed in as <span className="font-semibold">@{me.username}</span></> : "Account"}</p>
+            <Card className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+              <div className="flex min-w-0 items-center gap-3">
+                {me && <Avatar name={me.displayName} />}
+                <p className="min-w-0 truncate text-row font-medium text-ink">{me ? <>Signed in as <span className="font-semibold">@{me.username}</span></> : "Account"}</p>
+              </div>
               <Button variant="danger" onClick={logout}>
                 <LogOut className="h-4 w-4" /> Log out
               </Button>
             </Card>
           </div>
-          <div className="space-y-3">
+          <div className="min-w-0 space-y-3">
             <NotificationSettingsCard />
             <PasswordCard />
             <RecoveryCard />
@@ -53,14 +57,23 @@ export default function SettingsPage() {
   );
 }
 
+function SettingsTitle({ icon, children }: { icon: ReactNode; children: ReactNode }) {
+  return (
+    <span className="flex items-center gap-2.5">
+      <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-accent-soft text-accent-dark" aria-hidden>{icon}</span>
+      {children}
+    </span>
+  );
+}
+
 function AppearanceCard() {
   const { theme, toggle } = useTheme();
   const dark = theme === "dark";
   return (
     <Card>
-      <CardHeader title={<span className="flex items-center gap-2"><Palette className="h-4 w-4" /> Appearance</span>} />
+      <CardHeader title={<SettingsTitle icon={<Palette className="h-4 w-4" />}>Appearance</SettingsTitle>} />
       <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
-        <p className="text-row font-medium">Theme</p>
+        <p className="text-row font-medium text-ink">Theme</p>
         <Segmented
           label="Theme"
           value={dark ? "dark" : "light"}
@@ -80,6 +93,7 @@ function ProfileCard({ me, onSaved }: { me: Me | null; onSaved: (m: Me) => void 
   const [username, setUsername] = useState("");
   const [done, setDone] = useState(false);
   const { error, busy, run } = useFormState();
+  const dirty = !!me && (displayName !== me.displayName || username !== me.username);
 
   useEffect(() => {
     if (me) {
@@ -103,8 +117,8 @@ function ProfileCard({ me, onSaved }: { me: Me | null; onSaved: (m: Me) => void 
 
   return (
     <Card>
-      <CardHeader title={<span className="flex items-center gap-2"><UserCog className="h-4 w-4" /> Profile</span>} />
-      <form onSubmit={submit} className="space-y-3 px-4 py-3">
+      <CardHeader title={<SettingsTitle icon={<UserCog className="h-4 w-4" />}>Profile</SettingsTitle>} />
+      <form onSubmit={submit} className="space-y-3 px-4 py-4">
         <Field label="Display name">
           <Input value={displayName} onChange={(e) => setDisplayName(e.target.value)} required maxLength={50} disabled={!me} />
         </Field>
@@ -113,7 +127,7 @@ function ProfileCard({ me, onSaved }: { me: Me | null; onSaved: (m: Me) => void 
         </Field>
         <ErrorNote message={error} />
         <div className="flex items-center gap-3">
-          <Button type="submit" busy={busy} disabled={!me}>Save profile</Button>
+          <Button type="submit" busy={busy} disabled={!me} variant={dirty ? "primary" : "secondary"}>Save profile</Button>
           {done && <span role="status" className="flex items-center gap-1 text-body text-owed"><Check className="h-4 w-4" /> Saved</span>}
         </div>
       </form>
@@ -142,8 +156,8 @@ function PasswordCard() {
 
   return (
     <Card>
-      <CardHeader title={<span className="flex items-center gap-2"><KeyRound className="h-4 w-4" /> Password</span>} />
-      <form onSubmit={submit} className="space-y-3 px-4 py-3">
+      <CardHeader title={<SettingsTitle icon={<KeyRound className="h-4 w-4" />}>Password</SettingsTitle>} />
+      <form onSubmit={submit} className="space-y-3 px-4 py-4">
         <Field label="Current password">
           <Input type="password" value={currentPassword} onChange={(e) => setCurrentPassword(e.target.value)} required autoComplete="current-password" />
         </Field>
@@ -200,14 +214,14 @@ function RecoveryCard() {
 
   return (
     <Card>
-      <CardHeader title={<span className="flex items-center gap-2"><ShieldCheck className="h-4 w-4" /> Account recovery</span>} />
-      <div className="space-y-3 px-4 py-3">
+      <CardHeader title={<SettingsTitle icon={<ShieldCheck className="h-4 w-4" />}>Account recovery</SettingsTitle>} />
+      <div className="space-y-3 px-4 py-4">
         <p className="text-body text-ink-soft">
           Recovery codes let you reset your password if you forget it. Store them somewhere safe — each code works once.
         </p>
         {codes ? (
-          <div className="rounded-lg border border-line bg-subtle p-3">
-            <div className="grid grid-cols-2 gap-x-6 gap-y-1 font-mono text-body">
+          <div className="rounded-xl border border-line bg-subtle/60 p-3">
+            <div className="grid grid-cols-2 gap-x-6 gap-y-1 font-mono text-body text-ink">
               {codes.map((c) => <span key={c}>{c}</span>)}
             </div>
             <div className="mt-3 flex items-center gap-3">
@@ -218,7 +232,7 @@ function RecoveryCard() {
             </div>
           </div>
         ) : remaining === null && countError ? (
-          <div role="alert" className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-lg bg-danger-soft px-3 py-2 text-body text-danger">
+          <div role="alert" className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-xl bg-danger-soft px-3.5 py-2.5 text-body text-danger">
             <p className="min-w-0 flex-1">Could not check how many codes you have left. {failureReason(countError)}</p>
             <Button type="button" size="sm" variant="secondary" onClick={reloadCount}>Try again</Button>
           </div>

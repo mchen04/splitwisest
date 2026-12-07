@@ -18,8 +18,10 @@ export const GET = privateHandler(async (req: NextRequest) => {
 
   const { rows: [rows] } = await readSession((userId) => [sql`
     SELECT e.id, e.group_id, g.name AS group_name, e.title, e.amount_cents, e.currency,
-      e.converted_cents, e.expense_date, e.payer_id, p.display_name AS payer_name,
-      c.name AS category_name, e.split_method, e.unit_id, gu.name AS unit_name
+      e.converted_cents, to_char(e.expense_date, 'YYYY-MM-DD') AS expense_date_text,
+      e.payer_id, p.display_name AS payer_name,
+      c.name AS category_name, e.split_method, e.unit_id, gu.name AS unit_name,
+      my_share.share_cents AS my_share_cents
     FROM (
       SELECT e.id, e.expense_date
       FROM group_members gm
@@ -45,6 +47,7 @@ export const GET = privateHandler(async (req: NextRequest) => {
     JOIN users p ON p.id = e.payer_id
     LEFT JOIN categories c ON c.id = e.category_id
     LEFT JOIN group_units gu ON gu.id = e.unit_id
+    LEFT JOIN expense_shares my_share ON my_share.expense_id = e.id AND my_share.user_id = ${userId}
     ORDER BY e.expense_date DESC, e.id DESC
     LIMIT ${limit + 1}`]);
 
@@ -61,13 +64,14 @@ export const GET = privateHandler(async (req: NextRequest) => {
       amountCents: Number(e.amount_cents),
       currency: e.currency,
       convertedCents: Number(e.converted_cents),
-      date: e.expense_date,
+      date: e.expense_date_text,
       payerId: Number(e.payer_id),
       payerName: e.payer_name,
       categoryName: e.category_name,
       splitMethod: e.split_method,
       unitId: e.unit_id === null ? null : Number(e.unit_id),
       unitName: e.unit_name ?? null,
+      myShareCents: e.my_share_cents === null || e.my_share_cents === undefined ? null : Number(e.my_share_cents),
     })),
   });
 });

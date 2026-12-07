@@ -91,12 +91,17 @@ export function DirectPaymentsModal({
   return (
     <>
       <Modal open onClose={onClose} title={`Payments with ${friend.displayName}`} footer={<Button variant="secondary" onClick={onClose}>Done</Button>}>
-        <p className="mb-3 text-body text-ink-soft">
-          Payments recorded between the two of you, in groups and directly.
-        </p>
-        {error && <p role="alert" className="mb-3 rounded-lg bg-danger-soft px-3 py-2 text-body text-danger">{error}</p>}
+        <div className="mb-3 flex items-center gap-3 rounded-2xl border border-line bg-subtle/60 px-3.5 py-3">
+          <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-owed-soft text-owed">
+            <HandCoins className="h-4 w-4" aria-hidden />
+          </span>
+          <p className="min-w-0 flex-1 text-body text-ink-soft">
+            Payments recorded between the two of you, in groups and directly.
+          </p>
+        </div>
+        {error && <p role="alert" className="mb-3 rounded-xl bg-danger-soft px-3.5 py-2.5 text-body text-danger">{error}</p>}
         {focusMissing && (
-          <p role="status" className="mb-3 rounded-lg bg-subtle px-3 py-2 text-body text-ink-faint">
+          <p role="status" className="mb-3 rounded-xl bg-subtle px-3.5 py-2.5 text-body text-ink-faint">
             That payment is not available.
           </p>
         )}
@@ -114,7 +119,7 @@ export function DirectPaymentsModal({
             No payments recorded yet. Use Settle up to record one.
           </p>
         ) : (
-          <ul className="divide-y divide-line">
+          <ul className="divide-y divide-line rounded-xl border border-line">
             {list.map((s) => {
               const updating = edited?.id === s.id && edited.list === data?.settlements;
               return (
@@ -122,11 +127,10 @@ export function DirectPaymentsModal({
                 key={s.id}
                 id={`direct-payment-${s.id}`}
                 aria-busy={updating}
-                className={`flex items-center gap-2 rounded-lg py-2 ${focusPaymentId === s.id ? "bg-accent-soft ring-2 ring-accent" : ""}`}
+                className={`flex items-center gap-2 px-3 py-2 ${focusPaymentId === s.id ? "bg-accent-soft ring-2 ring-accent" : ""}`}
               >
-                <HandCoins className="h-4 w-4 shrink-0 text-owed" />
                 <span className="min-w-0 flex-1">
-                  <span className="block text-body">
+                  <span className="block text-body text-ink">
                     <strong>{s.payerId === meId ? "You" : s.payerName}</strong> paid{" "}
                     <strong>{s.recipientId === meId ? "you" : s.recipientName}</strong>
                   </span>
@@ -136,7 +140,7 @@ export function DirectPaymentsModal({
                 </span>
                 {updating
                   ? <span role="status" className="text-meta text-ink-faint">Updating…</span>
-                  : <span className="tnum text-body font-semibold">{s.unitId && s.unitName
+                  : <span className="tnum text-body font-semibold text-ink">{s.unitId && s.unitName
                     ? formatUnitAmount(s.amountCents, s.unitName)
                     : fmtMoney(s.amountCents, s.currency)}</span>}
                 <IconButton size="sm" variant="accent" label="Edit payment" onClick={() => setEditing(s)}>

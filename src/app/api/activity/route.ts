@@ -3,7 +3,7 @@ import { readSession } from "@/app/api/_lib/read-session";
 import { NextRequest } from "next/server";
 import { sql } from "@/lib/db";
 import { intParam } from "@/lib/api";
-import { activityActionText } from "@/lib/activity";
+import { activityActionText, activityPartyId } from "@/lib/activity";
 
 export const GET = privateHandler(async (req: NextRequest) => {
   const q = req.nextUrl.searchParams;
@@ -28,16 +28,21 @@ export const GET = privateHandler(async (req: NextRequest) => {
   const page = hasMore ? rows.slice(0, limit) : rows;
   return privateJson(req, {
     hasMore,
-    activity: page.map((a) => ({
-      id: Number(a.id),
-      groupId: a.group_id ? Number(a.group_id) : null,
-      groupName: a.group_name,
-      actorId: Number(a.actor_id),
-      actorName: a.actor_name,
-      actionText: activityActionText({ summary: a.summary, actorName: a.actor_name, data: a.data }),
-      type: a.type,
-      summary: a.summary,
-      createdAt: a.created_at,
-    })),
+    activity: page.map((a) => {
+      const data = a.data && typeof a.data === "object" ? a.data as Record<string, unknown> : {};
+      return {
+        id: Number(a.id),
+        groupId: a.group_id ? Number(a.group_id) : null,
+        groupName: a.group_name,
+        actorId: Number(a.actor_id),
+        actorName: a.actor_name,
+        actionText: activityActionText({ summary: a.summary, actorName: a.actor_name, data: a.data }),
+        type: a.type,
+        summary: a.summary,
+        payerId: activityPartyId(data.payerId),
+        recipientId: activityPartyId(data.recipientId),
+        createdAt: a.created_at,
+      };
+    }),
   });
 });

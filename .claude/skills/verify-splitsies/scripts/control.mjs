@@ -125,9 +125,10 @@ async function doctor() {
   const sql = neon(state.databaseUrl);
   const rows = await sql`SELECT current_database() AS name, to_regclass('users') AS users,
     to_regclass('expense_shares') AS shares, to_regprocedure('group_balance_rows(bigint)') AS balances,
-    to_regclass('notifications') AS notifications, to_regclass('group_units') AS units`;
+    to_regclass('notifications') AS notifications, to_regclass('group_units') AS units,
+    to_regclass('ai_chat_conversations') AS ai_chat`;
   assert.equal(rows[0].name, database);
-  for (const key of ["users", "shares", "balances", "notifications", "units"]) assert(rows[0][key], `Missing ${key}; migration is incomplete`);
+  for (const key of ["users", "shares", "balances", "notifications", "units", "ai_chat"]) assert(rows[0][key], `Missing ${key}; migration is incomplete`);
   console.log(`PASS doctor: owned app at ${state.base}, migrated local database`);
 }
 

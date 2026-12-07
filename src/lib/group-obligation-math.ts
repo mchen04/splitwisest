@@ -1,7 +1,7 @@
 import type { GroupObligationInput } from "./group-obligation-schema";
 import { currencyStep } from "./currencies";
 import { invalidInput } from "./errors";
-import { computeShares } from "./money";
+import { computeShares, fmtMoney } from "./money";
 
 export const GROUP_BALANCE_WEIGHT_SCALE = 10_000_000;
 
@@ -123,4 +123,31 @@ export function groupObligationDelta(nextNet: Map<number, number>, saved?: Saved
     for (const p of saved.owes.participants) delta.set(p.userId, (delta.get(p.userId) ?? 0) + p.shareCents);
   }
   return delta;
+}
+
+export function describeBalanceChange(beforeCents: number, afterCents: number, currency: string, isViewer: boolean): string {
+  const money = (cents: number) => fmtMoney(cents, currency);
+  if (beforeCents === afterCents) return "No net change";
+  if (afterCents === 0) return `Balance clears to ${money(0)}`;
+  if (beforeCents > 0) {
+    if (afterCents > beforeCents) {
+      return isViewer ? `You are owed ${money(afterCents - beforeCents)} more` : `is owed ${money(afterCents - beforeCents)} more`;
+    }
+    if (afterCents > 0) {
+      return isViewer ? `You are owed ${money(beforeCents - afterCents)} less` : `is owed ${money(beforeCents - afterCents)} less`;
+    }
+    return isViewer ? `You switch to owing ${money(-afterCents)}` : `switches to owing ${money(-afterCents)}`;
+  }
+  if (beforeCents < 0) {
+    if (afterCents < beforeCents) {
+      return isViewer ? `You owe ${money(beforeCents - afterCents)} more` : `owes ${money(beforeCents - afterCents)} more`;
+    }
+    if (afterCents < 0) {
+      return isViewer ? `You owe ${money(afterCents - beforeCents)} less` : `owes ${money(afterCents - beforeCents)} less`;
+    }
+    return isViewer ? `You switch to owed ${money(afterCents)}` : `switches to owed ${money(afterCents)}`;
+  }
+  return afterCents > 0
+    ? isViewer ? `You are owed ${money(afterCents)}` : `is owed ${money(afterCents)}`
+    : isViewer ? `You owe ${money(-afterCents)}` : `owes ${money(-afterCents)}`;
 }

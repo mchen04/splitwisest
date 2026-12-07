@@ -1,41 +1,47 @@
 "use client";
 
+import type { ReactNode } from "react";
 import { fmtMoney } from "@/lib/client";
 
-// Dependency-free SVG bar charts with fixed heights so layout never shifts.
+export interface ChartDatum {
+  label: string;
+  value: number;
+  icon?: ReactNode;
+}
 
 export function BarChart({
   data,
   currency,
   title,
 }: {
-  data: { label: string; value: number }[];
+  data: ChartDatum[];
   currency: string;
   title: string;
 }) {
   const max = Math.max(...data.map((d) => d.value), 1);
   return (
     <figure aria-label={title}>
-      <div className="h-44 space-y-2 overflow-y-auto pr-1">
-        {data.length === 0 ? (
-          <p className="pt-14 text-center text-body text-ink-faint">Nothing to chart yet.</p>
-        ) : (
-          data.map((d) => (
-            <div key={d.label} className="grid grid-cols-[7rem_1fr_5rem] items-center gap-2 text-body">
-              <span className="truncate text-ink-soft" title={d.label}>
-                {d.label}
+      {data.length === 0 ? (
+        <p className="py-10 text-center text-body text-ink-faint">Nothing to chart yet.</p>
+      ) : (
+        <ul className="space-y-3">
+          {data.map((d) => (
+            <li key={d.label} className="grid grid-cols-[minmax(0,8.5rem)_minmax(0,1fr)_auto] items-center gap-3 text-body">
+              <span className="flex min-w-0 items-center gap-2">
+                {d.icon && <span className="flex shrink-0 items-center justify-center text-ink-soft" aria-hidden>{d.icon}</span>}
+                <span className="truncate font-medium text-ink" title={d.label}>{d.label}</span>
               </span>
-              <div className="h-4 rounded-full bg-subtle">
-                <div
-                  className="h-4 rounded-full bg-accent/80 transition-[width] duration-300"
-                  style={{ width: `${Math.max((d.value / max) * 100, 2)}%` }}
+              <span className="h-2.5 overflow-hidden rounded-full bg-accent-soft" aria-hidden>
+                <span
+                  className="block h-full rounded-full bg-accent transition-[width] duration-300"
+                  style={{ width: `${Math.max((d.value / max) * 100, 3)}%` }}
                 />
-              </div>
-              <span className="tnum text-right text-ink-soft">{fmtMoney(d.value, currency)}</span>
-            </div>
-          ))
-        )}
-      </div>
+              </span>
+              <span className="tnum text-right font-semibold text-ink">{fmtMoney(d.value, currency)}</span>
+            </li>
+          ))}
+        </ul>
+      )}
     </figure>
   );
 }
@@ -44,25 +50,35 @@ export function TimeChart({
   data,
   currency,
 }: {
-  data: { label: string; value: number }[];
+  data: ChartDatum[];
   currency: string;
 }) {
   const max = Math.max(...data.map((d) => d.value), 1);
+  const showValues = data.length <= 6;
   return (
-    <figure aria-label="Spending over time" className="h-44">
+    <figure aria-label="Spending over time">
       {data.length === 0 ? (
-        <p className="pt-14 text-center text-body text-ink-faint">Nothing to chart yet.</p>
+        <p className="py-10 text-center text-body text-ink-faint">Nothing to chart yet.</p>
       ) : (
-        <div className="flex h-36 items-end gap-1.5">
+        <div className="flex h-40 items-end gap-2 border-b border-line">
           {data.map((d) => (
-            <div key={d.label} className="group relative flex h-full flex-1 flex-col justify-end">
+            <div key={d.label} className="group relative flex h-full min-w-0 flex-1 flex-col justify-end">
+              {showValues && (
+                <span className="tnum mb-1 block truncate text-center text-meta font-semibold text-ink">{fmtMoney(d.value, currency)}</span>
+              )}
               <div
-                className="rounded-t bg-accent/70 transition-colors group-hover:bg-accent"
-                style={{ height: `${Math.max((d.value / max) * 100, 2)}%` }}
+                className="mx-auto w-full max-w-12 rounded-t-lg bg-accent transition-colors group-hover:bg-accent-dark"
+                style={{ height: `${Math.max((d.value / max) * (showValues ? 78 : 88), 2)}%` }}
                 title={`${d.label}: ${fmtMoney(d.value, currency)}`}
               />
-              <span className="mt-1 block truncate text-center text-meta text-ink-faint">{d.label}</span>
             </div>
+          ))}
+        </div>
+      )}
+      {data.length > 0 && (
+        <div className="mt-1.5 flex gap-2">
+          {data.map((d) => (
+            <span key={d.label} className="min-w-0 flex-1 truncate text-center text-meta text-ink-faint">{d.label}</span>
           ))}
         </div>
       )}

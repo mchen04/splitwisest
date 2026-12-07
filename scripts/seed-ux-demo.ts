@@ -7,8 +7,14 @@ import { baseUrl, request, assert, jsonObject } from "./qa-support";
 
 const suffix = process.argv[2] ?? String(Math.floor(Math.random() * 100000));
 const password = "ux-demo-password";
-const today = new Date().toISOString().slice(0, 10);
-const daysAgo = (n: number) => new Date(Date.now() - n * 86400_000).toISOString().slice(0, 10);
+const localDateStr = (d: Date) =>
+  `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+const today = localDateStr(new Date());
+const daysAgo = (n: number) => {
+  const d = new Date();
+  d.setDate(d.getDate() - n);
+  return localDateStr(d);
+};
 
 interface DemoUser { id: number; username: string; displayName: string; inviteCode: string; cookie: string }
 

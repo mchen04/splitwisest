@@ -34,6 +34,7 @@ export interface PersonProfile {
     groupName: string;
     title: string;
     amountCents: number;
+    viewerShareCents: number;
     currency: string;
     unitId: number | null;
     unitName: string | null;
@@ -87,7 +88,9 @@ export function personProfileQueries(viewerId: ReturnType<typeof sql>, personId:
     friendGroupRowsQuery(viewerId, personId),
     directSettlementsQuery(viewerId, personId),
     sql`
-      SELECT e.id, e.group_id, g.name AS group_name, e.title, e.converted_cents, g.currency,
+      SELECT e.id, e.group_id, g.name AS group_name, e.title, e.converted_cents,
+        (SELECT es.share_cents FROM expense_shares es WHERE es.expense_id = e.id AND es.user_id = ${viewerId}) AS viewer_share_cents,
+        g.currency,
         e.unit_id, gu.name AS unit_name,
         e.expense_date, e.payer_id, p.display_name AS payer_name
       FROM expenses e
@@ -226,6 +229,7 @@ export function buildPersonProfile(
       groupName: e.group_name as string,
       title: e.title as string,
       amountCents: Number(e.converted_cents),
+      viewerShareCents: Number(e.viewer_share_cents ?? 0),
       currency: e.currency as string,
       unitId: e.unit_id === null ? null : Number(e.unit_id),
       unitName: (e.unit_name as string | null) ?? null,
@@ -299,7 +303,9 @@ export async function loadPersonProfile(viewerId: number, personId: number): Pro
   const [obligations, recentExpenses, recentPayments] = await Promise.all([
     isSelf ? Promise.resolve([] as FriendObligation[]) : pairwiseFriendObligations(viewerId, personId),
     groupIds.length === 0 ? Promise.resolve([] as Record<string, unknown>[]) : sql`
-    SELECT e.id, e.group_id, g.name AS group_name, e.title, e.converted_cents, g.currency,
+    SELECT e.id, e.group_id, g.name AS group_name, e.title, e.converted_cents,
+      (SELECT es.share_cents FROM expense_shares es WHERE es.expense_id = e.id AND es.user_id = ${viewerId}) AS viewer_share_cents,
+      g.currency,
       e.unit_id, gu.name AS unit_name,
       e.expense_date, e.payer_id, p.display_name AS payer_name
     FROM expenses e
@@ -342,6 +348,7 @@ export async function loadPersonProfile(viewerId: number, personId: number): Pro
       groupName: e.group_name,
       title: e.title,
       amountCents: Number(e.converted_cents),
+      viewerShareCents: Number(e.viewer_share_cents ?? 0),
       currency: e.currency,
       unitId: e.unit_id === null ? null : Number(e.unit_id),
       unitName: (e.unit_name as string | null) ?? null,

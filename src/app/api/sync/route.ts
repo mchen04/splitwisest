@@ -43,9 +43,10 @@ export const GET = privateHandler(async (req?: NextRequest) => {
     cur AS (
       SELECT
         (SELECT COALESCE(MAX(a.id),0) FROM activity a
-          WHERE a.group_id IN (SELECT group_id FROM my_groups)
+          WHERE (a.group_id IN (SELECT group_id FROM my_groups)
              OR (a.group_id IS NULL AND a.actor_id = (SELECT id FROM me))
-             OR (a.group_id IS NULL AND a.data->'visibleUserIds' ? (SELECT id::text FROM me))) AS act,
+             OR (a.group_id IS NULL AND a.data->'visibleUserIds' ? (SELECT id::text FROM me)))
+          AND a.type NOT IN ('user.joined', 'friend.added', 'group.created', 'group.joined')) AS act,
         (SELECT COALESCE(MAX(m.id),0) FROM messages m
           WHERE m.group_id IN (SELECT group_id FROM my_groups)
              OR EXISTS (

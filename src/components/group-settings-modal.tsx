@@ -17,6 +17,7 @@ export function GroupSettingsModal({
   onGone,
   units,
   autoReconcileUnits,
+  unsettled = {},
 }: {
   open: boolean;
   onClose: () => void;
@@ -27,6 +28,7 @@ export function GroupSettingsModal({
   onGone: () => void;
   units: { id: number; name: string }[];
   autoReconcileUnits: boolean;
+  unsettled?: Record<number, { text: string; tone: "owe" | "owed" | "neutral" }>;
 }) {
   const [name, setName] = useState(group.name);
   const { error, setError, busy, run } = useFormState();
@@ -151,13 +153,32 @@ export function GroupSettingsModal({
   }
 
   return (
-    <Modal open={open} onClose={onClose} title="Group settings">
-      <div className="space-y-4">
-        <form onSubmit={rename} className="space-y-2">
+    <Modal
+      open={open}
+      onClose={onClose}
+      title="Group settings"
+      footer={isCreator ? (
+        <Button variant="danger" className="w-full" onClick={deleteGroup}>
+          <Trash2 className="h-4 w-4" /> Delete group
+        </Button>
+      ) : (
+        <Button
+          variant="danger"
+          className="w-full"
+          disabled={Boolean(unsettled[meId])}
+          title={unsettled[meId]?.text ?? undefined}
+          onClick={() => removeMember(meId, "you")}
+        >
+          <LogOut className="h-4 w-4" /> Leave group
+        </Button>
+      )}
+    >
+      <div className="space-y-4 pb-6">
+        <form onSubmit={rename} className="space-y-2 rounded-2xl border border-line bg-subtle/60 p-3.5">
           <div className="flex items-end gap-2">
             <div className="min-w-0 flex-1">
               <Field label="Group name">
-                <Input value={name} onChange={(e) => setName(e.target.value)} required maxLength={60} data-autofocus />
+                <Input value={name} onChange={(e) => setName(e.target.value)} required maxLength={60} />
               </Field>
             </div>
             <Button type="submit" busy={busy} disabled={!name.trim() || name.trim() === group.name}>
@@ -169,12 +190,12 @@ export function GroupSettingsModal({
 
         <div>
           <SectionLabel className="mb-1.5">Custom units</SectionLabel>
-          <ul className="divide-y divide-line rounded-lg border border-line">
+          <ul className="divide-y divide-line rounded-xl border border-line">
             {units.length === 0 ? (
-              <li className="px-3 py-2 text-body text-ink-faint">No custom units yet. Add one to track drinks, chores, or points.</li>
+              <li className="px-3 py-2.5 text-body text-ink-faint">No custom units yet. Add one to track drinks, chores, or points.</li>
             ) : units.map((unit) => (
               <li key={unit.id} className="flex min-h-[var(--row-h)] items-center gap-2 px-3 py-1">
-                <span className="min-w-0 flex-1 truncate text-body font-medium">{unit.name}</span>
+                <span className="min-w-0 flex-1 truncate text-body font-semibold text-ink">{unit.name}</span>
                 <IconButton
                   size="sm"
                   variant="accent"
@@ -210,7 +231,7 @@ export function GroupSettingsModal({
               </Button>
             )}
           </form>
-          <label className="mt-3 flex items-start gap-2 rounded-lg border border-line p-3 text-body">
+          <label className="mt-3 flex cursor-pointer items-start gap-2.5 rounded-xl border border-line bg-subtle/60 p-3.5 text-body">
             <input
               type="checkbox"
               checked={reconcile}
@@ -219,7 +240,7 @@ export function GroupSettingsModal({
               className="mt-0.5 h-4 w-4 shrink-0 accent-[var(--color-accent)]"
             />
             <span>
-              <span className="block font-medium">Simplify unit balances</span>
+              <span className="block font-semibold text-ink">Simplify unit balances</span>
               <span className="block text-meta text-ink-faint">
                 On, unit debts cancel and simplify like money. Off, each person keeps their direct debt to whoever paid.
               </span>
@@ -229,27 +250,35 @@ export function GroupSettingsModal({
 
         <div>
           <SectionLabel className="mb-1.5">Members · {members.length}</SectionLabel>
-          <ul className="divide-y divide-line rounded-lg border border-line">
+          <ul className="divide-y divide-line rounded-xl border border-line">
             {members.map((m) => {
               const self = m.id === meId;
               const memberIsCreator = m.id === group.createdBy;
               const canRemove = self ? !isCreator : isCreator;
+              const unsettledReason = unsettled[m.id] ?? null;
               return (
                 <li key={m.id} className="flex min-h-[var(--row-h)] items-center gap-2.5 px-3 py-1">
                   <Avatar name={m.displayName} size="sm" />
                   <span className="min-w-0 flex-1">
-                    <span className="block truncate text-body font-medium">
+                    <span className="block truncate text-body font-semibold text-ink">
                       {m.displayName}
                       {self && <span className="text-ink-faint"> (you)</span>}
                       {memberIsCreator && <span className="text-ink-faint"> · creator</span>}
                     </span>
                     <span className="block truncate text-meta text-ink-faint">@{m.username}</span>
+                    {unsettledReason && (
+                      <span className={`block text-meta font-medium ${unsettledReason.tone === "owed" ? "text-owed" : unsettledReason.tone === "owe" ? "text-owe" : "text-ink-soft"}`}>
+                        {unsettledReason.text}
+                      </span>
+                    )}
                   </span>
                   {canRemove && (
                     <IconButton
                       variant="danger"
+                      disabled={Boolean(unsettledReason)}
                       onClick={() => removeMember(m.id, m.displayName)}
                       label={self ? "Leave group" : `Remove ${m.displayName}`}
+                      title={unsettledReason?.text ?? (self ? "Leave group" : `Remove ${m.displayName}`)}
                     >
                       {self ? <LogOut className="h-4 w-4" /> : <UserMinus className="h-4 w-4" />}
                     </IconButton>
@@ -264,18 +293,6 @@ export function GroupSettingsModal({
         </div>
 
         <ErrorNote message={actionError} />
-
-        <div className="border-t border-line pt-4">
-          {isCreator ? (
-            <Button variant="danger" className="w-full" onClick={deleteGroup}>
-              <Trash2 className="h-4 w-4" /> Delete group
-            </Button>
-          ) : (
-            <Button variant="danger" className="w-full" onClick={() => removeMember(meId, "you")}>
-              <LogOut className="h-4 w-4" /> Leave group
-            </Button>
-          )}
-        </div>
       </div>
     </Modal>
   );
