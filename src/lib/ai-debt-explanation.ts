@@ -109,6 +109,8 @@ export interface DebtExplanation {
   repayments: DebtSettlementBreakdown[];
   adjustments: DebtAdjustmentBreakdown[];
   viewerLedger: ViewerLedger;
+  groupMemberNets?: { userId: number; displayName: string; netCents: number }[];
+  groupTransfers?: { from: number; to: number; amountCents: number }[];
   links: DebtEvidenceLink[];
 }
 
@@ -605,6 +607,16 @@ export async function computeCanonicalDebtExplanation(args: {
         cents: entry.cents,
       })),
     },
+    groupMemberNets: balances.map((b) => ({
+      userId: b.userId,
+      displayName: b.displayName,
+      netCents: b.netCents,
+    })),
+    groupTransfers: transfers.map((t) => ({
+      from: t.from,
+      to: t.to,
+      amountCents: t.amountCents,
+    })),
     links,
   };
 }

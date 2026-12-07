@@ -83,8 +83,7 @@ function ActivityFeed() {
   }, [targetActivityId, activity]);
 
   return (
-    <AppShell>
-      <h1 className="mb-3 px-1 text-title font-bold tracking-tight text-ink md:shrink-0">Activity</h1>
+    <AppShell title="Activity">
       <Card className="flex flex-col overflow-hidden md:min-h-0 md:flex-1">
         <div className="md:min-h-0 md:flex-1 md:overflow-y-auto">
           {activity === null && error ? (

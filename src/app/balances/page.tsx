@@ -187,15 +187,12 @@ function BalancesFeed() {
   ));
 
   return (
-    <AppShell>
-      <div className="mb-3 flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between md:shrink-0">
-        <div className="min-w-0 px-1">
-          <h1 className="text-title font-bold tracking-tight text-ink">Friends</h1>
-          <p className="text-meta text-ink-faint">
-            {friends && friends.length > 0 ? `${friends.length} ${friends.length === 1 ? "friend" : "friends"}` : " "}
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
+    <AppShell title="Friends">
+      <div className="mb-3 flex min-h-[var(--control-h)] items-center justify-between gap-2 md:shrink-0">
+        <p className="min-w-0 truncate px-1 text-meta font-medium text-ink-faint">
+          {friends && friends.length > 0 ? `${friends.length} ${friends.length === 1 ? "friend" : "friends"}` : ""}
+        </p>
+        <div className="flex shrink-0 items-center gap-2">
           <Button variant="secondary" onClick={copyInviteLink} disabled={!inviteCode} aria-label="Copy invite link" className="max-sm:!px-2.5">
             <Copy className="h-4 w-4" /> <span>Copy invite link</span>
           </Button>

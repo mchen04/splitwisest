@@ -60,6 +60,7 @@ export const GET = privateHandler(async (req: NextRequest, { params }: Ctx) => {
       inviteCode: group.inviteCode,
       createdBy: group.createdBy,
       autoReconcileUnits: group.autoReconcileUnits,
+      aiExpenseChatEnabled: Boolean(group.aiExpenseChatEnabled),
     },
     version: group.versions.detail,
     members,

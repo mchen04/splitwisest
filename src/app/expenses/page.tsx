@@ -75,11 +75,7 @@ export default function ExpensesPage() {
   const hideFilters = !!error || (expenses !== null && expenses.length === 0 && !filtersActive);
 
   return (
-    <AppShell>
-      <div className="mb-3 px-1 md:shrink-0">
-        <h1 className="text-title font-bold tracking-tight text-ink">Expenses</h1>
-        <p className="text-meta text-ink-faint">Every expense across your groups</p>
-      </div>
+    <AppShell title="Expenses">
       {!hideFilters && <Card className="mb-3 md:shrink-0">
         <div className="flex items-center gap-1.5 p-2.5">
           <div className="relative min-w-0 flex-1">

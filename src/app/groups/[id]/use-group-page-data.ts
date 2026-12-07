@@ -5,7 +5,7 @@ import { useApiData, useSync } from "@/lib/client";
 import type { Member } from "@/components/expense-form";
 
 export interface GroupDetail {
-  group: { id: number; name: string; currency: string; inviteCode: string; createdBy: number; autoReconcileUnits: boolean };
+  group: { id: number; name: string; currency: string; inviteCode: string; createdBy: number; autoReconcileUnits: boolean; aiExpenseChatEnabled?: boolean };
   version: string;
   members: (Member & { username: string })[];
   balances: { userId: number; displayName: string; netCents: number }[];

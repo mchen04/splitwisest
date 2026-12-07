@@ -28,8 +28,7 @@ export default function SettingsPage() {
   }
 
   return (
-    <AppShell>
-      <h1 className="mb-3 px-1 text-title font-bold tracking-tight text-ink md:shrink-0">Settings</h1>
+    <AppShell title="Settings">
       {/* Two balanced columns so everything fits one screen on desktop. */}
       <div className="pb-8 md:min-h-0 md:flex-1 md:overflow-y-auto md:pb-10">
         <div className="grid grid-cols-1 items-start gap-3 lg:grid-cols-2">

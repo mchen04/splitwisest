@@ -166,8 +166,12 @@ describe("group balance explanation entries", () => {
       id: null,
       title: "Group simplification",
       signedCents: -800,
-      detail: "Simplified across Eaters · settle with Maya",
+      detail: "Netted with other members in Eaters",
       href: "/groups/7?tab=balances",
+    });
+    expect(result.simplificationPath).toMatchObject({
+      directBilateralNetCents: -1000,
+      nettingDeltaCents: -800,
     });
     expect(sum(result)).toBe(-1800);
     expect(result.simplified).toBe(true);
@@ -344,7 +348,7 @@ describe("simplified group explanation related activity", () => {
     expect(result.entries.map((entry) => entry.kind)).toEqual(["expense", "simplification"]);
     expect(result.entries.reduce((total, entry) => total + entry.signedCents, 0)).toBe(-1800);
     expect(result.entries.find((entry) => entry.kind === "simplification")).toMatchObject({
-      detail: "Simplified across Eaters · settle with Maya",
+      detail: "Netted with other members in Eaters",
     });
     expect(result.entries.reduce((total, entry) => total + entry.signedCents, 0)).toBe(result.canonicalSignedCents);
 

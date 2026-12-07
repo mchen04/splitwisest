@@ -51,16 +51,12 @@ export default function GroupsPage() {
   }
 
   return (
-    <AppShell>
-      {/* Actions first, so starting or joining a group never sits below a long list. */}
-      <div className="mb-3 flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between md:shrink-0">
-        <div className="min-w-0 px-1">
-          <h1 className="text-title font-bold tracking-tight text-ink">Groups</h1>
-          <p className="text-meta text-ink-faint">
-            {groups && groups.length > 0 ? `${groups.length} ${groups.length === 1 ? "group" : "groups"}` : "\u00a0"}
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
+    <AppShell title="Groups">
+      <div className="mb-3 flex min-h-[var(--control-h)] items-center justify-between gap-2 md:shrink-0">
+        <p className="min-w-0 truncate px-1 text-meta font-medium text-ink-faint">
+          {groups && groups.length > 0 ? `${groups.length} ${groups.length === 1 ? "group" : "groups"}` : ""}
+        </p>
+        <div className="flex shrink-0 items-center gap-2">
           <Button variant="secondary" onClick={openJoin} aria-label="Join with code">
             <KeyRound className="h-4 w-4" /> <span className="hidden min-[22rem]:inline">Join with code</span><span className="min-[22rem]:hidden">Join</span>
           </Button>

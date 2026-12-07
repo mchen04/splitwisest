@@ -10,6 +10,7 @@ export interface AuthorizedGroup {
   inviteCode: string;
   createdBy: number;
   autoReconcileUnits: boolean;
+  aiExpenseChatEnabled?: boolean;
 }
 
 export function parseGroupId(value: string): number {
@@ -40,6 +41,7 @@ function authorizedGroup(row: Record<string, unknown> | undefined): AuthorizedGr
     inviteCode: row.invite_code as string,
     createdBy: Number(row.created_by),
     autoReconcileUnits: Boolean(row.auto_reconcile_units),
+    aiExpenseChatEnabled: Boolean(row.ai_expense_chat_enabled),
   };
 }
 
@@ -80,7 +82,7 @@ export async function requireGroupViewerVersions(
     ),
     gv AS MATERIALIZED (
       SELECT v.viewer_id, g.id, g.name, g.currency, g.invite_code, g.created_by,
-        g.auto_reconcile_units, m.is_member
+        g.auto_reconcile_units, g.ai_expense_chat_enabled, m.is_member
       FROM (SELECT (SELECT id FROM viewer) AS viewer_id) v
       LEFT JOIN groups g ON g.id = ${groupId}
       CROSS JOIN LATERAL (

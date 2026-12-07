@@ -20,6 +20,15 @@ export interface BalanceExplanationEntry {
   href: string | null;
 }
 
+export interface SimplificationPath {
+  viewerGroupNetCents: number;
+  counterpartyGroupNetCents: number;
+  directBilateralNetCents: number;
+  nettingDeltaCents: number;
+  memberNets: { userId: number; displayName: string; netCents: number }[];
+  transfers: { fromId: number; fromName: string; toId: number; toName: string; amountCents: number }[];
+}
+
 export interface BalanceExplanation {
   scope: "group" | "direct";
   groupId: number | null;
@@ -33,6 +42,7 @@ export interface BalanceExplanation {
   simplified: boolean;
   entries: BalanceExplanationEntry[];
   relatedEntries?: BalanceExplanationEntry[];
+  simplificationPath?: SimplificationPath;
   disclosures: string[];
 }
 
@@ -102,7 +112,7 @@ export function buildGroupBalanceExplanation(
       title: "Group simplification",
       date: null,
       signedCents: explanation.nettingDeltaCents,
-      detail: `Simplified across ${explanation.groupName} · settle with ${explanation.counterpartyName}`,
+      detail: `Netted with other members in ${explanation.groupName}`,
       href: `/groups/${explanation.groupId}?tab=balances`,
     });
   }
@@ -111,6 +121,33 @@ export function buildGroupBalanceExplanation(
 
   const scopeDisclosure = `Only ${explanation.groupName}'s ledger is included; balances in other groups are never read.`;
   const disclosures = [...new Set(explanation.attributionDisclosures.filter((disclosure) => disclosure !== scopeDisclosure))];
+
+  const memberNameMap = new Map(names);
+  for (const member of explanation.groupMemberNets ?? []) {
+    if (!memberNameMap.has(member.userId)) memberNameMap.set(member.userId, member.displayName);
+  }
+  const simplificationPath: SimplificationPath | undefined = explanation.nettingDeltaCents !== 0
+    ? {
+        viewerGroupNetCents: explanation.viewerGroupNetCents,
+        counterpartyGroupNetCents: explanation.counterpartyGroupNetCents,
+        directBilateralNetCents: explanation.directBilateralNetCents,
+        nettingDeltaCents: explanation.nettingDeltaCents,
+        memberNets: (explanation.groupMemberNets ?? [])
+          .filter((member) => member.netCents !== 0)
+          .map((member) => ({
+            userId: member.userId,
+            displayName: nameFor(memberNameMap, member.userId, explanation.viewerId),
+            netCents: member.netCents,
+          })),
+        transfers: (explanation.groupTransfers ?? []).map((transfer) => ({
+          fromId: transfer.from,
+          fromName: nameFor(memberNameMap, transfer.from, explanation.viewerId),
+          toId: transfer.to,
+          toName: nameFor(memberNameMap, transfer.to, explanation.viewerId),
+          amountCents: transfer.amountCents,
+        })),
+      }
+    : undefined;
 
   return {
     scope: "group",
@@ -125,6 +162,7 @@ export function buildGroupBalanceExplanation(
     simplified: explanation.nettingDeltaCents !== 0 ||
       explanation.adjustments.some((adjustment) => adjustment.kind !== "one_to_one"),
     entries,
+    ...(simplificationPath ? { simplificationPath } : {}),
     disclosures,
   };
 }

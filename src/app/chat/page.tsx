@@ -173,8 +173,7 @@ function ChatPageInner() {
 
   const listPane = (
     <div className={`flex min-h-0 flex-1 flex-col lg:w-80 lg:flex-none lg:shrink-0 lg:border-r lg:border-line ${selectedKey ? "hidden lg:flex" : "flex"}`}>
-      <div className="shrink-0 space-y-2.5 border-b border-line px-3 pb-3 pt-3.5">
-        <h2 className="px-1 text-title font-bold tracking-tight text-ink">Conversations</h2>
+      <div className="shrink-0 border-b border-line p-3">
         <div className="relative">
           <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-faint" aria-hidden />
           <Input

@@ -7,7 +7,7 @@ import { useRouter, useSearchParams } from "next/navigation";
 import {
   Plus, HandCoins, Download, Pencil, Trash2, Receipt, Paperclip,
   RefreshCcw, MessageSquare, ScrollText, Scale, Search, X, PieChart, Settings, Copy, ChevronDown, ChevronRight, Users,
-  SlidersHorizontal, MoreHorizontal, CalendarPlus, CircleStop,
+  SlidersHorizontal, MoreHorizontal, CalendarPlus, CircleStop, Sparkles,
 } from "lucide-react";
 import {
   api, ApiClientError, fmtMoney, fmtDate, fmtTime, useMe, useFilters, useApiData, useSync,
@@ -675,38 +675,47 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
             ) : (
               <div className="skeleton h-12 w-44" />
             )}
-            {canSettle && (groupFullySettled ? (
-              <div className="flex shrink-0 flex-wrap items-center gap-2">
+            <div className="flex shrink-0 flex-wrap items-center gap-2">
+              {detail?.group.aiExpenseChatEnabled && (
+                <Link prefetch={false} href={`/chat?ai=${groupId}`}>
+                  <Button className="shrink-0" variant="secondary">
+                    <Sparkles className="h-4 w-4 text-accent" aria-hidden /> AI Assistant
+                  </Button>
+                </Link>
+              )}
+              {canSettle && (groupFullySettled ? (
+                <>
+                  <Button
+                    className="shrink-0"
+                    variant={tab === "insights" ? "secondary" : "primary"}
+                    onClick={() => { setEditing(null); setExpenseOpen(true); }}
+                    disabled={offline}
+                    title={offline ? "You're offline. Reconnect to add an expense." : undefined}
+                  >
+                    <Plus className="h-4 w-4" /> Add expense
+                  </Button>
+                  <Button
+                    className="shrink-0"
+                    variant="secondary"
+                    onClick={openSettle}
+                    disabled={offline}
+                    title={offline ? "You're offline. Reconnect to record a payment." : undefined}
+                  >
+                    <HandCoins className="h-4 w-4" /> Record payment
+                  </Button>
+                </>
+              ) : (
                 <Button
                   className="shrink-0"
                   variant={tab === "insights" ? "secondary" : "primary"}
-                  onClick={() => { setEditing(null); setExpenseOpen(true); }}
-                  disabled={offline}
-                  title={offline ? "You're offline. Reconnect to add an expense." : undefined}
-                >
-                  <Plus className="h-4 w-4" /> Add expense
-                </Button>
-                <Button
-                  className="shrink-0"
-                  variant="secondary"
                   onClick={openSettle}
                   disabled={offline}
                   title={offline ? "You're offline. Reconnect to record a payment." : undefined}
                 >
                   <HandCoins className="h-4 w-4" /> Record payment
                 </Button>
-              </div>
-            ) : (
-              <Button
-                className="shrink-0 lg:@min-[44rem]:w-full"
-                variant={tab === "insights" ? "secondary" : "primary"}
-                onClick={openSettle}
-                disabled={offline}
-                title={offline ? "You're offline. Reconnect to record a payment." : undefined}
-              >
-                <HandCoins className="h-4 w-4" /> Record payment
-              </Button>
-            ))}
+              ))}
+            </div>
           </div>
         </section>
       </div>
