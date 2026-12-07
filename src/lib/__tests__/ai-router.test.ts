@@ -4,9 +4,11 @@ import {
   RouterError,
   callRouter,
   extractAssistantText,
+  extractToolCalls,
   sanitizeRouterMeta,
+  type RouterMessage,
+  type RouterToolDefinition,
 } from "../ai-router";
-import type { RouterMessage } from "../ai-expense-prompt";
 
 const messages: RouterMessage[] = [
   { role: "system", content: "system" },
@@ -19,8 +21,19 @@ const messages: RouterMessage[] = [
   },
 ];
 
-function jsonResponse(content: string, status = 200, headers: Record<string, string> = {}) {
-  return new Response(JSON.stringify({ choices: [{ message: { content } }] }), {
+const tools: RouterToolDefinition[] = [
+  {
+    type: "function",
+    function: {
+      name: "search_records",
+      description: "Search records",
+      parameters: { type: "object", properties: { query: { type: "string" } } },
+    },
+  },
+];
+
+function jsonResponse(payload: unknown, status = 200, headers: Record<string, string> = {}) {
+  return new Response(JSON.stringify(payload), {
     status,
     headers: { "content-type": "application/json", ...headers },
   });
@@ -38,10 +51,17 @@ afterEach(() => {
 });
 
 describe("Michael Router client", () => {
-  it("always asks for the automatic model with the server credential", async () => {
-    const fetchMock = vi.fn(async () => jsonResponse("ok"));
-    const result = await callRouter({ messages, fetchImpl: fetchMock as unknown as typeof fetch });
+  it("sends tools, tool choice and parallel calls with the automatic model", async () => {
+    const fetchMock = vi.fn(async () => jsonResponse({ choices: [{ message: { content: "ok" }, finish_reason: "stop" }] }));
+    const result = await callRouter({
+      messages,
+      tools,
+      toolChoice: "auto",
+      parallelToolCalls: true,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
     expect(result.content).toBe("ok");
+    expect(result.finishReason).toBe("stop");
     const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
     expect(url).toBe("https://router.test/v1/chat/completions");
     expect(init.method).toBe("POST");
@@ -50,13 +70,41 @@ describe("Michael Router client", () => {
     expect(body.model).toBe(ROUTER_MODEL);
     expect(body.model).toBe("automatic");
     expect(body.messages).toEqual(messages);
+    expect(body.tools).toEqual(tools);
+    expect(body.tool_choice).toBe("auto");
+    expect(body.parallel_tool_calls).toBe(true);
     expect((body.messages[1].content as { type: string }[])[1].type).toBe("image_url");
     expect((init.signal as AbortSignal).aborted).toBe(false);
   });
 
+  it("returns assistant tool calls with JSON-string arguments", async () => {
+    const fetchMock = vi.fn(async () => jsonResponse({
+      choices: [{
+        message: {
+          content: "",
+          tool_calls: [
+            { id: "call_1", type: "function", function: { name: "search_records", arguments: "{\"query\":\"dinner\"}" } },
+            { id: "call_2", type: "function", function: { name: "get_balances", arguments: "{}" } },
+          ],
+        },
+        finish_reason: "tool_calls",
+      }],
+    }));
+    const result = await callRouter({ messages, tools, toolChoice: "none", fetchImpl: fetchMock as unknown as typeof fetch });
+    expect(result.content).toBe("");
+    expect(result.finishReason).toBe("tool_calls");
+    expect(result.toolCalls).toEqual([
+      { id: "call_1", type: "function", function: { name: "search_records", arguments: "{\"query\":\"dinner\"}" } },
+      { id: "call_2", type: "function", function: { name: "get_balances", arguments: "{}" } },
+    ]);
+    const body = JSON.parse((fetchMock.mock.calls[0] as unknown as [string, RequestInit])[1].body as string);
+    expect(body.tool_choice).toBe("none");
+    expect(body.parallel_tool_calls).toBeUndefined();
+  });
+
   it("returns only sanitized router headers", async () => {
     const fetchMock = vi.fn(async () =>
-      jsonResponse("ok", 200, {
+      jsonResponse({ choices: [{ message: { content: "ok" } }] }, 200, {
         "x-router-provider": "  anthropic\n",
         "x-router-model": "claude-opus-5-5",
         "x-router-fallback": "claude:rate_limited,openai:cooldown",
@@ -73,7 +121,7 @@ describe("Michael Router client", () => {
 
   it("never pins a provider or model when the router reports a fallback", async () => {
     const fetchMock = vi.fn(async () =>
-      jsonResponse("ok", 200, { "x-router-fallback": "claude:rate_limited", "x-router-model": "other-model" })
+      jsonResponse({ choices: [{ message: { content: "ok" } }] }, 200, { "x-router-fallback": "claude:rate_limited", "x-router-model": "other-model" })
     );
     const result = await callRouter({ messages, fetchImpl: fetchMock as unknown as typeof fetch });
     expect(result.meta.fallback).toBe("claude:rate_limited");
@@ -135,7 +183,7 @@ describe("Michael Router client", () => {
   });
 
   it("rejects empty or unreadable replies", async () => {
-    const empty = vi.fn(async () => jsonResponse("   "));
+    const empty = vi.fn(async () => jsonResponse({ choices: [{ message: { content: "   " } }] }));
     await expect(callRouter({ messages, fetchImpl: empty as unknown as typeof fetch }))
       .rejects.toMatchObject({ status: 502 });
     const unreadable = vi.fn(async () => new Response("not json", { status: 200 }));
@@ -149,5 +197,14 @@ describe("Michael Router client", () => {
       extractAssistantText({ choices: [{ message: { content: [{ type: "text", text: "a" }, { type: "text", text: "b" }] } }] })
     ).toBe("ab");
     expect(extractAssistantText({ choices: [] })).toBe("");
+  });
+
+  it("ignores malformed tool calls instead of crashing", () => {
+    expect(extractToolCalls({ choices: [{ message: { content: "x", tool_calls: [
+      { id: "a", function: { name: "ok", arguments: "{}" } },
+      { id: "b", function: { name: "no-args" } },
+      { function: { name: "no-id", arguments: "{}" } },
+    ] } }] })).toEqual([{ id: "a", type: "function", function: { name: "ok", arguments: "{}" } }]);
+    expect(extractToolCalls(null)).toEqual([]);
   });
 });

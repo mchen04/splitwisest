@@ -4,7 +4,6 @@ import {
   coerceDraft,
   computeRoundingSummary,
   normalizeDraftInput,
-  parseModelOutput,
   type AiDraftInput,
 } from "../ai-expense-draft";
 
@@ -243,34 +242,5 @@ describe("draft validation and integer math", () => {
         members
       )
     ).toThrow(/not listed as a participant/);
-  });
-});
-
-describe("model output parsing", () => {
-  it("parses a fenced JSON reply", () => {
-    const parsed = parseModelOutput(
-      '```json\n{"reply":"Ready.","action":"propose_draft","draft":{"title":"Dinner","amountCents":4200}}\n```'
-    );
-    expect(parsed.action).toBe("propose_draft");
-    expect(parsed.reply).toBe("Ready.");
-    expect(parsed.draft).toEqual({ title: "Dinner", amountCents: 4200 });
-  });
-
-  it("keeps clarification questions", () => {
-    const parsed = parseModelOutput('{"reply":"I need one detail.","action":"clarify","questions":["What was the total?","Who paid?"]}');
-    expect(parsed.questions).toEqual(["What was the total?", "Who paid?"]);
-  });
-
-  it("falls back to a chat reply when the model returns prose", () => {
-    const parsed = parseModelOutput("This receipt is too blurry to read.");
-    expect(parsed.action).toBe("chat");
-    expect(parsed.reply).toContain("too blurry");
-    expect(parsed.draft).toBeNull();
-  });
-
-  it("falls back safely when the JSON is malformed", () => {
-    const parsed = parseModelOutput('{"reply": "half", ');
-    expect(parsed.action).toBe("chat");
-    expect(parsed.reply.length).toBeGreaterThan(0);
   });
 });

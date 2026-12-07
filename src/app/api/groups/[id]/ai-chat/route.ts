@@ -23,7 +23,7 @@ export const GET = privateHandler(async (req: NextRequest, { params }: Ctx) => {
   const history = conversation
     ? await loadConversationMessages(conversation.id, groupId, user.id, 50, before)
     : { messages: [], hasMore: false };
-  const activeDraft = conversation ? await loadActiveDraft(conversation.id, user.id) : null;
+  const activeDraft = conversation ? await loadActiveDraft(conversation.id, user.id, groupId) : null;
   return privateJson(req, {
     group,
     members: context.members,

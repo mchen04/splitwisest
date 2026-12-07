@@ -52,6 +52,48 @@ function receiptLines(detail: Detail): [string, number][] {
   return lines;
 }
 
+export function ReceiptAttachment({
+  attachment,
+  focused,
+}: {
+  attachment: { id: number; filename: string; mime: string };
+  focused: boolean;
+}) {
+  return (
+    <div
+      id={`expense-receipt-${attachment.id}`}
+      className={`rounded-lg ${focused ? "ring-2 ring-accent" : ""}`}
+    >
+      {attachment.mime.startsWith("image/") ? (
+        <a
+          id={`expense-receipt-image-${attachment.id}`}
+          href={`/api/attachments/${attachment.id}`}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="block rounded-lg"
+        >
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img
+            src={`/api/attachments/${attachment.id}`}
+            alt={attachment.filename}
+            className="max-h-56 rounded-lg border border-line object-contain"
+          />
+        </a>
+      ) : (
+        <a
+          id={`expense-receipt-link-${attachment.id}`}
+          href={`/api/attachments/${attachment.id}`}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="inline-flex min-h-[var(--control-h)] items-center gap-1.5 rounded-lg border border-line px-3 py-2 text-body text-ink-soft hover:border-accent"
+        >
+          <FileText className="h-4 w-4" /> {attachment.filename}
+        </a>
+      )}
+    </div>
+  );
+}
+
 interface EditRecord {
   id: number;
   actorId: number;
@@ -64,6 +106,8 @@ export function ExpenseDetailModal({
   expenseId,
   meId,
   open,
+  focusCommentId = null,
+  focusReceiptId = null,
   onClose,
   onEdit,
   onDelete,
@@ -71,6 +115,8 @@ export function ExpenseDetailModal({
   expenseId: number | null;
   meId: number;
   open: boolean;
+  focusCommentId?: number | null;
+  focusReceiptId?: number | null;
   onClose: () => void;
   onEdit: (id: number) => void;
   /** Receives the loaded record, so delete works even when the list page does not hold it. */
@@ -108,6 +154,18 @@ export function ExpenseDetailModal({
   useEffect(() => {
     commentsEnd.current?.scrollIntoView({ block: "nearest" });
   }, [comments?.length]);
+
+  useEffect(() => {
+    if (!detail || focusCommentId === null) return;
+    const target = document.getElementById(`expense-comment-${focusCommentId}`);
+    target?.scrollIntoView({ block: "center" });
+  }, [detail, comments, focusCommentId]);
+
+  useEffect(() => {
+    if (!detail || focusReceiptId === null) return;
+    const target = document.getElementById(`expense-receipt-${focusReceiptId}`);
+    target?.scrollIntoView({ block: "center" });
+  }, [detail, focusReceiptId]);
 
   async function sendComment(e?: React.FormEvent) {
     e?.preventDefault();
@@ -254,35 +312,19 @@ export function ExpenseDetailModal({
           )}
 
           {/* Receipts */}
-          {detail.attachments.length > 0 && (
+          {(detail.attachments.length > 0 || focusReceiptId !== null) && (
             <div>
               <SectionLabel className="mb-1.5 flex items-center gap-1.5">
                 <Paperclip className="h-3.5 w-3.5" /> Receipts
               </SectionLabel>
               <div className="flex flex-wrap gap-3">
-                {detail.attachments.map((a) =>
-                  a.mime.startsWith("image/") ? (
-                    <a key={a.id} href={`/api/attachments/${a.id}`} target="_blank" rel="noopener noreferrer" className="block">
-                      {/* eslint-disable-next-line @next/next/no-img-element */}
-                      <img
-                        src={`/api/attachments/${a.id}`}
-                        alt={a.filename}
-                        className="max-h-56 rounded-lg border border-line object-contain"
-                      />
-                    </a>
-                  ) : (
-                    <a
-                      key={a.id}
-                      href={`/api/attachments/${a.id}`}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex min-h-[var(--control-h)] items-center gap-1.5 rounded-lg border border-line px-3 py-2 text-body text-ink-soft hover:border-accent"
-                    >
-                      <FileText className="h-4 w-4" /> {a.filename}
-                    </a>
-                  )
-                )}
+                {detail.attachments.map((a) => (
+                  <ReceiptAttachment key={a.id} attachment={a} focused={focusReceiptId === a.id} />
+                ))}
               </div>
+              {focusReceiptId !== null && !detail.attachments.some((a) => a.id === focusReceiptId) && (
+                <p role="status" className="mt-1.5 text-body text-ink-faint">That receipt is not available.</p>
+              )}
             </div>
           )}
 
@@ -322,6 +364,9 @@ export function ExpenseDetailModal({
             <SectionLabel className="mb-1.5 flex items-center gap-1.5">
               <MessageSquare className="h-3.5 w-3.5" /> Comments
             </SectionLabel>
+            {focusCommentId !== null && comments !== null && !comments.some((c) => c.id === focusCommentId) && (
+              <p role="status" className="mb-1.5 text-body text-ink-faint">That comment is not available.</p>
+            )}
             {comments === null ? (
               commentsError ? (
                 <div role="alert" className="flex flex-wrap items-center gap-2 text-body text-danger">
@@ -336,7 +381,11 @@ export function ExpenseDetailModal({
             ) : (
               <ul className="space-y-2.5">
                 {comments.map((c) => (
-                  <li key={c.id} className="flex items-start gap-2.5">
+                  <li
+                    key={c.id}
+                    id={`expense-comment-${c.id}`}
+                    className={`flex items-start gap-2.5 rounded-lg ${focusCommentId === c.id ? "bg-accent-soft ring-2 ring-accent" : ""}`}
+                  >
                     <Link href={`/people/${c.authorId}`} aria-label={`Open ${c.authorName}'s profile`}>
                       <Avatar name={c.authorName} size="sm" />
                     </Link>

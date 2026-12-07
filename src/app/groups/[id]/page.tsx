@@ -23,7 +23,9 @@ import type { ExistingExpense } from "@/components/expense-form";
 import type { ExistingGroupBalance } from "@/components/group-balance-form";
 import type { ExistingRecurring } from "@/components/recurring-modal";
 import { ActivitySummary } from "@/components/activity-summary";
-import { Expense, Settlement, useGroupPageData } from "./use-group-page-data";
+import { parseGroupQuery } from "@/components/deep-links";
+import { TARGET_ROW_CLASS, positiveRecordId } from "@/components/ai-chat/record-targets";
+import { Expense, Recurring, Settlement, useGroupPageData } from "./use-group-page-data";
 import { formatUnitAmount, formatUnitQuantity } from "@/lib/units";
 
 const ExpenseForm = dynamic(() => import("@/components/expense-form").then((m) => m.ExpenseForm));
@@ -45,6 +47,26 @@ function GroupQuery({ onQuery }: { onQuery: (searchParams: URLSearchParams) => v
   const searchParams = useSearchParams();
   useEffect(() => onQuery(searchParams), [searchParams, onQuery]);
   return null;
+}
+
+function recurringToExisting(rule: Recurring): ExistingRecurring {
+  return {
+    id: rule.id,
+    title: rule.title,
+    amountCents: rule.amountCents,
+    currency: rule.currency,
+    unitId: rule.unitId,
+    unitName: rule.unitName,
+    payerId: rule.payerId,
+    categoryId: rule.categoryId,
+    participantIds: rule.participantIds,
+    notes: rule.notes,
+    cadence: rule.cadence === "weekly" ? "weekly" : "monthly",
+    nextDate: rule.nextDate,
+    anchorDay: rule.anchorDay,
+    active: rule.active,
+    updatedAt: rule.updatedAt,
+  };
 }
 
 export default function GroupPage({ params }: { params: Promise<{ id: string }> }) {
@@ -144,6 +166,10 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
   const [settleStart, setSettleStart] = useState<{ payerId: number; recipientId: number } | null>(null);
   const [settleChooserOpen, setSettleChooserOpen] = useState(false);
   const [detailId, setDetailId] = useState<number | null>(null);
+  const [detailFocus, setDetailFocus] = useState<{ commentId: number | null; receiptId: number | null } | null>(null);
+  const [unitFocusId, setUnitFocusId] = useState<number | null>(null);
+  const [activityFocusId, setActivityFocusId] = useState<number | null>(null);
+  const [chatFocusMessageId, setChatFocusMessageId] = useState<number | null>(null);
   const [recurringOpen, setRecurringOpen] = useState(false);
   const [recurringListOpen, setRecurringListOpen] = useState(false);
   const [editingRecurring, setEditingRecurring] = useState<ExistingRecurring | null>(null);
@@ -197,50 +223,67 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
     }
   }, [groupId]);
 
+  const openRecurringRule = useCallback(async (id: number) => {
+    try {
+      const result = await api<{ recurring: Recurring[] }>(`/api/groups/${groupId}/recurring`);
+      const rule = result.recurring.find((entry) => entry.id === id);
+      if (!rule) {
+        toast("Recurring expense not found", { tone: "error" });
+        return;
+      }
+      setEditingRecurring(recurringToExisting(rule));
+    } catch {
+      toast("Recurring expense not found", { tone: "error" });
+    }
+  }, [groupId]);
+
   const applyQuery = useCallback((searchParams: URLSearchParams) => {
-    if (searchParams.get("add") === "1") {
+    const target = parseGroupQuery(searchParams);
+    const activityId = positiveRecordId(searchParams.get("activity"));
+    if (target.addExpense) {
       // Deep links may request the add-expense modal.
       setEditing(null);
       setExpenseOpen(true);
     }
-    const t = searchParams.get("tab");
-    if (t && ["expenses", "balances", "insights", "chat", "activity"].includes(t)) {
-      setTab(t as Tab);
+    if (target.tab) {
+      setTab(target.tab);
     }
-    const expenseId = Number(searchParams.get("expense"));
-    if (Number.isInteger(expenseId) && expenseId > 0) {
-      setTab("expenses");
-      setDetailId(expenseId);
+    if (activityId) {
+      setTab("activity");
+      setActivityFocusId(activityId);
+    }
+    if (target.expenseId) {
+      setDetailFocus({ commentId: target.commentId, receiptId: target.receiptId });
+      setDetailId(target.expenseId);
+    }
+    if (target.messageId) {
+      setChatFocusMessageId(target.messageId);
+    }
+    if (target.unitId) {
+      setUnitFocusId(target.unitId);
     }
     // "Record a partial payment" from Home or a profile: the settle form with
     // who pays whom already set and the amount left to type.
-    const payer = Number(searchParams.get("payer"));
-    const recipient = Number(searchParams.get("recipient"));
-    const partial = searchParams.get("settle") === "partial" && Number.isInteger(payer) && payer > 0 &&
-      Number.isInteger(recipient) && recipient > 0;
-    if (partial) {
+    if (target.partialSettle) {
       setTab("balances");
       setSettleChooserOpen(false);
       setSettlePrefill(null);
-      setSettleStart({ payerId: payer, recipientId: recipient });
+      setSettleStart(target.partialSettle);
       setSettleOpen(true);
     }
-    const paymentId = Number(searchParams.get("payment"));
-    const hasPayment = Number.isSafeInteger(paymentId) && paymentId > 0;
-    if (hasPayment) {
-      setTab("balances");
-      void openPayment(paymentId);
+    if (target.paymentId) {
+      void openPayment(target.paymentId);
     }
-    const adjustmentId = Number(searchParams.get("adjustment"));
-    const hasAdjustment = Number.isSafeInteger(adjustmentId) && adjustmentId > 0;
-    if (hasAdjustment) {
-      setTab("balances");
-      void openGroupBalance(adjustmentId);
+    if (target.adjustmentId) {
+      void openGroupBalance(target.adjustmentId);
     }
-    if (searchParams.get("add") === "1" || t || expenseId > 0 || partial || hasPayment || hasAdjustment) {
+    if (target.recurringId) {
+      void openRecurringRule(target.recurringId);
+    }
+    if (target.clearQuery) {
       window.history.replaceState(null, "", window.location.pathname);
     }
-  }, [openGroupBalance, openPayment]);
+  }, [openGroupBalance, openPayment, openRecurringRule]);
 
   const openEdit = useCallback(async (expenseId: number) => {
     try {
@@ -263,6 +306,33 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
     const expenseId = draft?.mode === "edit" && draft.groupId === groupId ? draft.expenseId : undefined;
     if (expenseId) requestAnimationFrame(() => void openEdit(expenseId));
   }, [me, detail, groupId, openEdit]);
+
+  const unitFocusHandled = useRef<number | null>(null);
+  useEffect(() => {
+    if (unitFocusId === null || tab !== "balances" || !detail) return;
+    if (unitFocusHandled.current === unitFocusId) return;
+    unitFocusHandled.current = unitFocusId;
+    if (!detail.unitBalances.some((unit) => unit.unitId === unitFocusId)) {
+      toast("Unit not found", { tone: "error" });
+      return;
+    }
+    requestAnimationFrame(() => {
+      document.getElementById(`group-unit-${unitFocusId}`)?.scrollIntoView({ block: "center" });
+    });
+  }, [unitFocusId, tab, detail]);
+
+  const activityFocusHandled = useRef<number | null>(null);
+  useEffect(() => {
+    if (activityFocusId === null || tab !== "activity" || !activity) return;
+    if (activityFocusHandled.current === activityFocusId) return;
+    const element = document.getElementById(`group-activity-${activityFocusId}`);
+    if (!element) return;
+    activityFocusHandled.current = activityFocusId;
+    requestAnimationFrame(() => {
+      element.scrollIntoView({ block: "center" });
+      element.focus({ preventScroll: true });
+    });
+  }, [activityFocusId, tab, activity]);
 
   async function loadMoreGroupBalances() {
     const firstPage = groupBalancesData;
@@ -711,7 +781,7 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
                     {newMonth && <SectionLabel className="border-b border-line bg-subtle px-3.5 py-1">{month}</SectionLabel>}
                     <div className="group flex min-h-[var(--row-h)] items-stretch gap-2 border-b border-line px-3.5">
                       <button
-                        onClick={() => setDetailId(e.id)}
+                        onClick={() => { setDetailFocus(null); setDetailId(e.id); }}
                         className="flex min-w-0 flex-1 items-center gap-3 rounded-lg py-1.5 text-left focus-visible:outline-none focus-visible:ring-[var(--focus-ring)] focus-visible:ring-accent-soft"
                         aria-label={`View ${e.title}`}
                       >
@@ -847,7 +917,12 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
           const formerOpen = unit.reconcile && unit.nets.reduce((sum, row) => sum + row.netCents, 0) !== 0;
           const formerNote = `Some ${unit.name} is still open with someone who left. Turn off \u201cSimplify unit balances\u201d in group settings to record it.`;
           return (
-            <Card key={unit.unitId}>
+            <div
+              key={unit.unitId}
+              id={`group-unit-${unit.unitId}`}
+              className={unitFocusId === unit.unitId ? "rounded-xl ring-2 ring-accent" : undefined}
+            >
+            <Card>
               <CardHeader title={unit.name} meta={unit.reconcile ? "simplified" : "not simplified"} />
               {formerOpen && rows.length > 0 && <p className="px-4 pt-3 text-body text-ink-faint">{formerNote}</p>}
               {rows.length === 0 ? (
@@ -880,6 +955,7 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
                 </ul>
               )}
             </Card>
+            </div>
           );
         })}
 
@@ -987,6 +1063,7 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
             refreshKey={refreshKey}
             emptyHint="No messages yet. Say hi or hash out that bill."
             readScope={`msg:group:${groupId}`}
+            focusMessageId={chatFocusMessageId}
           />
         </Card>
       )}
@@ -1002,7 +1079,12 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
           ) : (
             <ul className="divide-y divide-line">
               {activity.map((a) => (
-                <li key={a.id} className="px-4 py-2">
+                <li
+                  key={a.id}
+                  id={`group-activity-${a.id}`}
+                  tabIndex={a.id === activityFocusId ? -1 : undefined}
+                  className={`px-4 py-2 focus-visible:outline-none ${a.id === activityFocusId ? TARGET_ROW_CLASS : ""}`}
+                >
                   <ActivitySummary activity={a} />
                   <RowMeta>{fmtTime(a.createdAt)}</RowMeta>
                 </li>
@@ -1191,9 +1273,12 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
           expenseId={detailId}
           meId={me.id}
           open={detailId !== null}
-          onClose={() => setDetailId(null)}
-          onEdit={(eid) => { setDetailId(null); openEdit(eid); }}
+          focusCommentId={detailFocus?.commentId ?? null}
+          focusReceiptId={detailFocus?.receiptId ?? null}
+          onClose={() => { setDetailFocus(null); setDetailId(null); }}
+          onEdit={(eid) => { setDetailFocus(null); setDetailId(null); openEdit(eid); }}
           onDelete={(expense) => {
+            setDetailFocus(null);
             setDetailId(null);
             void deleteExpense(expense);
           }}

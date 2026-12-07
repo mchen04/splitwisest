@@ -1,9 +1,9 @@
 "use client";
 
-import { use, useState } from "react";
+import { Suspense, use, useCallback, useEffect, useState } from "react";
 import dynamic from "next/dynamic";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 import {
   ArrowLeft, Bell, HandCoins, MessageSquare, Receipt, Search, UserMinus, UserPlus, Users, X,
 } from "lucide-react";
@@ -13,6 +13,7 @@ import { obligationKey } from "@/lib/obligation-key";
 import { AppShell } from "@/components/shell";
 import { Avatar, Button, Card, CardHeader, EmptyState, IconButton, Input, Menu, MenuItem, RowMeta, RowTitle, confirmAction, toast } from "@/components/ui";
 import type { PersonProfile } from "@/lib/people";
+import { parsePersonQuery } from "@/components/deep-links";
 
 const DirectPaymentsModal = dynamic(() => import("@/components/direct-payments-modal").then((m) => m.DirectPaymentsModal));
 const DirectSettleModal = dynamic(() => import("@/components/direct-settle-modal").then((m) => m.DirectSettleModal));
@@ -25,6 +26,12 @@ const relationshipLabel: Record<PersonProfile["relationship"], string> = {
   none: "Not available",
 };
 
+function PersonQuery({ onQuery }: { onQuery: (searchParams: URLSearchParams) => void }) {
+  const searchParams = useSearchParams();
+  useEffect(() => onQuery(searchParams), [searchParams, onQuery]);
+  return null;
+}
+
 export default function PersonPage({ params }: { params: Promise<{ userId: string }> }) {
   const { userId } = use(params);
   const me = useMe();
@@ -32,10 +39,19 @@ export default function PersonPage({ params }: { params: Promise<{ userId: strin
   const [settleSign, setSettleSign] = useState<-1 | 1 | null>(null);
   const [settleKey, setSettleKey] = useState<string | undefined>(undefined);
   const [paymentsOpen, setPaymentsOpen] = useState(false);
+  const [paymentFocusId, setPaymentFocusId] = useState<number | null>(null);
   const [actionNote, setActionNote] = useState<string | null>(null);
   const [historyQuery, setHistoryQuery] = useState("");
 
   const profile = data?.profile ?? null;
+
+  const applyQuery = useCallback((searchParams: URLSearchParams) => {
+    const target = parsePersonQuery(searchParams);
+    if (!target.clearQuery || target.paymentId === null) return;
+    setPaymentFocusId(target.paymentId);
+    setPaymentsOpen(true);
+    window.history.replaceState(null, "", window.location.pathname);
+  }, []);
 
   async function sendFriendRequest() {
     if (!profile) return;
@@ -100,6 +116,9 @@ export default function PersonPage({ params }: { params: Promise<{ userId: strin
 
   return (
     <AppShell>
+      <Suspense fallback={null}>
+        <PersonQuery onQuery={applyQuery} />
+      </Suspense>
       {profile ? (
         <>
           <div className="mb-3 flex min-h-11 items-center gap-3 md:shrink-0">
@@ -247,7 +266,8 @@ export default function PersonPage({ params }: { params: Promise<{ userId: strin
             <DirectPaymentsModal
               friend={{ id: profile.person.id, displayName: profile.person.displayName }}
               meId={me.id}
-              onClose={() => setPaymentsOpen(false)}
+              focusPaymentId={paymentFocusId}
+              onClose={() => { setPaymentFocusId(null); setPaymentsOpen(false); }}
               onChanged={reload}
             />
           )}

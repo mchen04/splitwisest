@@ -5,6 +5,7 @@ import { requireUser } from "@/lib/auth";
 import { parseGroupId } from "@/lib/groups";
 import { DomainError } from "@/lib/errors";
 import {
+  draftIsAccessible,
   loadAiChatContext,
   loadConversation,
   loadDraftForUser,
@@ -29,6 +30,9 @@ export const PATCH = handler(async (req: NextRequest, { params }: Ctx) => {
   const conversation = await loadConversation(groupId, user.id);
   if (!conversation) notFound("Conversation not found");
   const existing = await loadDraftForUser(body.draftId, conversation.id, groupId, user.id);
+  if (!(await draftIsAccessible(existing, user.id, groupId))) {
+    throw new DomainError("That preview is no longer available.", 409);
+  }
   if (existing.state !== "draft") throw new DomainError("That expense preview is no longer editable.", 409);
   const context = await loadAiChatContext(groupId, user.id, group.name, group.currency);
   const memberIds = new Set(context.members.map((member) => member.id));

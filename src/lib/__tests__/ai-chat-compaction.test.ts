@@ -40,7 +40,7 @@ function installTransaction(responses: unknown[][]) {
   return { statements, values };
 }
 
-function compactionRow(version: number, through: number, summary: Record<string, unknown> = {}) {
+function compactionRow(version: number, through: number, summary: Record<string, unknown> = {}, extra: Record<string, unknown> = {}) {
   return {
     id: version,
     version,
@@ -57,6 +57,7 @@ function compactionRow(version: number, through: number, summary: Record<string,
     source_message_count: 3,
     source_chars: 900,
     created_at: "2026-12-05T00:00:00Z",
+    ...extra,
   };
 }
 
@@ -195,6 +196,7 @@ describe("summary construction", () => {
     expect(sanitizeIntentText("Paid 45.00 EUR for #123 at https://example.com/x")).toBe(
       "Paid [amount] for #[n] at [link]"
     );
+    expect(sanitizeIntentText("Harbor Lights Diner $46.38")).toBe("Harbor Lights Diner [amount]");
   });
 
   it("rejects malformed stored summaries", () => {
@@ -225,6 +227,7 @@ describe("automatic compaction", () => {
       conversationId: 4,
       currentUserMessageId: 3,
       viewerId: 1,
+      groupId: 7,
       groupName: "Eaters",
       members,
     });
@@ -253,6 +256,7 @@ describe("automatic compaction", () => {
       conversationId: 4,
       currentUserMessageId: 6,
       viewerId: 1,
+      groupId: 7,
       groupName: "Eaters",
       members,
     });
@@ -268,10 +272,98 @@ describe("automatic compaction", () => {
     const insertStatement = statements[4];
     expect(statements[3]).toContain("pg_advisory_xact_lock");
     expect(values[3]).toEqual([781161, 4]);
-    expect(insertStatement).toContain("COALESCE((SELECT version FROM cur), 0) =");
+    expect(insertStatement).toContain("COALESCE((SELECT max(version) FROM ai_chat_compactions");
     expect(insertStatement).toContain("ON CONFLICT (conversation_id, version) DO NOTHING");
     expect(statements.join("\n")).not.toContain("DELETE");
     expect(statements.join("\n")).not.toContain("UPDATE ai_chat_messages");
+  });
+
+  it("stores the union of the summarized messages' source refs with the summary", async () => {
+    installTransaction([
+      [],
+      [],
+      [
+        { id: 1, role: "assistant", body: "a", chars: 1, source_refs: [{ ref: "message:9", groupId: 7 }] },
+        { id: 2, role: "user", body: "b", chars: 1 },
+        { id: 3, role: "assistant", body: "c", chars: 1, source_refs: [{ ref: "comment:10", groupId: 7 }] },
+        { id: 4, role: "user", body: "recent", chars: 6 },
+        { id: 5, role: "user", body: "recent", chars: 6 },
+      ],
+      [],
+      [compactionRow(1, 3, {}, { source_refs: [{ ref: "message:9", groupId: 7 }, { ref: "comment:10", groupId: 7 }] })],
+    ]);
+    db.sql.mockResolvedValueOnce([{ id: "10", group_id: "7" }]);
+    db.sql.mockResolvedValueOnce([{ id: "9", channel: "group", group_id: "7" }]);
+    const result = await maybeCompactConversation({
+      conversationId: 4,
+      currentUserMessageId: 6,
+      viewerId: 1,
+      groupId: 7,
+      groupName: "Eaters",
+      members,
+    });
+    expect(result.compactedThisTurn).toBe(true);
+    expect(result.latest?.sourceRefs).toEqual([
+      { ref: "message:9", groupId: 7 },
+      { ref: "comment:10", groupId: 7 },
+    ]);
+  });
+
+  it("derives legacy assistant source refs from evidence links when source_refs is null", async () => {
+    const { values } = installTransaction([
+      [],
+      [],
+      [
+        {
+          id: 1, role: "assistant", body: "a", chars: 1, source_refs: null,
+          evidence_links: [{ kind: "expense", label: "Coffee", href: "/groups/7?expense=21", recordId: 21 }],
+        },
+        { id: 2, role: "user", body: "b", chars: 1 },
+        { id: 3, role: "assistant", body: "c", chars: 1, source_refs: null, evidence_links: [] },
+        { id: 4, role: "user", body: "recent", chars: 6 },
+        { id: 5, role: "user", body: "recent", chars: 6 },
+      ],
+      [],
+      [compactionRow(1, 3)],
+    ]);
+    const result = await maybeCompactConversation({
+      conversationId: 4,
+      currentUserMessageId: 6,
+      viewerId: 1,
+      groupId: 7,
+      groupName: "Eaters",
+      members,
+    });
+    expect(result.compactedThisTurn).toBe(true);
+    const insertValues = values[4];
+    const refsJson = insertValues.find((value) => typeof value === "string" && value.includes("expense:21")) as string;
+    expect(refsJson).toBeTruthy();
+    expect(JSON.parse(refsJson)).toEqual(expect.arrayContaining([
+      { ref: "group:7", groupId: 7 },
+      { ref: "expense:21", groupId: 7 },
+    ]));
+  });
+
+  it("drops a stored summary whose dependency the viewer can no longer read", async () => {
+    installTransaction([
+      [],
+      [compactionRow(1, 5, {}, { source_refs: [{ ref: "message:9", groupId: 7 }] })],
+      [
+        { id: 6, role: "user", body: "a", chars: 1 },
+        { id: 7, role: "assistant", body: "b", chars: 1 },
+      ],
+    ]);
+    db.sql.mockResolvedValueOnce([]);
+    const result = await maybeCompactConversation({
+      conversationId: 4,
+      currentUserMessageId: 8,
+      viewerId: 1,
+      groupId: 7,
+      groupName: "Eaters",
+      members,
+    });
+    expect(result.compactedThisTurn).toBe(false);
+    expect(result.latest).toBeNull();
   });
 
   it("increments the version after an existing compaction", async () => {
@@ -291,6 +383,7 @@ describe("automatic compaction", () => {
       conversationId: 4,
       currentUserMessageId: 15,
       viewerId: 1,
+      groupId: 7,
       groupName: "Eaters",
       members,
     });
@@ -318,6 +411,7 @@ describe("automatic compaction", () => {
       conversationId: 4,
       currentUserMessageId: 5,
       viewerId: 1,
+      groupId: 7,
       groupName: "Eaters",
       members,
     });
@@ -344,6 +438,7 @@ describe("automatic compaction", () => {
       conversationId: 4,
       currentUserMessageId: 7,
       viewerId: 1,
+      groupId: 7,
       groupName: "Eaters",
       members,
     });
@@ -355,6 +450,21 @@ describe("automatic compaction", () => {
 });
 
 describe("latest compaction loading", () => {
+  it("never returns a legacy summary with NULL source refs", async () => {
+    db.sql.mockResolvedValueOnce([{
+      id: 1,
+      version: 1,
+      through_message_id: 3,
+      summary_json: { schemaVersion: 1, activeTopic: "general", lastCounterpartyUserId: null, openIntent: "", userNotes: [] },
+      source_refs: null,
+      summary_chars: 10,
+      source_message_count: 2,
+      source_chars: 20,
+      created_at: "2026-12-06T00:00:00Z",
+    }]);
+    await expect(loadLatestCompaction(4)).resolves.toBeNull();
+  });
+
   it("parses a stored summary", async () => {
     db.sql.mockResolvedValueOnce([compactionRow(4, 9, { activeTopic: "debt_explanation", lastCounterpartyUserId: 2 })]);
     const latest = await loadLatestCompaction(4);
