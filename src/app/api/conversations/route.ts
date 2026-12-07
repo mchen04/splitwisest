@@ -2,6 +2,8 @@ import { privateHandler, privateJson } from "@/app/api/_lib/private-json";
 import { readSession } from "@/app/api/_lib/read-session";
 import { NextRequest } from "next/server";
 import { sql } from "@/lib/db";
+import { draftSourceRefs, messageSourceRefs, WITHHELD_DEBT_BODY } from "@/lib/ai-expense-chat";
+import { sourceRefsBatchAccessible } from "@/lib/ai-answer-links";
 
 // Unified conversation list for the Messages master-detail view: every group
 // chat and DM the user can see, with last-message preview, timestamp, and
@@ -45,17 +47,23 @@ export const GET = privateHandler(async (req?: NextRequest) => {
     WHERE f.user_a = ${userId} OR f.user_b = ${userId}`,
     sql`
     SELECT g.id, g.name, c.id AS conversation_id,
-      lm.id AS last_id, lm.body AS last_body, lm.created_at AS last_at,
-      EXISTS (SELECT 1 FROM ai_chat_drafts d
-        WHERE d.conversation_id = c.id AND d.state = 'draft') AS has_draft
+      lm.id AS last_id, lm.role AS last_role, lm.body AS last_body, lm.created_at AS last_at,
+      lm.source_refs AS last_source_refs, lm.evidence_links AS last_evidence_links,
+      ad.draft_id, ad.draft_source_refs, ad.draft_group_id
     FROM groups g
     JOIN group_members gm ON gm.group_id = g.id AND gm.user_id = ${userId}
     LEFT JOIN ai_chat_conversations c ON c.group_id = g.id AND c.user_id = ${userId}
     LEFT JOIN LATERAL (
-      SELECT m.id, m.body, m.created_at FROM ai_chat_messages m
+      SELECT m.id, m.role, m.body, m.created_at, m.source_refs, m.evidence_links FROM ai_chat_messages m
       WHERE m.conversation_id = c.id
       ORDER BY m.id DESC LIMIT 1
     ) lm ON TRUE
+    LEFT JOIN LATERAL (
+      SELECT d.id AS draft_id, d.source_refs AS draft_source_refs, d.group_id AS draft_group_id
+      FROM ai_chat_drafts d
+      WHERE d.conversation_id = c.id AND d.state = 'draft'
+      ORDER BY d.id DESC LIMIT 1
+    ) ad ON TRUE
     WHERE g.ai_expense_chat_enabled
     ORDER BY lm.id DESC NULLS LAST, g.name`,
   ]);
@@ -85,14 +93,29 @@ export const GET = privateHandler(async (req?: NextRequest) => {
     })),
   ].sort((a, b) => b.lastId - a.lastId || a.name.localeCompare(b.name));
 
-  const aiChats = aiRows.map((g) => ({
-    groupId: Number(g.id),
-    groupName: g.name as string,
-    title: `AI Chat · ${g.name}`,
-    lastBody: (g.last_body as string | null) ?? null,
-    lastAt: (g.last_at as string | null) ?? null,
-    hasDraft: Boolean(g.has_draft),
-  }));
+  const lastSourceRefs = aiRows.map((g) => g.last_id == null
+    ? []
+    : messageSourceRefs(
+        { role: String(g.last_role), source_refs: g.last_source_refs, evidence_links: g.last_evidence_links },
+        Number(g.id)
+      ));
+  const draftDependencies = aiRows.map((g) => g.draft_id == null
+    ? null
+    : draftSourceRefs({ source_refs: g.draft_source_refs, group_id: g.draft_group_id }, Number(g.id)));
+  const allowed = await sourceRefsBatchAccessible([...lastSourceRefs, ...draftDependencies], user.id);
+  const aiChats = aiRows.map((g, index) => {
+    const groupId = Number(g.id);
+    const lastVisible = allowed[index];
+    const hasDraft = allowed[aiRows.length + index];
+    return {
+      groupId,
+      groupName: g.name as string,
+      title: `AI Chat · ${g.name}`,
+      lastBody: g.last_id == null ? null : lastVisible ? (g.last_body as string | null) ?? null : WITHHELD_DEBT_BODY,
+      lastAt: (g.last_at as string | null) ?? null,
+      hasDraft,
+    };
+  });
 
   return privateJson(req, { conversations, aiChats });
 });

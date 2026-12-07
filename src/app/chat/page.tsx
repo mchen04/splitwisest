@@ -9,6 +9,7 @@ import { AppShell } from "@/components/shell";
 import { Card, Chip, EmptyState, Avatar, Button, IconButton, Input, SectionLabel } from "@/components/ui";
 import { ChatPane } from "@/components/chat";
 import { AiExpenseChatPane } from "@/components/ai-expense-chat";
+import { parseChatQuery } from "@/components/deep-links";
 
 interface Conversation {
   kind: "group" | "dm";
@@ -74,6 +75,7 @@ function ChatPageInner() {
   const dmId = Number(params.get("dm"));
   const rawAiId = Number(params.get("ai"));
   const aiId = Number.isInteger(rawAiId) && rawAiId > 0 ? rawAiId : null;
+  const chatMessageId = parseChatQuery(new URLSearchParams(params.toString())).messageId;
   const aiChat = aiId === null ? null : aiChats?.find((chat) => chat.groupId === aiId) ?? null;
   const selectedKey =
     aiId !== null ? `ai:${aiId}` :
@@ -336,6 +338,7 @@ function ChatPageInner() {
               refreshKey={refreshKey}
               emptyHint="No messages yet — start the conversation."
               readScope={selected.kind === "group" ? `msg:group:${selected.id}` : `msg:dm:${selected.id}`}
+              focusMessageId={chatMessageId}
               fill
             />
           )}

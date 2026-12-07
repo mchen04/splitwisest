@@ -1164,6 +1164,51 @@ async function main() {
     ON ai_chat_drafts (conversation_id, id)`;
   await markMigration("20261205_ai_expense_chat");
   await sql`ALTER TABLE ai_chat_messages ADD COLUMN IF NOT EXISTS evidence_links JSONB`;
+  await sql`ALTER TABLE ai_chat_messages ADD COLUMN IF NOT EXISTS source_refs JSONB`;
+  await sql`ALTER TABLE ai_chat_messages ADD COLUMN IF NOT EXISTS evidence_refs JSONB`;
+  await sql`ALTER TABLE ai_chat_drafts ADD COLUMN IF NOT EXISTS source_refs JSONB`;
+  await sql`ALTER TABLE ai_chat_drafts ADD COLUMN IF NOT EXISTS replaced_draft_id BIGINT REFERENCES ai_chat_drafts(id) ON DELETE SET NULL`;
+  await sql`ALTER TABLE ai_chat_messages ADD COLUMN IF NOT EXISTS ledger_check JSONB`;
+  await sql`ALTER TABLE ai_chat_messages ADD COLUMN IF NOT EXISTS app_event JSONB`;
+  await sql`ALTER TABLE ai_chat_messages ADD COLUMN IF NOT EXISTS proposal_draft_id BIGINT`;
+  await sql`ALTER TABLE ai_chat_drafts ADD COLUMN IF NOT EXISTS proposal JSONB`;
+  await sql`ALTER TABLE ai_chat_messages ADD COLUMN IF NOT EXISTS client_request_id UUID`;
+  await sql`CREATE UNIQUE INDEX IF NOT EXISTS ai_chat_messages_client_request_idx
+    ON ai_chat_messages (conversation_id, client_request_id)
+    WHERE role = 'user' AND client_request_id IS NOT NULL`;
+  await sql`ALTER TABLE ai_chat_messages ADD COLUMN IF NOT EXISTS attempt_token UUID`;
+  await sql`ALTER TABLE ai_chat_messages ADD COLUMN IF NOT EXISTS claim_expires_at TIMESTAMPTZ`;
+  await sql`CREATE UNIQUE INDEX IF NOT EXISTS ai_chat_messages_attempt_reply_idx
+    ON ai_chat_messages (conversation_id, client_request_id)
+    WHERE role = 'assistant' AND client_request_id IS NOT NULL`;
+  await sql`ALTER TABLE ai_chat_drafts ADD COLUMN IF NOT EXISTS attempt_token UUID`;
+  await sql`ALTER TABLE ai_chat_drafts ADD COLUMN IF NOT EXISTS receipt_message_id BIGINT REFERENCES ai_chat_messages(id) ON DELETE SET NULL`;
+  await sql`
+    DO $$
+    BEGIN
+      IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint c
+        JOIN pg_class t ON t.oid = c.conrelid
+        WHERE t.relname = 'ai_chat_drafts' AND c.conname = 'ai_chat_drafts_state_check'
+          AND pg_get_constraintdef(c.oid) LIKE '%staged%'
+      ) THEN
+        ALTER TABLE ai_chat_drafts DROP CONSTRAINT IF EXISTS ai_chat_drafts_state_check;
+        ALTER TABLE ai_chat_drafts ADD CONSTRAINT ai_chat_drafts_state_check CHECK (state IN ('draft', 'staged', 'confirmed', 'cancelled', 'replaced'));
+      END IF;
+    END $$`;
+  await sql`
+    DO $$
+    BEGIN
+      IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint c
+        JOIN pg_class t ON t.oid = c.conrelid
+        WHERE t.relname = 'ai_chat_messages' AND c.conname = 'ai_chat_messages_status_check'
+          AND pg_get_constraintdef(c.oid) LIKE '%mismatch%'
+      ) THEN
+        ALTER TABLE ai_chat_messages DROP CONSTRAINT IF EXISTS ai_chat_messages_status_check;
+        ALTER TABLE ai_chat_messages ADD CONSTRAINT ai_chat_messages_status_check CHECK (status IN ('complete', 'error', 'mismatch'));
+      END IF;
+    END $$`;
   await sql`CREATE TABLE IF NOT EXISTS ai_chat_compactions (
     id BIGSERIAL PRIMARY KEY,
     conversation_id BIGINT NOT NULL REFERENCES ai_chat_conversations(id) ON DELETE CASCADE,
@@ -1178,7 +1223,9 @@ async function main() {
   )`;
   await sql`CREATE INDEX IF NOT EXISTS ai_chat_compactions_conv_latest_idx
     ON ai_chat_compactions (conversation_id, version DESC)`;
+  await sql`ALTER TABLE ai_chat_compactions ADD COLUMN IF NOT EXISTS source_refs JSONB`;
   await markMigration("20261205_ai_chat_compaction");
+  await markMigration("20261206_ai_chat_source_refs");
   await markMigration("20260929_group_balances");
   await markMigration("20260929_group_balances_parent_check");
   await markMigration("20260929_group_balances_immutable_allocations");

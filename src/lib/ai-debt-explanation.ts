@@ -9,17 +9,15 @@ export type AiActiveTopic = "expense_entry" | "debt_explanation" | "general";
 export type DebtDirection = "viewer_owes_counterparty" | "counterparty_owes_viewer" | "settled";
 
 export interface DebtEvidenceLink {
-  kind: "expense" | "repayment" | "adjustment" | "balances";
+  kind: "expense" | "payment" | "repayment" | "adjustment" | "balances" | "group" | "person" |
+    "message" | "recurring" | "unit" | "comment" | "receipt" | "activity" | "notification" | "nudge" |
+    "friend_request";
   label: string;
   href: string;
   recordId: number | null;
+  groupId?: number | null;
+  groupName?: string | null;
 }
-
-export type DebtQueryIntent =
-  | { kind: "none" }
-  | { kind: "cross_group_denied"; requestedGroupHint: string | null }
-  | { kind: "ambiguous_scope"; hint: string }
-  | { kind: "debt_query"; targetUserId: number | null; ambiguousMemberIds: number[]; fromShorthand: boolean };
 
 export interface DebtExpenseBreakdown {
   id: number;
@@ -48,6 +46,45 @@ export interface DebtAdjustmentBreakdown {
   counterpartyCents: number;
 }
 
+export interface ViewerExpenseContribution {
+  id: number;
+  title: string;
+  date: string;
+  paidCents: number;
+  shareCents: number;
+}
+
+export interface ViewerPaymentContribution {
+  id: number;
+  direction: "paid" | "received";
+  counterpartyId: number;
+  counterpartyName: string;
+  cents: number;
+  date: string;
+}
+
+export interface ViewerAdjustmentContribution {
+  id: number;
+  title: string;
+  cents: number;
+}
+
+export interface ViewerLedger {
+  paidCents: number;
+  shareCents: number;
+  paymentNetCents: number;
+  adjustmentNetCents: number;
+  explainedNetCents: number;
+  expenses: ViewerExpenseContribution[];
+  payments: ViewerPaymentContribution[];
+  adjustments: ViewerAdjustmentContribution[];
+}
+
+export interface DebtExplanationCoverage {
+  expensesListed: number;
+  expensesTotal: number;
+}
+
 export interface DebtExplanation {
   groupId: number;
   groupName: string;
@@ -64,12 +101,43 @@ export interface DebtExplanation {
   nettingDeltaCents: number;
   driftCents: number;
   incompleteAttribution: boolean;
+  partialCoverage: boolean;
+  coverage: DebtExplanationCoverage;
   attributionDisclosures: string[];
   roundingNote: string | null;
   expenses: DebtExpenseBreakdown[];
   repayments: DebtSettlementBreakdown[];
   adjustments: DebtAdjustmentBreakdown[];
+  viewerLedger: ViewerLedger;
   links: DebtEvidenceLink[];
+}
+
+export interface LedgerTraceCoverage {
+  groupsListed: number;
+  groupsTotal: number;
+  directPaymentsListed: number;
+  directPaymentsTotal: number;
+}
+
+export interface LedgerTrace {
+  viewerId: number;
+  counterpartyId: number;
+  counterpartyName: string;
+  groups: DebtExplanation[];
+  directPayments: {
+    id: number;
+    payerId: number;
+    payerName: string;
+    recipientId: number;
+    recipientName: string;
+    cents: number;
+    currency: string;
+    date: string;
+    note: string;
+  }[];
+  partialCoverage: boolean;
+  coverage: LedgerTraceCoverage;
+  disclosures: string[];
 }
 
 export interface MemberRef {
@@ -97,27 +165,11 @@ export function matchMemberIds(text: string, members: MemberRef[], viewerId: num
   return [...new Set(ids)];
 }
 
-const CROSS_GROUP_PATTERNS = [
-  /\b(all|any|every|other|another|different)\s+(of\s+my\s+)?groups?\b/i,
-  /\bacross\s+(all\s+)?groups?\b/i,
-  /\boutside\s+(of\s+)?(this|the|my)\s+group\b/i,
-  /\boutside\s+[A-Za-z]/i,
-  /\bin\s+another\s+group\b/i,
-];
-
 const DEBT_SIGNAL = /\b(owe|owes|owed)\b/i;
 const BALANCE_SIGNAL = /\b(balance|balances|settle|settled|settlement)\b/i;
 const QUESTION_SIGNAL = /\b(why|how|explain|tell|break|show|what|detail|breakdown|much)\b/i;
 const ENTRY_SIGNAL = /\b(paid|pay|split|add|record|log|expense|receipt|spent)\b/i;
 const MONEY_AMOUNT = /(?:[$€£¥₹]\s?\d|\b\d+\.\d{1,2}\b|\b\d+(?:[.,]\d{1,2})?\s?(?:dollars?|euros?|pounds?|yen|won|usd|eur|gbp|jpy|krw)\b)/i;
-const SHORTHAND_PATTERNS = [
-  /^why\b/i,
-  /^and\b/i,
-  /^what about\b/i,
-  /^break (that|this|it) down\b/i,
-  /^show me the (expenses|expense|charges)\b/i,
-  /^how much( now| then| total| again)?\??$/i,
-];
 
 function looksLikeExpenseReport(text: string): boolean {
   if (QUESTION_SIGNAL.test(text)) return false;
@@ -133,123 +185,6 @@ export function inferTopic(text: string): AiActiveTopic {
   if (hasDebtSignal(text) && !looksLikeExpenseReport(text)) return "debt_explanation";
   if (ENTRY_SIGNAL.test(text) || MONEY_AMOUNT.test(text)) return "expense_entry";
   return "general";
-}
-
-export function resolveDebtContext(args: {
-  userBodies: string[];
-  members: MemberRef[];
-  viewerId: number;
-  fallbackTopic: AiActiveTopic | null;
-  fallbackCounterpartyUserId: number | null;
-}): { lastTopic: AiActiveTopic | null; lastCounterpartyUserId: number | null } {
-  const lastTopic = args.userBodies.map((body) => inferTopic(body)).find((topic) => topic !== "general") ??
-    args.fallbackTopic;
-  for (const body of args.userBodies) {
-    const matched = matchMemberIds(body, args.members, args.viewerId);
-    if (matched.length === 1) return { lastTopic, lastCounterpartyUserId: matched[0] };
-    if (matched.length > 1) return { lastTopic, lastCounterpartyUserId: null };
-  }
-  const memberIds = new Set(args.members.map((member) => member.id));
-  const fallback = args.fallbackCounterpartyUserId;
-  return { lastTopic, lastCounterpartyUserId: fallback !== null && memberIds.has(fallback) ? fallback : null };
-}
-
-function isShorthand(text: string): boolean {
-  const trimmed = text.trim();
-  return SHORTHAND_PATTERNS.some((pattern) => pattern.test(trimmed));
-}
-
-const NON_GROUP_HINTS = new Set([
-  "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
-  "january", "february", "march", "april", "may", "june", "july", "august", "september",
-  "october", "november", "december",
-  "me", "you", "us", "them", "him", "her", "it", "this", "that", "these", "those",
-  "today", "yesterday", "tomorrow", "tonight", "the", "my", "our", "their", "his",
-  "money", "cash", "lunch", "dinner", "breakfast", "coffee", "rent", "taxi", "uber",
-]);
-
-const HINT_NAME = "[A-Z][\\w'&-]*(?:\\s+[A-Z][\\w'&-]*){0,2}";
-const GROUP_HINT_PATTERNS = [
-  new RegExp(`\\b(?:in|from)\\s+(${HINT_NAME})\\s+group\\b`),
-  new RegExp(`\\bgroup\\s+(${HINT_NAME})\\b`),
-  new RegExp(`\\b(${HINT_NAME})\\s+group\\b`),
-  new RegExp(`\\boutside\\s+(?:of\\s+)?(${HINT_NAME})\\b`),
-  new RegExp(`\\bin\\s+(${HINT_NAME})\\b`),
-];
-const FROM_HINT_PATTERN = new RegExp(`\\bfrom\\s+(${HINT_NAME})\\b`);
-
-function normalizedName(value: string): string {
-  return value
-    .toLowerCase()
-    .replace(/[’']s\b/g, "")
-    .replace(/[^a-z0-9\s&-]/g, "")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-function groupHint(text: string): string | null {
-  for (const pattern of GROUP_HINT_PATTERNS) {
-    const match = text.match(pattern);
-    if (match) return match[1].trim();
-  }
-  return null;
-}
-
-function fromHint(text: string): string | null {
-  const match = text.match(FROM_HINT_PATTERN);
-  return match ? match[1].trim() : null;
-}
-
-function isExcludedHint(hint: string, groupName: string, members: MemberRef[]): boolean {
-  const normalized = normalizedName(hint);
-  if (!normalized) return true;
-  if (NON_GROUP_HINTS.has(normalized)) return true;
-  if (normalized === normalizedName(groupName)) return true;
-  return members.some((member) =>
-    normalized === normalizedName(member.displayName) || normalized === normalizedName(member.username)
-  );
-}
-
-export function classifyDebtIntent(args: {
-  text: string;
-  viewerId: number;
-  groupName: string;
-  members: MemberRef[];
-  lastTopic: AiActiveTopic | null;
-  lastCounterpartyUserId: number | null;
-  hasReceiptImages: boolean;
-}): DebtQueryIntent {
-  const text = args.text.trim();
-  if (!text || args.hasReceiptImages) return { kind: "none" };
-  const hint = groupHint(text);
-  const mentionsOtherGroup = hint !== null && !isExcludedHint(hint, args.groupName, args.members);
-  const crossGroup = CROSS_GROUP_PATTERNS.some((pattern) => pattern.test(text)) || mentionsOtherGroup;
-  if (crossGroup && ((hasDebtSignal(text) && !looksLikeExpenseReport(text)) || /\bgroup/.test(text.toLowerCase()))) {
-    return { kind: "cross_group_denied", requestedGroupHint: hint };
-  }
-  const fromName = hint === null ? fromHint(text) : null;
-  if (
-    fromName !== null && !isExcludedHint(fromName, args.groupName, args.members) &&
-    !mentions(text.toLowerCase(), args.groupName) && hasDebtSignal(text) && !looksLikeExpenseReport(text)
-  ) {
-    return { kind: "ambiguous_scope", hint: fromName };
-  }
-  const shorthand = args.lastTopic === "debt_explanation" && isShorthand(text);
-  const debtSignal = hasDebtSignal(text);
-  if (!debtSignal && !shorthand) return { kind: "none" };
-  if (looksLikeExpenseReport(text)) return { kind: "none" };
-  const matched = matchMemberIds(text, args.members, args.viewerId);
-  if (matched.length > 1) {
-    return { kind: "debt_query", targetUserId: null, ambiguousMemberIds: matched, fromShorthand: false };
-  }
-  if (matched.length === 1) {
-    return { kind: "debt_query", targetUserId: matched[0], ambiguousMemberIds: [], fromShorthand: shorthand };
-  }
-  const memberIds = new Set(args.members.map((member) => member.id));
-  if (shorthand && args.lastCounterpartyUserId !== null && memberIds.has(args.lastCounterpartyUserId)) {
-    return { kind: "debt_query", targetUserId: args.lastCounterpartyUserId, ambiguousMemberIds: [], fromShorthand: true };
-  }
-  return { kind: "debt_query", targetUserId: null, ambiguousMemberIds: [], fromShorthand: shorthand };
 }
 
 export interface ConvertedShare {
@@ -315,11 +250,21 @@ function displayNameFor(balances: MemberBalance[], userId: number): string {
 
 export async function computeCanonicalDebtExplanation(args: {
   groupId: number;
-  groupName: string;
-  currency: string;
   viewerId: number;
   counterpartyId: number;
+  expenseLimit?: number;
 }): Promise<DebtExplanation> {
+  const groupRows = await sql`
+    SELECT g.id, g.name, g.currency
+    FROM groups g
+    WHERE g.id = ${args.groupId}
+      AND EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = g.id AND gm.user_id = ${args.viewerId})
+      AND EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = g.id AND gm.user_id = ${args.counterpartyId})`;
+  if (groupRows.length === 0) notFound("Group not found");
+  const group = groupRows[0];
+  const groupName = String(group.name);
+  const currency = String(group.currency);
+
   const balances = await groupBalances(args.groupId);
   const viewer = balances.find((balance) => balance.userId === args.viewerId);
   const counterparty = balances.find((balance) => balance.userId === args.counterpartyId);
@@ -338,25 +283,32 @@ export async function computeCanonicalDebtExplanation(args: {
     ? -canonicalTransferCents
     : direction === "counterparty_owes_viewer" ? canonicalTransferCents : 0;
 
-  const expenseRows = await sql`
-    SELECT e.id, e.title, e.amount_cents, e.converted_cents, e.currency,
-      to_char(e.expense_date, 'YYYY-MM-DD') AS expense_date, e.payer_id, e.split_method,
-      es.user_id, es.share_cents
+  const expenseLimit = args.expenseLimit ?? 2000;
+  const expenseIdRows = await sql`
+    SELECT e.id, COUNT(*) OVER () AS total_count
     FROM expenses e
-    JOIN expense_shares es ON es.expense_id = e.id
     WHERE e.group_id = ${args.groupId} AND e.unit_id IS NULL
       AND EXISTS (
         SELECT 1 FROM group_members gm WHERE gm.group_id = e.group_id AND gm.user_id = ${args.viewerId}
       )
-      AND (
-        (e.payer_id = ${args.viewerId} AND EXISTS (
-          SELECT 1 FROM expense_shares s WHERE s.expense_id = e.id AND s.user_id = ${args.counterpartyId}
-        ))
-        OR (e.payer_id = ${args.counterpartyId} AND EXISTS (
-          SELECT 1 FROM expense_shares s WHERE s.expense_id = e.id AND s.user_id = ${args.viewerId}
-        ))
-      )
-    ORDER BY e.expense_date, e.id, es.user_id`;
+      AND EXISTS (SELECT 1 FROM expense_shares es WHERE es.expense_id = e.id)
+    ORDER BY e.expense_date, e.id
+    LIMIT ${expenseLimit}`;
+  const expenseIds = expenseIdRows.map((row) => Number(row.id));
+  const expensesTotal = expenseIdRows.length > 0
+    ? Number(expenseIdRows[0].total_count ?? expenseIdRows.length)
+    : 0;
+  let expenseRows: ExpenseShareRow[] = [];
+  if (expenseIds.length > 0) {
+    expenseRows = await sql`
+      SELECT e.id, e.title, e.amount_cents, e.converted_cents, e.currency,
+        to_char(e.expense_date, 'YYYY-MM-DD') AS expense_date, e.payer_id, e.split_method,
+        es.user_id, es.share_cents
+      FROM expenses e
+      JOIN expense_shares es ON es.expense_id = e.id
+      WHERE e.id = ANY(${expenseIds})
+      ORDER BY e.expense_date, e.id, es.user_id` as ExpenseShareRow[];
+  }
   const grouped = new Map<number, {
     id: number;
     title: string;
@@ -384,8 +336,12 @@ export async function computeCanonicalDebtExplanation(args: {
     entry.shares.push({ userId: Number(raw.user_id), shareCents: Number(raw.share_cents) });
     grouped.set(id, entry);
   }
+
   const expenseBreakdown: DebtExpenseBreakdown[] = [];
+  const viewerExpenses: ViewerExpenseContribution[] = [];
   let bilateralExpenseNetCents = 0;
+  let viewerPaidCents = 0;
+  let viewerShareCents = 0;
   for (const entry of grouped.values()) {
     const converted = convertExpenseShares({
       amountCents: entry.amountCents,
@@ -395,10 +351,24 @@ export async function computeCanonicalDebtExplanation(args: {
     });
     const viewerShare = converted.get(args.viewerId)?.cents ?? 0;
     const counterpartyShare = converted.get(args.counterpartyId)?.cents ?? 0;
+    const viewerPaid = entry.payerId === args.viewerId ? entry.convertedCents : 0;
+    if (viewerPaid > 0 || viewerShare > 0) {
+      viewerExpenses.push({
+        id: entry.id,
+        title: entry.title,
+        date: entry.date,
+        paidCents: viewerPaid,
+        shareCents: viewerShare,
+      });
+      viewerPaidCents += viewerPaid;
+      viewerShareCents += viewerShare;
+    }
+    const bilateral = (entry.payerId === args.viewerId && counterpartyShare > 0) ||
+      (entry.payerId === args.counterpartyId && viewerShare > 0);
+    if (!bilateral) continue;
     const convertedRounded = [...converted.values()].some((share) => share.rounded);
     const equalSplitRounded = entry.splitMethod === "equal" && entry.shares.length > 1 &&
       new Set(entry.shares.map((share) => share.shareCents)).size > 1;
-    const rounded = convertedRounded || equalSplitRounded;
     expenseBreakdown.push({
       id: entry.id,
       title: entry.title,
@@ -407,36 +377,53 @@ export async function computeCanonicalDebtExplanation(args: {
       convertedCents: entry.convertedCents,
       viewerShareCents: viewerShare,
       counterpartyShareCents: counterpartyShare,
-      rounded,
+      rounded: convertedRounded || equalSplitRounded,
     });
     bilateralExpenseNetCents += entry.payerId === args.viewerId ? counterpartyShare : -viewerShare;
   }
 
   const settlementRows = await sql`
-    SELECT id, payer_id, recipient_id, converted_cents, to_char(settled_date, 'YYYY-MM-DD') AS settled_date
-    FROM settlements
-    WHERE group_id = ${args.groupId} AND unit_id IS NULL
+    SELECT s.id, s.payer_id, s.recipient_id, s.converted_cents, s.currency,
+      to_char(s.settled_date, 'YYYY-MM-DD') AS settled_date
+    FROM settlements s
+    WHERE s.group_id = ${args.groupId} AND s.unit_id IS NULL
       AND EXISTS (
-        SELECT 1 FROM group_members gm WHERE gm.group_id = settlements.group_id AND gm.user_id = ${args.viewerId}
+        SELECT 1 FROM group_members gm WHERE gm.group_id = s.group_id AND gm.user_id = ${args.viewerId}
       )
-      AND (
-        (payer_id = ${args.viewerId} AND recipient_id = ${args.counterpartyId})
-        OR (payer_id = ${args.counterpartyId} AND recipient_id = ${args.viewerId})
-      )
-    ORDER BY settled_date, id`;
+      AND (s.payer_id = ${args.viewerId} OR s.recipient_id = ${args.viewerId})
+    ORDER BY s.settled_date, s.id
+    LIMIT 1000`;
   const repayments: DebtSettlementBreakdown[] = [];
+  const viewerPayments: ViewerPaymentContribution[] = [];
   let settlementNetCents = 0;
+  let viewerPaymentNetCents = 0;
   for (const raw of settlementRows) {
     const payerId = Number(raw.payer_id);
+    const recipientId = Number(raw.recipient_id);
     const convertedCents = Number(raw.converted_cents);
-    repayments.push({
+    const isDirect = (payerId === args.viewerId && recipientId === args.counterpartyId) ||
+      (payerId === args.counterpartyId && recipientId === args.viewerId);
+    if (isDirect) {
+      repayments.push({
+        id: Number(raw.id),
+        payerId,
+        recipientId,
+        convertedCents,
+        date: raw.settled_date as string,
+      });
+      settlementNetCents += payerId === args.viewerId ? convertedCents : -convertedCents;
+    }
+    const counterpartyId = payerId === args.viewerId ? recipientId : payerId;
+    const directionValue = payerId === args.viewerId ? "paid" as const : "received" as const;
+    viewerPayments.push({
       id: Number(raw.id),
-      payerId,
-      recipientId: Number(raw.recipient_id),
-      convertedCents,
+      direction: directionValue,
+      counterpartyId,
+      counterpartyName: displayNameFor(balances, counterpartyId),
+      cents: convertedCents,
       date: raw.settled_date as string,
     });
-    settlementNetCents += payerId === args.viewerId ? convertedCents : -convertedCents;
+    viewerPaymentNetCents += payerId === args.viewerId ? convertedCents : -convertedCents;
   }
 
   const adjustmentRows = await sql`
@@ -460,6 +447,7 @@ export async function computeCanonicalDebtExplanation(args: {
     viewerCents: number;
     counterpartyCents: number;
   }>();
+  const viewerAdjustmentMap = new Map<number, { title: string; cents: number }>();
   for (const raw of adjustmentRows) {
     const id = Number(raw.id);
     const entry = adjustmentGroups.get(id) ?? {
@@ -477,6 +465,11 @@ export async function computeCanonicalDebtExplanation(args: {
     if (userId === args.viewerId) entry.viewerCents += raw.side === "owes" ? -cents : cents;
     if (userId === args.counterpartyId) entry.counterpartyCents += raw.side === "owes" ? -cents : cents;
     adjustmentGroups.set(id, entry);
+    if (userId === args.viewerId && cents !== 0) {
+      const existing = viewerAdjustmentMap.get(id) ?? { title: raw.title as string, cents: 0 };
+      existing.cents += raw.side === "owes" ? -cents : cents;
+      viewerAdjustmentMap.set(id, existing);
+    }
   }
   const adjustments: DebtAdjustmentBreakdown[] = [];
   for (const entry of adjustmentGroups.values()) {
@@ -501,16 +494,20 @@ export async function computeCanonicalDebtExplanation(args: {
   const multiPartyAdjustments = adjustments.filter((adjustment) => adjustment.kind === "multi_party");
   const otherMemberAdjustments = adjustments.filter((adjustment) => adjustment.kind === "other_member");
   const roundingExpenses = expenseBreakdown.filter((expense) => expense.rounded);
+  const viewerAdjustmentNetCents = [...viewerAdjustmentMap.values()]
+    .reduce((sum, adjustment) => sum + adjustment.cents, 0);
+  const expensesListed = grouped.size;
+  const partialCoverage = expensesListed < expensesTotal;
 
   const attributionDisclosures: string[] = [];
   if (nettingDeltaCents !== 0 || multiPartyAdjustments.length > 0 || otherMemberAdjustments.length > 0) {
     attributionDisclosures.push(
-      `Balances in ${args.groupName} are simplified across all members, so this total also reflects other members' expenses and repayments.`
+      `Balances in ${groupName} are simplified across all members, so this total also reflects other members' expenses and repayments.`
     );
   }
   if (driftCents !== 0) {
     attributionDisclosures.push(
-      `The ${args.groupName} ledger had a rounding drift of ${fmtMoney(Math.abs(driftCents), args.currency)} assigned to one member's balance.`
+      `The ${groupName} ledger had a rounding drift of ${fmtMoney(Math.abs(driftCents), currency)} assigned to one member's balance.`
     );
   }
   if (multiPartyAdjustments.length > 0) {
@@ -524,7 +521,12 @@ export async function computeCanonicalDebtExplanation(args: {
       "Shared expenses with remainders assign the leftover cents by largest remainder, so a share can differ by a cent from an unrounded split."
     );
   }
-  attributionDisclosures.push(`Only ${args.groupName}'s ledger is included; balances in other groups are never read.`);
+  if (partialCoverage) {
+    const missingExpenses = expensesTotal - expensesListed;
+    attributionDisclosures.push(
+      `This explanation lists ${expensesListed} of ${expensesTotal} expenses in ${groupName}; ${missingExpenses} ${missingExpenses === 1 ? "expense is" : "expenses are"} left out, so the explained net does not reconcile to the canonical balance.`
+    );
+  }
 
   const roundingNote = roundingExpenses.length > 0
     ? `Remainders were assigned on: ${roundingExpenses.map((expense) => expense.title).join(", ")}.`
@@ -567,8 +569,8 @@ export async function computeCanonicalDebtExplanation(args: {
 
   return {
     groupId: args.groupId,
-    groupName: args.groupName,
-    currency: args.currency,
+    groupName,
+    currency,
     viewerId: args.viewerId,
     counterpartyId: args.counterpartyId,
     counterpartyName: counterparty.displayName,
@@ -580,69 +582,139 @@ export async function computeCanonicalDebtExplanation(args: {
     directBilateralNetCents,
     nettingDeltaCents,
     driftCents,
-    incompleteAttribution: nettingDeltaCents !== 0 || driftCents !== 0 ||
+    incompleteAttribution: partialCoverage || nettingDeltaCents !== 0 || driftCents !== 0 ||
       multiPartyAdjustments.length > 0 || otherMemberAdjustments.length > 0,
+    partialCoverage,
+    coverage: { expensesListed, expensesTotal },
     attributionDisclosures,
     roundingNote,
     expenses: expenseBreakdown,
     repayments,
     adjustments,
+    viewerLedger: {
+      paidCents: viewerPaidCents,
+      shareCents: viewerShareCents,
+      paymentNetCents: viewerPaymentNetCents,
+      adjustmentNetCents: viewerAdjustmentNetCents,
+      explainedNetCents: viewerPaidCents - viewerShareCents + viewerPaymentNetCents + viewerAdjustmentNetCents,
+      expenses: viewerExpenses,
+      payments: viewerPayments,
+      adjustments: [...viewerAdjustmentMap.entries()].map(([id, entry]) => ({
+        id,
+        title: entry.title,
+        cents: entry.cents,
+      })),
+    },
     links,
   };
 }
 
-export function formatCanonicalDebtExplanation(explanation: DebtExplanation): string {
-  const money = (cents: number) => fmtMoney(cents, explanation.currency);
-  const names = new Map<number, string>([[explanation.viewerId, "you"], [explanation.counterpartyId, explanation.counterpartyName]]);
-  const nameFor = (userId: number) => names.get(userId) ?? displayNameFor([], userId);
-  const lines: string[] = [];
-  if (explanation.direction === "viewer_owes_counterparty") {
-    lines.push(`You owe ${explanation.counterpartyName} ${money(explanation.canonicalTransferCents)} in ${explanation.groupName}.`);
-  } else if (explanation.direction === "counterparty_owes_viewer") {
-    lines.push(`${explanation.counterpartyName} owes you ${money(explanation.canonicalTransferCents)} in ${explanation.groupName}.`);
+export async function computeCanonicalDebtTrace(args: {
+  viewerId: number;
+  counterpartyId: number;
+  groupId?: number | null;
+  groupLimit?: number;
+  directPaymentLimit?: number;
+  expenseLimit?: number;
+}): Promise<LedgerTrace> {
+  const groupLimit = args.groupLimit ?? 20;
+  const directPaymentLimit = args.directPaymentLimit ?? 50;
+  const people = await sql`
+    SELECT u.id, u.display_name
+    FROM users u
+    WHERE u.id = ${args.counterpartyId} AND u.deleted_at IS NULL AND u.id <> ${args.viewerId}
+      AND (
+        EXISTS (
+          SELECT 1 FROM group_members mine
+          JOIN group_members theirs ON theirs.group_id = mine.group_id AND theirs.user_id = u.id
+          WHERE mine.user_id = ${args.viewerId}
+        )
+        OR EXISTS (
+          SELECT 1 FROM friendships f
+          WHERE f.user_a = LEAST(${args.viewerId}, u.id) AND f.user_b = GREATEST(${args.viewerId}, u.id)
+        )
+      )`;
+  if (people.length === 0) notFound("Person not found");
+  const counterpartyName = String(people[0].display_name);
+
+  let groupRows: Record<string, unknown>[];
+  if (args.groupId !== null && args.groupId !== undefined) {
+    groupRows = await sql`
+      SELECT g.id, g.name, COUNT(*) OVER () AS total_count FROM groups g
+      WHERE g.id = ${args.groupId}
+        AND EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = g.id AND gm.user_id = ${args.viewerId})
+        AND EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = g.id AND gm.user_id = ${args.counterpartyId})`;
   } else {
-    lines.push(`You and ${explanation.counterpartyName} are settled up in ${explanation.groupName}.`);
+    groupRows = await sql`
+      SELECT g.id, g.name, COUNT(*) OVER () AS total_count FROM groups g
+      JOIN group_members mine ON mine.group_id = g.id AND mine.user_id = ${args.viewerId}
+      JOIN group_members theirs ON theirs.group_id = g.id AND theirs.user_id = ${args.counterpartyId}
+      ORDER BY g.name, g.id
+      LIMIT ${groupLimit}`;
   }
-  if (explanation.expenses.length > 0) {
-    lines.push("Direct expenses:");
-    for (const expense of explanation.expenses.slice(0, 8)) {
-      lines.push(
-        `- ${expense.title} (${expense.date}): ${nameFor(expense.payerId)} paid ${money(expense.convertedCents)}; your share ${money(expense.viewerShareCents)}, ${explanation.counterpartyName}'s share ${money(expense.counterpartyShareCents)}.`
-      );
-    }
-    if (explanation.expenses.length > 8) {
-      lines.push(`- ${explanation.expenses.length - 8} more direct expenses in the group ledger.`);
-    }
+  const groupsTotal = groupRows.length > 0
+    ? Number(groupRows[0].total_count ?? groupRows.length)
+    : 0;
+
+  const groups: DebtExplanation[] = [];
+  for (const row of groupRows) {
+    groups.push(await computeCanonicalDebtExplanation({
+      groupId: Number(row.id),
+      viewerId: args.viewerId,
+      counterpartyId: args.counterpartyId,
+      expenseLimit: args.expenseLimit,
+    }));
   }
-  if (explanation.repayments.length > 0) {
-    lines.push("Repayments:");
-    for (const repayment of explanation.repayments) {
-      lines.push(`- ${nameFor(repayment.payerId)} paid ${nameFor(repayment.recipientId)} ${money(repayment.convertedCents)} on ${repayment.date}.`);
-    }
+
+  const directRows = await sql`
+    SELECT s.id, s.payer_id, p.display_name AS payer_name, s.recipient_id, r.display_name AS recipient_name,
+      COUNT(*) OVER () AS total_count,
+      s.converted_cents, s.currency, to_char(s.settled_date, 'YYYY-MM-DD') AS settled_date, s.note
+    FROM settlements s
+    JOIN users p ON p.id = s.payer_id
+    JOIN users r ON r.id = s.recipient_id
+    WHERE s.group_id IS NULL
+      AND ((s.payer_id = ${args.viewerId} AND s.recipient_id = ${args.counterpartyId})
+        OR (s.payer_id = ${args.counterpartyId} AND s.recipient_id = ${args.viewerId}))
+    ORDER BY s.settled_date, s.id
+    LIMIT ${directPaymentLimit}`;
+  const groupsListed = groups.length;
+  const directPaymentsListed = directRows.length;
+  const directPaymentsTotal = directRows.length > 0
+    ? Number(directRows[0].total_count ?? directRows.length)
+    : 0;
+  const disclosures: string[] = [];
+  if (groupsListed < groupsTotal) {
+    const missingGroups = groupsTotal - groupsListed;
+    disclosures.push(
+      `Only ${groupsListed} of ${groupsTotal} shared groups are included; ${missingGroups} ${missingGroups === 1 ? "group is" : "groups are"} left out.`
+    );
   }
-  if (explanation.adjustments.length > 0) {
-    lines.push("Group adjustments:");
-    for (const adjustment of explanation.adjustments) {
-      if (adjustment.kind === "one_to_one" && adjustment.viewerCents !== 0) {
-        const amount = money(Math.abs(adjustment.viewerCents));
-        const direction = adjustment.viewerCents < 0
-          ? `you owed ${explanation.counterpartyName} ${amount}`
-          : `${explanation.counterpartyName} owed you ${amount}`;
-        lines.push(`- ${adjustment.title} (between you two): ${direction}.`);
-      } else if (adjustment.kind === "one_to_one") {
-        lines.push(`- ${adjustment.title} (between you two).`);
-      } else if (adjustment.kind === "other_member") {
-        lines.push(`- ${adjustment.title} (with another member).`);
-      } else {
-        lines.push(`- ${adjustment.title} (across the group).`);
-      }
-    }
+  if (directPaymentsListed < directPaymentsTotal) {
+    const missingPayments = directPaymentsTotal - directPaymentsListed;
+    disclosures.push(
+      `Only ${directPaymentsListed} of ${directPaymentsTotal} direct payments are shown; ${missingPayments} ${missingPayments === 1 ? "direct payment is" : "direct payments are"} left out.`
+    );
   }
-  if (explanation.roundingNote) lines.push(explanation.roundingNote);
-  const scopeNote = `Only ${explanation.groupName}'s ledger is included; balances in other groups are never read.`;
-  const disclosures = explanation.attributionDisclosures.includes(scopeNote)
-    ? explanation.attributionDisclosures
-    : [...explanation.attributionDisclosures, scopeNote];
-  lines.push(...disclosures);
-  return lines.join("\n");
+
+  return {
+    viewerId: args.viewerId,
+    counterpartyId: args.counterpartyId,
+    counterpartyName,
+    groups,
+    directPayments: directRows.map((row) => ({
+      id: Number(row.id),
+      payerId: Number(row.payer_id),
+      payerName: String(row.payer_name),
+      recipientId: Number(row.recipient_id),
+      recipientName: String(row.recipient_name),
+      cents: Number(row.converted_cents),
+      currency: String(row.currency),
+      date: String(row.settled_date),
+      note: String(row.note ?? ""),
+    })),
+    partialCoverage: disclosures.length > 0 || groups.some((group) => group.partialCoverage),
+    coverage: { groupsListed, groupsTotal, directPaymentsListed, directPaymentsTotal },
+    disclosures,
+  };
 }

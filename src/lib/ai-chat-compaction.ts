@@ -5,6 +5,13 @@ import {
   type AiActiveTopic,
   type MemberRef,
 } from "./ai-debt-explanation";
+import {
+  mergeSourceRefs,
+  parseSourceRefList,
+  sourceRefsAccessible,
+  type SourceRef,
+} from "./ai-answer-links";
+import { messageSourceRefs } from "./ai-expense-chat";
 
 export interface CompactionSummaryV1 {
   schemaVersion: 1;
@@ -19,6 +26,7 @@ export interface CompactionRecord {
   version: number;
   throughMessageId: number;
   summary: CompactionSummaryV1;
+  sourceRefs: SourceRef[];
   summaryChars: number;
   sourceMessageCount: number;
   sourceChars: number;
@@ -158,11 +166,15 @@ function mapCompaction(row: Record<string, unknown> | undefined): CompactionReco
   if (!row) return null;
   const summary = parseCompactionSummary(row.summary_json);
   if (!summary) return null;
+  if (row.source_refs === null) return null;
+  const sourceRefs = row.source_refs === undefined ? [] : parseSourceRefList(row.source_refs);
+  if (sourceRefs === null) return null;
   return {
     id: Number(row.id),
     version: Number(row.version),
     throughMessageId: Number(row.through_message_id),
     summary,
+    sourceRefs,
     summaryChars: Number(row.summary_chars),
     sourceMessageCount: Number(row.source_message_count),
     sourceChars: Number(row.source_chars),
@@ -172,7 +184,7 @@ function mapCompaction(row: Record<string, unknown> | undefined): CompactionReco
 
 export async function loadLatestCompaction(conversationId: number): Promise<CompactionRecord | null> {
   const rows = await sql`
-    SELECT id, version, through_message_id, summary_json, summary_chars,
+    SELECT id, version, through_message_id, summary_json, source_refs, summary_chars,
       source_message_count, source_chars, created_at
     FROM ai_chat_compactions
     WHERE conversation_id = ${conversationId}
@@ -181,10 +193,16 @@ export async function loadLatestCompaction(conversationId: number): Promise<Comp
   return mapCompaction(rows[0]);
 }
 
+async function visibleCompaction(record: CompactionRecord | null, viewerId: number): Promise<CompactionRecord | null> {
+  if (!record) return null;
+  return (await sourceRefsAccessible(record.sourceRefs, viewerId)) ? record : null;
+}
+
 export async function maybeCompactConversation(args: {
   conversationId: number;
   currentUserMessageId: number;
   viewerId: number;
+  groupId: number;
   groupName: string;
   members: MemberRef[];
 }): Promise<CompactionResult> {
@@ -193,14 +211,14 @@ export async function maybeCompactConversation(args: {
   const [, compactionRows, messageRows] = await sql.transaction((tx) => [
     tx`SELECT pg_advisory_xact_lock(${COMPACTION_LOCK_KEY}::int, ${args.conversationId}::int)`,
     tx`
-    SELECT id, version, through_message_id, summary_json, summary_chars,
+    SELECT id, version, through_message_id, summary_json, source_refs, summary_chars,
       source_message_count, source_chars, created_at
     FROM ai_chat_compactions
     WHERE conversation_id = ${args.conversationId}
     ORDER BY version DESC
     LIMIT 1`,
     tx`
-    SELECT id, role, body, length(body) AS chars
+    SELECT id, role, body, source_refs, COALESCE(evidence_links, '[]'::jsonb) AS evidence_links, length(body) AS chars
     FROM ai_chat_messages
     WHERE conversation_id = ${args.conversationId}
       AND status = 'complete'
@@ -208,20 +226,30 @@ export async function maybeCompactConversation(args: {
       AND id > COALESCE((
         SELECT through_message_id FROM ai_chat_compactions
         WHERE conversation_id = ${args.conversationId}
+          AND source_refs IS NOT NULL
         ORDER BY version DESC
         LIMIT 1
       ), 0)
     ORDER BY id`,
   ]);
   const latest = mapCompaction(compactionRows[0] as Record<string, unknown> | undefined);
-  const uncompacted = messageRows as { id: number | string; role: string; body: string; chars: number | string }[];
+  const latestVersionAny = compactionRows[0] ? Number(compactionRows[0].version) : 0;
+  const visibleLatest = await visibleCompaction(latest, args.viewerId);
+  const uncompacted = messageRows as {
+    id: number | string;
+    role: string;
+    body: string;
+    source_refs?: unknown;
+    evidence_links?: unknown;
+    chars: number | string;
+  }[];
   if (uncompacted.length <= config.recentWindow) {
-    return { latest, compactedThisTurn: false, overheadMs: Date.now() - startedAt };
+    return { latest: visibleLatest, compactedThisTurn: false, overheadMs: Date.now() - startedAt };
   }
   const older = uncompacted.slice(0, uncompacted.length - config.recentWindow);
   const olderChars = older.reduce((sum, message) => sum + Number(message.chars), 0);
   if (!(olderChars >= config.triggerChars || older.length >= config.minMessages)) {
-    return { latest, compactedThisTurn: false, overheadMs: Date.now() - startedAt };
+    return { latest: visibleLatest, compactedThisTurn: false, overheadMs: Date.now() - startedAt };
   }
   const summary = buildCompactionSummary({
     previous: latest?.summary ?? null,
@@ -230,34 +258,45 @@ export async function maybeCompactConversation(args: {
     viewerId: args.viewerId,
   });
   const summaryJson = JSON.stringify(summary);
+  const messageRefs: SourceRef[][] = [];
+  for (const message of older) {
+    if (message.role !== "assistant") continue;
+    const parsed = messageSourceRefs(
+      { role: message.role, source_refs: message.source_refs, evidence_links: message.evidence_links },
+      args.groupId
+    );
+    if (parsed !== null) messageRefs.push(parsed);
+  }
+  const summaryRefs = mergeSourceRefs(visibleLatest?.sourceRefs ?? [], ...messageRefs);
+  const summaryRefsJson = JSON.stringify(summaryRefs);
   const throughMessageId = Number(older[older.length - 1].id);
-  const latestVersion = latest?.version ?? 0;
   const [, insertRows] = await sql.transaction((tx) => [
     tx`SELECT pg_advisory_xact_lock(${COMPACTION_LOCK_KEY}::int, ${args.conversationId}::int)`,
     tx`
-      WITH cur AS (
-        SELECT version, through_message_id FROM ai_chat_compactions
-        WHERE conversation_id = ${args.conversationId}
-        ORDER BY version DESC
-        LIMIT 1
-      )
       INSERT INTO ai_chat_compactions
-        (conversation_id, version, through_message_id, summary_json, summary_chars, source_message_count, source_chars)
-      SELECT ${args.conversationId}, COALESCE((SELECT version FROM cur), 0) + 1, ${throughMessageId},
-        ${summaryJson}::jsonb, ${summaryJson.length}, ${older.length}, ${olderChars}
-      WHERE COALESCE((SELECT version FROM cur), 0) = ${latestVersion}
-        AND ${throughMessageId} > COALESCE((SELECT through_message_id FROM cur), 0)
+        (conversation_id, version, through_message_id, summary_json, source_refs, summary_chars, source_message_count, source_chars)
+      SELECT ${args.conversationId}, COALESCE((SELECT max(version) FROM ai_chat_compactions
+          WHERE conversation_id = ${args.conversationId}), 0) + 1, ${throughMessageId},
+        ${summaryJson}::jsonb, ${summaryRefsJson}::jsonb, ${summaryJson.length}, ${older.length}, ${olderChars}
+      WHERE COALESCE((SELECT max(version) FROM ai_chat_compactions
+          WHERE conversation_id = ${args.conversationId}), 0) = ${latestVersionAny}
+        AND ${throughMessageId} > COALESCE((SELECT max(through_message_id) FROM ai_chat_compactions
+          WHERE conversation_id = ${args.conversationId} AND source_refs IS NOT NULL), 0)
       ON CONFLICT (conversation_id, version) DO NOTHING
-      RETURNING id, version, through_message_id, summary_json, summary_chars,
+      RETURNING id, version, through_message_id, summary_json, source_refs, summary_chars,
         source_message_count, source_chars, created_at`,
   ]);
   const inserted = (insertRows ?? []) as Record<string, unknown>[];
   if (inserted.length === 0) {
     const refreshed = await loadLatestCompaction(args.conversationId);
-    return { latest: refreshed ?? latest, compactedThisTurn: false, overheadMs: Date.now() - startedAt };
+    return {
+      latest: await visibleCompaction(refreshed ?? latest, args.viewerId),
+      compactedThisTurn: false,
+      overheadMs: Date.now() - startedAt,
+    };
   }
   return {
-    latest: mapCompaction(inserted[0]),
+    latest: await visibleCompaction(mapCompaction(inserted[0]), args.viewerId),
     compactedThisTurn: true,
     overheadMs: Date.now() - startedAt,
   };

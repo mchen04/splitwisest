@@ -33,7 +33,8 @@ export const GET = privateHandler(async (req: NextRequest, { params }: Ctx) => {
   }
   const { rows: [rows, shares, items, attachments] } = await readSession((userId) => [
     sql`
-      SELECT e.*, to_char(e.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS updated_at_token,
+      SELECT e.*, to_char(e.expense_date, 'YYYY-MM-DD') AS expense_date_text,
+        to_char(e.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS updated_at_token,
         gu.name AS unit_name,
         EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = e.group_id AND gm.user_id = ${userId}) AS is_member
       FROM expenses e
@@ -57,7 +58,7 @@ export const GET = privateHandler(async (req: NextRequest, { params }: Ctx) => {
       convertedCents: Number(e.converted_cents),
       unitId: e.unit_id === null ? null : Number(e.unit_id),
       unitName: e.unit_name ?? null,
-      date: e.expense_date,
+      date: e.expense_date_text,
       payerId: Number(e.payer_id),
       categoryId: e.category_id ? Number(e.category_id) : null,
       notes: e.notes,

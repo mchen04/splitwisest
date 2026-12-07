@@ -2,8 +2,6 @@ import { CURRENCIES, currencyStep, validateCurrencyAmount } from "./currencies";
 import { invalidInput } from "./errors";
 import { computeItemizedShares, computeShares, fmtMoney, splitEqual, type SplitMethod } from "./money";
 
-export type AiDraftAction = "clarify" | "propose_draft" | "cancel_draft" | "chat";
-
 export interface AiDraftParticipant {
   userId: number;
   value?: number;
@@ -328,50 +326,6 @@ export function buildDraftPreview(draft: AiDraftInput): AiDraftPreview {
     computedShares: [...shares.entries()].map(([userId, shareCents]) => ({ userId, shareCents })),
     roundingSummary: computeRoundingSummary(draft),
   };
-}
-
-export interface ParsedModelOutput {
-  reply: string;
-  action: AiDraftAction;
-  questions: string[];
-  draft: unknown | null;
-}
-
-const FALLBACK_REPLY = "I could not read that as an expense yet. Could you restate the amount, who paid, and who shares it?";
-
-export function parseModelOutput(raw: string): ParsedModelOutput {
-  const text = (raw ?? "").trim();
-  const unfenced = text.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "").trim();
-  const start = unfenced.indexOf("{");
-  const end = unfenced.lastIndexOf("}");
-  if (start === -1 || end <= start) {
-    return { reply: (text || FALLBACK_REPLY).slice(0, 4000), action: "chat", questions: [], draft: null };
-  }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(unfenced.slice(start, end + 1));
-  } catch {
-    return { reply: (text || FALLBACK_REPLY).slice(0, 4000), action: "chat", questions: [], draft: null };
-  }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    return { reply: FALLBACK_REPLY, action: "chat", questions: [], draft: null };
-  }
-  const source = parsed as Record<string, unknown>;
-  const action = typeof source.action === "string" && ["clarify", "propose_draft", "cancel_draft", "chat"].includes(source.action)
-    ? (source.action as AiDraftAction)
-    : "chat";
-  const reply = typeof source.reply === "string" && source.reply.trim() ? source.reply.trim().slice(0, 4000) : FALLBACK_REPLY;
-  const questions = Array.isArray(source.questions)
-    ? source.questions
-        .filter((question): question is string => typeof question === "string" && question.trim().length > 0)
-        .slice(0, 5)
-        .map((question) => question.trim().slice(0, 300))
-    : [];
-  return { reply, action, questions, draft: source.draft ?? null };
-}
-
-export function clarificationReply(reason: string): string {
-  return `I need to confirm the exact numbers before this can be recorded: ${reason}. Could you recheck the total, who paid, and who shares it?`;
 }
 
 function canonicalize(value: unknown): unknown {

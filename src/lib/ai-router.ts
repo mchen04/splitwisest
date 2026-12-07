@@ -1,5 +1,4 @@
 import { DomainError } from "./errors";
-import type { RouterMessage } from "./ai-expense-prompt";
 
 export const ROUTER_DEFAULT_URL = "https://michael-router.vercel.app";
 export const ROUTER_MODEL = "automatic";
@@ -12,9 +11,42 @@ export interface RouterMeta {
   status: number;
 }
 
+export type RouterContentPart =
+  | { type: "text"; text: string }
+  | { type: "image_url"; image_url: { url: string } };
+
+export interface RouterToolCall {
+  id: string;
+  type: "function";
+  function: { name: string; arguments: string };
+}
+
+export type RouterMessage =
+  | { role: "system"; content: string }
+  | { role: "user"; content: string | RouterContentPart[] }
+  | { role: "assistant"; content: string; tool_calls?: RouterToolCall[] }
+  | { role: "tool"; tool_call_id: string; content: string };
+
+export interface RouterToolDefinition {
+  type: "function";
+  function: {
+    name: string;
+    description: string;
+    parameters: Record<string, unknown>;
+  };
+}
+
+export type RouterToolChoice =
+  | "auto"
+  | "none"
+  | { type: "function"; function: { name: string } };
+
 export interface RouterSuccess {
   content: string;
+  toolCalls: RouterToolCall[];
+  finishReason: string | null;
   meta: RouterMeta;
+  message: { role: "assistant"; content: string; tool_calls?: RouterToolCall[] };
 }
 
 export class RouterError extends DomainError {
@@ -66,6 +98,39 @@ export function extractAssistantText(payload: unknown): string {
   return "";
 }
 
+export function extractToolCalls(payload: unknown): RouterToolCall[] {
+  if (!payload || typeof payload !== "object") return [];
+  const choices = (payload as { choices?: unknown }).choices;
+  if (!Array.isArray(choices) || choices.length === 0) return [];
+  const message = (choices[0] as { message?: unknown } | null)?.message;
+  if (!message || typeof message !== "object") return [];
+  const rawCalls = (message as { tool_calls?: unknown }).tool_calls;
+  if (!Array.isArray(rawCalls)) return [];
+  const calls: RouterToolCall[] = [];
+  for (const raw of rawCalls) {
+    if (!raw || typeof raw !== "object") continue;
+    const candidate = raw as Record<string, unknown>;
+    const fn = candidate.function;
+    if (!fn || typeof fn !== "object") continue;
+    const name = (fn as Record<string, unknown>).name;
+    const args = (fn as Record<string, unknown>).arguments;
+    const id = candidate.id;
+    if (typeof name !== "string" || !name.trim()) continue;
+    if (typeof args !== "string") continue;
+    if (typeof id !== "string" || !id) continue;
+    calls.push({ id, type: "function", function: { name, arguments: args } });
+  }
+  return calls;
+}
+
+export function extractFinishReason(payload: unknown): string | null {
+  if (!payload || typeof payload !== "object") return null;
+  const choices = (payload as { choices?: unknown }).choices;
+  if (!Array.isArray(choices) || choices.length === 0) return null;
+  const reason = (choices[0] as { finish_reason?: unknown } | null)?.finish_reason;
+  return typeof reason === "string" ? reason : null;
+}
+
 function timeoutFor(): number {
   const configured = Number(process.env.MROUTER_TIMEOUT_MS || ROUTER_DEFAULT_TIMEOUT_MS);
   return Number.isFinite(configured) && configured > 0 ? configured : ROUTER_DEFAULT_TIMEOUT_MS;
@@ -73,6 +138,9 @@ function timeoutFor(): number {
 
 export async function callRouter(args: {
   messages: RouterMessage[];
+  tools?: RouterToolDefinition[];
+  toolChoice?: RouterToolChoice;
+  parallelToolCalls?: boolean;
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
 }): Promise<RouterSuccess> {
@@ -81,6 +149,10 @@ export async function callRouter(args: {
   const base = (process.env.MROUTER_URL || ROUTER_DEFAULT_URL).replace(/\/+$/, "");
   const doFetch = args.fetchImpl ?? fetch;
   const timeoutMs = args.timeoutMs ?? timeoutFor();
+  const body: Record<string, unknown> = { model: ROUTER_MODEL, messages: args.messages };
+  if (args.tools && args.tools.length > 0) body.tools = args.tools;
+  if (args.toolChoice !== undefined) body.tool_choice = args.toolChoice;
+  if (args.parallelToolCalls !== undefined) body.parallel_tool_calls = args.parallelToolCalls;
   let response: Response;
   try {
     response = await doFetch(`${base}/v1/chat/completions`, {
@@ -89,7 +161,7 @@ export async function callRouter(args: {
         Authorization: `Bearer ${password}`,
         "Content-Type": "application/json",
       },
-      body: JSON.stringify({ model: ROUTER_MODEL, messages: args.messages }),
+      body: JSON.stringify(body),
       signal: AbortSignal.timeout(timeoutMs),
     });
   } catch {
@@ -106,8 +178,15 @@ export async function callRouter(args: {
     throw new RouterError("The AI service returned an unreadable reply, so nothing was recorded. Please try again.", 502);
   }
   const content = extractAssistantText(payload);
-  if (!content) {
+  const toolCalls = extractToolCalls(payload);
+  if (!content && toolCalls.length === 0) {
     throw new RouterError("The AI service returned an empty reply, so nothing was recorded. Please try again.", 502);
   }
-  return { content, meta };
+  return {
+    content,
+    toolCalls,
+    finishReason: extractFinishReason(payload),
+    meta,
+    message: { role: "assistant", content, ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}) },
+  };
 }

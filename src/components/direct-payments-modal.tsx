@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { HandCoins, Pencil, Trash2 } from "lucide-react";
 import { api, ApiClientError, fmtMoney, fmtDate, useApiData } from "@/lib/client";
 import { Modal, Button, IconButton, LoadError, RowMeta, confirmAction, toast } from "./ui";
@@ -30,11 +30,13 @@ interface DirectSettlement {
 export function DirectPaymentsModal({
   friend,
   meId,
+  focusPaymentId = null,
   onClose,
   onChanged,
 }: {
   friend: { id: number; displayName: string } | null;
   meId: number;
+  focusPaymentId?: number | null;
   onClose: () => void;
   onChanged: () => void;
 }) {
@@ -47,6 +49,16 @@ export function DirectPaymentsModal({
   );
   // A failed first load is not an empty history: it says so and offers Try again.
   const list = data?.settlements ?? null;
+  const [focusMissing, setFocusMissing] = useState(false);
+
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setFocusMissing(false);
+    if (focusPaymentId === null || list === null) return;
+    const target = document.getElementById(`direct-payment-${focusPaymentId}`);
+    if (target) target.scrollIntoView({ block: "center" });
+    else setFocusMissing(true);
+  }, [focusPaymentId, list]);
 
   if (!friend) return null;
   const selectedFriend = friend;
@@ -83,6 +95,11 @@ export function DirectPaymentsModal({
           Payments recorded between the two of you, in groups and directly.
         </p>
         {error && <p role="alert" className="mb-3 rounded-lg bg-danger-soft px-3 py-2 text-body text-danger">{error}</p>}
+        {focusMissing && (
+          <p role="status" className="mb-3 rounded-lg bg-subtle px-3 py-2 text-body text-ink-faint">
+            That payment is not available.
+          </p>
+        )}
         {list === null ? (
           loadError ? (
             <LoadError what="payment history" message={loadError} onRetry={reload} />
@@ -101,7 +118,12 @@ export function DirectPaymentsModal({
             {list.map((s) => {
               const updating = edited?.id === s.id && edited.list === data?.settlements;
               return (
-              <li key={s.id} aria-busy={updating} className="flex items-center gap-2 py-2">
+              <li
+                key={s.id}
+                id={`direct-payment-${s.id}`}
+                aria-busy={updating}
+                className={`flex items-center gap-2 rounded-lg py-2 ${focusPaymentId === s.id ? "bg-accent-soft ring-2 ring-accent" : ""}`}
+              >
                 <HandCoins className="h-4 w-4 shrink-0 text-owed" />
                 <span className="min-w-0 flex-1">
                   <span className="block text-body">

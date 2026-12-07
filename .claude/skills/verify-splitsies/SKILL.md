@@ -43,6 +43,24 @@ This read-only check verifies the recorded process, expected `/api/version`, ded
 It rejects a different app build or a missing schema. Run it whenever a browser result looks wrong.
 Drive also proves the app and SQL target match using a temporary session that it deletes.
 
+## Ledger breakdown
+
+Every assistant answer that used ledger tools renders a breakdown under the reply.
+It is built from typed evidence subjects returned by `executeTool` in `src/lib/ai-evidence.ts`, not from the answer's wording.
+The panel describes ledger state as it stands now; it never labels the prose checked or correct.
+Prose figures that equal no value in the ledger records read for the answer are listed separately as `Not found in the ledger records read for this answer`.
+
+The panel exposes replay hooks on both phone and desktop widths:
+
+- the container has `data-testid="ledger-breakdown"`;
+- each subject has `data-subject="<kind>:<id>"` where kind is `record`, `balance` or `aggregate`;
+- record subjects also have `data-payer-id`, `data-amount-cents` and `data-currency`;
+- each record share has `data-share-person-id` and `data-share-cents`;
+- contributing-record links are ordinary anchors such as `/people/1014?payment=566`.
+
+Selectors must read visible text at 390px without horizontal scrolling.
+The existing Sources list is separate and unchanged.
+
 ## Drive
 
 ```sh

@@ -49,6 +49,7 @@ export function ChatPane({
   emptyHint,
   readScope,
   fill,
+  focusMessageId = null,
 }: {
   endpoint: string; // e.g. /api/groups/1/messages
   meId: number;
@@ -56,6 +57,7 @@ export function ChatPane({
   emptyHint: string;
   readScope?: string; // e.g. msg:group:1 — marks the conversation read on view
   fill?: boolean; // fill the parent's height instead of the fixed mobile height
+  focusMessageId?: number | null;
 }) {
   const { data: initialData, error: initialError, reload: reloadInitial } = useApiData<{ messages: Message[]; hasMore?: boolean }>(
     endpoint, 0, { sync: false }
@@ -69,6 +71,8 @@ export function ChatPane({
   const [searchError, setSearchError] = useState<string | null>(null);
   const [hasMoreOlder, setHasMoreOlder] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
+  const [highlightMessageId, setHighlightMessageId] = useState<number | null>(null);
+  const [focusMissing, setFocusMissing] = useState(false);
   const scroller = useRef<HTMLDivElement>(null);
   const lastId = useRef(0);
   const inflight = useRef<Promise<void> | null>(null);
@@ -77,6 +81,8 @@ export function ChatPane({
   // text again, look for it after the newest message seen then, so a retry never
   // posts it twice.
   const unconfirmed = useRef<{ endpoint: string; body: string; afterId: number } | null>(null);
+  const focusLoading = useRef(false);
+  const focusedMessage = useRef<number | null>(null);
 
   useLayoutEffect(() => {
     // Reset on a conversation change. A persistent result replaces the old
@@ -148,6 +154,39 @@ export function ChatPane({
     scroller.current?.scrollTo({ top: scroller.current.scrollHeight });
   }, [newestMessageId]);
 
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setFocusMissing(false);
+    setHighlightMessageId(null);
+    focusedMessage.current = null;
+  }, [focusMessageId, endpoint]);
+
+  useEffect(() => {
+    if (focusMessageId === null || messages === null) return;
+    if (messages.some((message) => message.id === focusMessageId)) {
+      if (focusedMessage.current === focusMessageId) return;
+      focusedMessage.current = focusMessageId;
+      setFocusMissing(false);
+      setHighlightMessageId(focusMessageId);
+      const frame = requestAnimationFrame(() => {
+        document.getElementById(`chat-message-${focusMessageId}`)?.scrollIntoView({ block: "center" });
+      });
+      const timer = setTimeout(() => setHighlightMessageId(null), 4000);
+      return () => {
+        cancelAnimationFrame(frame);
+        clearTimeout(timer);
+      };
+    }
+    if (hasMoreOlder && !loadingOlder && !focusLoading.current) {
+      focusLoading.current = true;
+      void loadEarlier().finally(() => { focusLoading.current = false; });
+      return;
+    }
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    if (!hasMoreOlder && !loadingOlder) setFocusMissing(true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focusMessageId, messages, hasMoreOlder, loadingOlder]);
+
   const searchTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   function runSearch(q: string) {
@@ -218,6 +257,11 @@ export function ChatPane({
         </div>
       </div>
       <div ref={scroller} className="min-h-0 flex-1 space-y-2.5 overflow-y-auto px-3 py-3 sm:px-4">
+        {focusMissing && (
+          <p role="status" className="rounded-lg bg-subtle px-3 py-2 text-body text-ink-faint">
+            That message is not available.
+          </p>
+        )}
         {hasMoreOlder && !searching && messages && messages.length > 0 && (
           <div className="text-center">
             <button
@@ -249,7 +293,7 @@ export function ChatPane({
             const mine = m.senderId === meId;
             const showTimestamp = startsMessageBurst(m.createdAt, messages[index - 1]?.createdAt);
             return (
-              <div key={m.id} className={showTimestamp ? "space-y-3" : ""}>
+              <div key={m.id} id={`chat-message-${m.id}`} className={showTimestamp ? "space-y-3" : ""}>
                 {showTimestamp && <p className="text-center text-meta text-ink-faint">{fmtTime(m.createdAt)}</p>}
                 <div className={`flex items-end gap-2 ${mine ? "flex-row-reverse" : ""}`}>
                   {!mine && <Avatar name={m.senderName} size="sm" />}
@@ -257,7 +301,7 @@ export function ChatPane({
                     <div
                       className={`inline-block rounded-2xl px-3.5 py-2 text-left text-row ${
                         mine ? "rounded-br-md bg-accent text-on-accent" : "rounded-bl-md bg-subtle text-ink"
-                      }`}
+                      } ${highlightMessageId === m.id ? "ring-2 ring-accent" : ""}`}
                     >
                       <MessageBody text={m.body} mine={mine} />
                     </div>

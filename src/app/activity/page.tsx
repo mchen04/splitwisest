@@ -1,12 +1,14 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { Suspense, useEffect, useRef, useState } from "react";
 import Link from "next/link";
+import { useSearchParams } from "next/navigation";
 import { ScrollText } from "lucide-react";
 import { fmtTime, markRead, useApiData, useSync } from "@/lib/client";
 import { AppShell } from "@/components/shell";
 import { Card, EmptyState, Button, LoadError, SectionLabel } from "@/components/ui";
 import { ActivitySummary } from "@/components/activity-summary";
+import { TARGET_ROW_CLASS, positiveRecordId, rowMatchesId } from "@/components/ai-chat/record-targets";
 
 // Calendar-day bucket for the feed, so events scan by day instead of as one wall.
 function dayLabel(iso: string): string {
@@ -39,7 +41,14 @@ interface Activity {
 }
 
 export default function ActivityPage() {
+  return <Suspense><ActivityFeed /></Suspense>;
+}
+
+function ActivityFeed() {
   const [limit, setLimit] = useState(50);
+  const params = useSearchParams();
+  const targetActivityId = positiveRecordId(params.get("activity"));
+  const focusedActivity = useRef<number | null>(null);
   const { data, error, reload } = useApiData<{ activity: Activity[]; hasMore: boolean }>(
     `/api/activity?limit=${limit}`, 0, { sync: false }
   );
@@ -53,6 +62,14 @@ export default function ActivityPage() {
   useSync((c, prev) => {
     if (c.activityCursor !== prev.activityCursor) reload();
   });
+  useEffect(() => {
+    if (targetActivityId === null || !activity || focusedActivity.current === targetActivityId) return;
+    const element = document.getElementById(`activity-${targetActivityId}`);
+    if (!element) return;
+    focusedActivity.current = targetActivityId;
+    element.scrollIntoView({ block: "center" });
+    element.focus({ preventScroll: true });
+  }, [targetActivityId, activity]);
 
   return (
     <AppShell title="Activity">
@@ -68,8 +85,14 @@ export default function ActivityPage() {
             <ul>
               {activity.map((a, i) => {
                 const showDay = i === 0 || dayLabel(a.createdAt) !== dayLabel(activity[i - 1].createdAt);
+                const target = rowMatchesId(a, targetActivityId);
                 return (
-                  <li key={a.id} className="border-b border-line last:border-0">
+                  <li
+                    key={a.id}
+                    id={`activity-${a.id}`}
+                    tabIndex={target ? -1 : undefined}
+                    className={`border-b border-line focus-visible:outline-none last:border-0 ${target ? TARGET_ROW_CLASS : ""}`}
+                  >
                     {showDay && (
                       <SectionLabel className="border-b border-line bg-subtle px-4 py-1">{dayLabel(a.createdAt)}</SectionLabel>
                     )}

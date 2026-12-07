@@ -1,9 +1,9 @@
 "use client";
 
-import { useState } from "react";
+import { Suspense, useEffect, useRef, useState } from "react";
 import dynamic from "next/dynamic";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 import { Copy, MessageSquare, UserPlus, UserMinus, HandCoins, Scale, Receipt, Bell, X, Search, UserRound } from "lucide-react";
 import { api, ApiClientError, fmtTime, useApiData, useFormState, useMe } from "@/lib/client";
 import { AppShell } from "@/components/shell";
@@ -13,6 +13,7 @@ import {
 } from "@/components/ui";
 import { FriendBalanceRow, sortByUrgency, useRemind, type FriendWithBalances } from "@/components/friend-balances";
 import type { FriendObligation } from "@/lib/balances";
+import { TARGET_ROW_CLASS, positiveRecordId, rowMatchesId } from "@/components/ai-chat/record-targets";
 
 const DirectPaymentsModal = dynamic(() => import("@/components/direct-payments-modal").then((m) => m.DirectPaymentsModal));
 const DirectSettleModal = dynamic(() => import("@/components/direct-settle-modal").then((m) => m.DirectSettleModal));
@@ -45,7 +46,14 @@ interface Nudge {
 }
 
 export default function BalancesPage() {
+  return <Suspense><BalancesFeed /></Suspense>;
+}
+
+function BalancesFeed() {
   const router = useRouter();
+  const params = useSearchParams();
+  const targetFriendRequestId = positiveRecordId(params.get("friendRequest"));
+  const focusedRequest = useRef<number | null>(null);
   const { data, error: friendsError, reload } = useApiData<{
     friends: Friend[];
     incomingRequests: FriendRequest[];
@@ -76,6 +84,15 @@ export default function BalancesPage() {
   const settledFriends = filteredFriends.filter((f) => f.obligations.length === 0);
   const settleFriend = friends?.find((friend) => friend.id === settle?.friendId) ?? null;
   const attention = incomingRequests.length + outgoingRequests.length + reminders.length;
+
+  useEffect(() => {
+    if (targetFriendRequestId === null || !data || focusedRequest.current === targetFriendRequestId) return;
+    const element = document.getElementById(`friend-request-${targetFriendRequestId}`);
+    if (!element) return;
+    focusedRequest.current = targetFriendRequestId;
+    element.scrollIntoView({ block: "center" });
+    element.focus({ preventScroll: true });
+  }, [targetFriendRequestId, data]);
 
   async function dismissReminder(id: number) {
     try {
@@ -184,7 +201,12 @@ export default function BalancesPage() {
           <CardHeader title="Requests and reminders" meta={attention} />
           <ul className="divide-y divide-line">
             {incomingRequests.map((r) => (
-              <li key={`in-${r.id}`} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-2">
+              <li
+                key={`in-${r.id}`}
+                id={`friend-request-${r.id}`}
+                tabIndex={rowMatchesId(r, targetFriendRequestId) ? -1 : undefined}
+                className={`flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-2 focus-visible:outline-none ${rowMatchesId(r, targetFriendRequestId) ? TARGET_ROW_CLASS : ""}`}
+              >
                 <Avatar name={r.displayName} />
                 <span className="min-w-0 flex-1 basis-48">
                   <span className="block text-body">
@@ -225,7 +247,12 @@ export default function BalancesPage() {
               );
             })}
             {outgoingRequests.map((r) => (
-              <li key={`out-${r.id}`} className="flex items-center gap-3 px-4 py-2">
+              <li
+                key={`out-${r.id}`}
+                id={`friend-request-${r.id}`}
+                tabIndex={rowMatchesId(r, targetFriendRequestId) ? -1 : undefined}
+                className={`flex items-center gap-3 px-4 py-2 focus-visible:outline-none ${rowMatchesId(r, targetFriendRequestId) ? TARGET_ROW_CLASS : ""}`}
+              >
                 <Avatar name={r.displayName} />
                 <span className="min-w-0 flex-1">
                   <span className="block text-body">

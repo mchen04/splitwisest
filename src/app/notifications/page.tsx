@@ -1,6 +1,6 @@
 "use client";
 
-import { Suspense, useCallback, useEffect, useState } from "react";
+import { Suspense, useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { Bell, Check, CheckCheck, CircleDot, Settings } from "lucide-react";
@@ -8,8 +8,21 @@ import { AppShell } from "@/components/shell";
 import { Button, Card, EmptyState, ErrorNote, IconButton, Segmented } from "@/components/ui";
 import { api, fmtTime, useSync } from "@/lib/client";
 import type { NotificationItem } from "@/lib/notification-types";
+import {
+  TARGET_ROW_CLASS,
+  findNudgeNotificationId,
+  notificationMatchesNudge,
+  positiveRecordId,
+  type NudgeHint,
+} from "@/components/ai-chat/record-targets";
 
-interface Inbox { notifications: NotificationItem[]; unreadCount: number; nextBefore: number | null }
+interface InboxItem extends NotificationItem {
+  nudgeId?: number | null;
+  recordId?: number | null;
+  recordKind?: string | null;
+}
+
+interface Inbox { notifications: InboxItem[]; unreadCount: number; nextBefore: number | null }
 
 // Inbox reads stay out of the persistent financial read cache and die on account/navigation changes.
 function useInbox(path: string) {
@@ -37,6 +50,36 @@ function InboxPage() {
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const params = useSearchParams();
+  const nudgeId = positiveRecordId(params.get("nudge"));
+  const [nudgeHintState, setNudgeHintState] = useState<{ nudgeId: number; hint: NudgeHint | null } | null>(null);
+  const focusedNudge = useRef<number | null>(null);
+  useEffect(() => {
+    if (nudgeId === null || !data) return;
+    if (data.notifications.some((item) => notificationMatchesNudge(item, nudgeId))) return;
+    let active = true;
+    void api<{ nudges: Array<{ id: number; fromName: string; createdAt: string }> }>("/api/nudges")
+      .then((result) => {
+        if (!active) return;
+        const match = result.nudges.find((nudge) => nudge.id === nudgeId);
+        setNudgeHintState({ nudgeId, hint: match ? { fromName: match.fromName, createdAt: match.createdAt } : null });
+      })
+      .catch(() => {
+        if (active) setNudgeHintState({ nudgeId, hint: null });
+      });
+    return () => {
+      active = false;
+    };
+  }, [nudgeId, data]);
+  const nudgeHint = nudgeHintState && nudgeHintState.nudgeId === nudgeId ? nudgeHintState.hint : null;
+  const nudgeHintTargetId = data && nudgeHint ? findNudgeNotificationId(data.notifications, nudgeHint) : null;
+  useEffect(() => {
+    if (nudgeId === null || !data || focusedNudge.current === nudgeId) return;
+    const element = document.getElementById(`notification-nudge-${nudgeId}`);
+    if (!element) return;
+    focusedNudge.current = nudgeId;
+    element.scrollIntoView({ block: "center" });
+    element.focus({ preventScroll: true });
+  }, [nudgeId, data, nudgeHintTargetId]);
   const mark = useCallback(async (body: { id?: number; throughId?: number; read: boolean }) => {
     setBusy(true); setActionError(null);
     try { await api("/api/notifications", { method: "PATCH", body }); reload(); }
@@ -72,19 +115,29 @@ function InboxPage() {
       {data.notifications.length === 0 ? <Card><EmptyState icon={<Bell className="h-6 w-6" />} title={unreadOnly ? "You’re all caught up" : "No notifications yet"}
         hint={unreadOnly ? "New activity appears here." : "Messages, expenses, and other activity from your friends appear here."} /></Card>
         : <Card className="shrink-0 divide-y divide-line overflow-hidden">
-          {data.notifications.map((n) => <div key={n.id} className="flex items-start gap-2 py-2 pl-3 pr-1.5 sm:pl-4">
-            <span className={`mt-2 h-2 w-2 shrink-0 rounded-full ${n.readAt ? "bg-transparent" : "bg-accent"}`} aria-hidden="true" />
-            <Link href={`/notifications/${n.id}`} className="min-w-0 flex-1 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent">
-              <span className="sr-only">{n.readAt ? "Read" : "Unread"}</span>
-              <p className={`text-row ${n.readAt ? "font-medium text-ink-soft" : "font-semibold text-ink"}`}>{n.title}</p>
-              <p className="break-words text-body text-ink-soft">{n.body}</p>
-              <p className="mt-0.5 text-meta text-ink-faint">{fmtTime(n.createdAt)}</p>
-            </Link>
-            <IconButton variant={n.readAt ? "ghost" : "accent"} disabled={busy} label={`Mark ${n.title.toLowerCase()} ${n.readAt ? "unread" : "read"}`}
-              onClick={() => void mark({ id: n.id, read: !n.readAt })}>
-              {n.readAt ? <CircleDot className="h-4 w-4" /> : <Check className="h-4 w-4" />}
-            </IconButton>
-          </div>)}
+          {data.notifications.map((n) => {
+            const target = (nudgeId !== null && notificationMatchesNudge(n, nudgeId)) || n.id === nudgeHintTargetId;
+            return (
+              <div
+                key={n.id}
+                id={target ? `notification-nudge-${nudgeId}` : undefined}
+                tabIndex={target ? -1 : undefined}
+                className={`flex items-start gap-2 py-2 pl-3 pr-1.5 focus-visible:outline-none sm:pl-4 ${target ? TARGET_ROW_CLASS : ""}`}
+              >
+                <span className={`mt-2 h-2 w-2 shrink-0 rounded-full ${n.readAt ? "bg-transparent" : "bg-accent"}`} aria-hidden="true" />
+                <Link href={`/notifications/${n.id}`} className="min-w-0 flex-1 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent">
+                  <span className="sr-only">{n.readAt ? "Read" : "Unread"}</span>
+                  <p className={`text-row ${n.readAt ? "font-medium text-ink-soft" : "font-semibold text-ink"}`}>{n.title}</p>
+                  <p className="break-words text-body text-ink-soft">{n.body}</p>
+                  <p className="mt-0.5 text-meta text-ink-faint">{fmtTime(n.createdAt)}</p>
+                </Link>
+                <IconButton variant={n.readAt ? "ghost" : "accent"} disabled={busy} label={`Mark ${n.title.toLowerCase()} ${n.readAt ? "unread" : "read"}`}
+                  onClick={() => void mark({ id: n.id, read: !n.readAt })}>
+                  {n.readAt ? <CircleDot className="h-4 w-4" /> : <Check className="h-4 w-4" />}
+                </IconButton>
+              </div>
+            );
+          })}
         </Card>}
       <div className="mt-3 flex gap-2">
         {before && <Button variant="secondary" onClick={() => setBefore(null)}>Newest</Button>}

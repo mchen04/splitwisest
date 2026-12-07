@@ -8,12 +8,37 @@ import {
   STALE_PREVIEW_MESSAGE,
   buildDraftPreview,
   coerceDraft,
+  draftContentEquals,
   normalizeDraftInput,
   type AiDraftInput,
   type AiDraftPreview,
 } from "./ai-expense-draft";
 import type { AiChatGroupContext } from "./ai-expense-prompt";
 import type { DebtEvidenceLink } from "./ai-debt-explanation";
+import type { EvidenceItem } from "./ai-answer-links";
+import { composeFactAnswer, filterSubjectsForAccess, renderStoredAnswer, storedBreakdown, subjectRefs, withoutFactMarkers, type ComposedAnswerRecord, type EvidenceSubject } from "./ai-evidence";
+
+type FactEvidence = EvidenceItem;
+import { viewerDate } from "./viewer-time";
+import {
+  accessibleRefs,
+  evidenceRef,
+  mergeSourceRefs,
+  parseRef,
+  parseSourceRefList,
+  refHrefWithPayment,
+  refInfo,
+  sourceRefKey,
+  sourceRefsBatchAccessible,
+  sourceRefsBatchAccessibleStrict,
+  sourceRefsAccessible,
+  sourceRefsFromEvidenceLinks,
+  sourceRefsToRefInfos,
+  storedLinkRef,
+  type RefInfo,
+  type RefKind,
+  type SourceRef,
+} from "./ai-answer-links";
 
 export interface AiChatAccessRow {
   id: number | string;
@@ -52,12 +77,118 @@ export interface AiChatMessage {
   createdAt: string;
   attachments: AiChatAttachment[];
   links: DebtEvidenceLink[];
+  sourceRefs?: SourceRef[];
+  clientRequestId?: string | null;
+  requestState?: "answered" | "running" | "unfinished";
+  sourceCount?: number;
+  contributorSourceCount?: number;
+  contextSourceCount?: number;
+  check: AiLedgerCheck | null;
+  event: AiAppEvent | null;
+  proposal: AiProposal | null;
+}
+
+export interface AiCheckedFact {
+  text: string;
+  scope: "group" | "across_groups" | "total" | "hypothetical" | "record" | "aggregate" | "user_stated";
+  hypothetical?: boolean;
+  baseline?: boolean;
+  groupId: number | null;
+  groupName: string | null;
+  informational: boolean;
+  measure?: "total_spend" | "your_share";
+  aggregateCount?: number;
+  aggregateShareCount?: number;
+  memberRefs?: string[];
+  evidence: FactEvidence[];
+}
+
+export interface AiLedgerCheck {
+  version?: 2;
+  status?: "checked" | "partial" | "mismatch" | "none";
+  facts?: AiCheckedFact[];
+  subjects?: EvidenceSubject[];
+  hiddenCount?: number;
+  unsupported?: string[];
+  explanation?: string;
+  coverageNote?: string;
+  answer?: ComposedAnswerRecord;
+  draftAmount?: { amountCents: number; currency: string };
+  unchecked?: boolean;
+  unverified?: string[];
+  unverifiedReasons?: Record<string, "draft" | "ambiguous" | "commentary">;
+  unverifiedCount?: number;
+  unverifiedListedCount?: number;
+  contradictions?: string[];
+  appliesTo?: "original_suggestion";
+}
+
+export interface AiProposalSavedShare {
+  userId: number;
+  name: string;
+  amountCents: number;
+}
+
+export interface AiProposalOriginalShare {
+  userId: number;
+  amountCents: number;
+}
+
+export interface AiProposalOriginal {
+  title: string;
+  amountCents: number;
+  currency: string;
+  date: string;
+  payerId: number;
+  splitMethod: string;
+  shares: AiProposalOriginalShare[];
+}
+
+export interface AiProposalSaved {
+  expenseId: number;
+  href: string;
+  title: string;
+  amountCents: number;
+  currency: string;
+  date: string;
+  payerName: string;
+  payerId?: number | null;
+  splitMethod?: string | null;
+  shares: AiProposalSavedShare[];
+  receipt?: { location: "private_chat"; messageId: number } | null;
+}
+
+export interface AiProposal {
+  draftId: number;
+  state: "pending" | "saved" | "cancelled" | "replaced";
+  title: string;
+  amountCents: number;
+  currency: string;
+  savedWithEdits: boolean;
+  saved: AiProposalSaved | null;
+  original: AiProposalOriginal | null;
+}
+
+export interface AiAppEvent {
+  type: "expense_confirmed";
+  expenseId: number;
+  href: string;
+  title: string;
+  amountCents: number;
+  currency: string;
+  date: string;
+  receipt?: { location: "private_chat"; messageId: number } | null;
 }
 
 export interface AiChatDraftRow {
   id: number | string;
-  state: "draft" | "confirmed" | "cancelled";
+  group_id?: number | string;
+  state: "draft" | "confirmed" | "cancelled" | "replaced";
   draft_json: unknown;
+  proposal?: unknown;
+  source_refs?: unknown;
+  attempt_token?: string | null;
+  receipt_message_id?: number | string | null;
   revision: string;
   confirm_request_id: string | null;
   confirmed_expense_id: number | string | null;
@@ -67,11 +198,14 @@ export interface AiChatDraftRow {
 
 export interface AiChatDraftResponse {
   id: number;
-  state: "draft" | "confirmed" | "cancelled";
+  state: "draft" | "confirmed" | "cancelled" | "replaced";
   fields: AiDraftInput | null;
   preview: AiDraftPreview | null;
   revision: string;
   confirmedExpenseId: number | null;
+  proposal: AiDraftInput | null;
+  edited: boolean;
+  sourceRefs: SourceRef[];
   createdAt: string;
   updatedAt: string;
 }
@@ -80,6 +214,7 @@ export interface ConfirmOutcome {
   ok: true;
   expenseId: number | null;
   idempotent: boolean;
+  receipt: { location: "private_chat"; messageId: number } | null;
 }
 
 export interface ConfirmRow {
@@ -88,6 +223,7 @@ export interface ConfirmRow {
   existing_request_id: string | null;
   new_expense_id: number | string | null;
   existing_expense_id: number | string | null;
+  receipt_message_id?: number | string | null;
 }
 
 export function assertAiChatAccess(row: AiChatAccessRow | undefined | null): AiChatGroup {
@@ -111,8 +247,11 @@ export function assertConversationOwner(
 
 export function interpretConfirmResult(row: ConfirmRow | undefined, confirmRequestId: string): ConfirmOutcome {
   if (!row || row.prior_state === null) notFound("Expense preview not found");
+  const receipt = row.receipt_message_id === null || row.receipt_message_id === undefined
+    ? null
+    : { location: "private_chat" as const, messageId: Number(row.receipt_message_id) };
   if (row.new_expense_id !== null && row.new_expense_id !== undefined) {
-    return { ok: true, expenseId: Number(row.new_expense_id), idempotent: false };
+    return { ok: true, expenseId: Number(row.new_expense_id), idempotent: false, receipt };
   }
   if (row.prior_state === "confirmed") {
     if (row.existing_request_id === confirmRequestId || row.revision_matches === true) {
@@ -122,10 +261,15 @@ export function interpretConfirmResult(row: ConfirmRow | undefined, confirmReque
           ? null
           : Number(row.existing_expense_id),
         idempotent: true,
+        receipt,
       };
     }
     throw new DomainError("A newer version of this preview was already recorded.", 409);
   }
+  if (row.prior_state === "staged") {
+    throw new DomainError("That expense preview expired before it was saved. Ask again for a fresh preview.", 409);
+  }
+  if (row.prior_state === "replaced") throw new DomainError("That expense preview was replaced by a newer one.", 409);
   if (row.prior_state === "cancelled") throw new DomainError("That expense preview was cancelled.", 409);
   if (row.revision_matches !== true) {
     throw new DomainError(STALE_PREVIEW_MESSAGE, 409);
@@ -190,7 +334,519 @@ export async function ensureConversation(groupId: number, userId: number): Promi
 }
 
 export const WITHHELD_DEBT_BODY =
-  "Earlier balance explanation hidden because one or more referenced records are no longer accessible. Ask again for the current balance.";
+  "Earlier answer hidden because one or more referenced records are no longer accessible. Ask again for the current information.";
+
+function storedLink(value: unknown): DebtEvidenceLink | null {
+  if (!value || typeof value !== "object") return null;
+  const raw = value as Record<string, unknown>;
+  const kinds: DebtEvidenceLink["kind"][] = [
+    "expense", "payment", "repayment", "adjustment", "balances", "group", "person",
+    "message", "recurring", "unit", "comment", "receipt", "activity", "notification", "nudge",
+    "friend_request",
+  ];
+  if (typeof raw.kind !== "string" || !kinds.includes(raw.kind as DebtEvidenceLink["kind"])) return null;
+  if (typeof raw.label !== "string" || typeof raw.href !== "string") return null;
+  const recordId = raw.recordId === null || raw.recordId === undefined ? null : Number(raw.recordId);
+  if (recordId !== null && !Number.isSafeInteger(recordId)) return null;
+  const parsed = storedLinkRef({ kind: raw.kind as DebtEvidenceLink["kind"], href: raw.href, recordId });
+  const groupId = raw.groupId === null || raw.groupId === undefined
+    ? parsed && parsed.kind !== "balances" ? parsed.groupId : null
+    : Number(raw.groupId);
+  return {
+    kind: raw.kind as DebtEvidenceLink["kind"],
+    label: raw.label,
+    href: raw.href,
+    recordId,
+    groupId: Number.isSafeInteger(groupId) ? groupId : null,
+    groupName: typeof raw.groupName === "string" ? raw.groupName : null,
+  };
+}
+
+function storedLinks(value: unknown): DebtEvidenceLink[] | null {
+  if (value === null || value === undefined) return [];
+  if (!Array.isArray(value)) return null;
+  const links: DebtEvidenceLink[] = [];
+  for (const item of value) {
+    const link = storedLink(item);
+    if (!link) return null;
+    links.push(link);
+  }
+  return links;
+}
+
+function storedCheck(value: unknown): AiLedgerCheck | null {
+  if (!value || typeof value !== "object") return null;
+  const raw = value as Record<string, unknown>;
+  if (Array.isArray(raw.subjects)) {
+    const breakdown = storedBreakdown(raw);
+    if (!breakdown) return null;
+    return {
+      version: 2,
+      subjects: breakdown.subjects,
+      hiddenCount: breakdown.hiddenCount,
+      unsupported: breakdown.unsupported,
+      ...(breakdown.explanation !== undefined ? { explanation: breakdown.explanation } : {}),
+      ...(breakdown.coverageNote !== undefined ? { coverageNote: breakdown.coverageNote } : {}),
+      ...(breakdown.answer !== undefined ? { answer: breakdown.answer } : {}),
+      ...(breakdown.draftAmount !== undefined ? { draftAmount: breakdown.draftAmount } : {}),
+    };
+  }
+  if (raw.status !== "checked" && raw.status !== "partial" && raw.status !== "mismatch" && raw.status !== "none") return null;
+  if (!Array.isArray(raw.facts)) return null;
+  const facts: AiCheckedFact[] = [];
+  for (const entry of raw.facts) {
+    if (!entry || typeof entry !== "object") continue;
+    const fact = entry as Record<string, unknown>;
+    if (typeof fact.text !== "string") continue;
+    const scope = fact.scope;
+    if (scope !== "group" && scope !== "across_groups" && scope !== "total" && scope !== "hypothetical" && scope !== "record" && scope !== "aggregate" && scope !== "user_stated") {
+      continue;
+    }
+    facts.push({
+      text: fact.text,
+      scope,
+      ...(fact.hypothetical === true ? { hypothetical: true } : {}),
+      ...(fact.baseline === true ? { baseline: true } : {}),
+      groupId: fact.groupId === null || fact.groupId === undefined ? null : Number(fact.groupId),
+      groupName: typeof fact.groupName === "string" ? fact.groupName : null,
+      informational: fact.informational === true,
+      ...(fact.measure === "total_spend" || fact.measure === "your_share" ? { measure: fact.measure } : {}),
+      ...(Number.isFinite(Number(fact.aggregateCount)) ? { aggregateCount: Number(fact.aggregateCount) } : {}),
+      ...(Number.isFinite(Number(fact.aggregateShareCount)) ? { aggregateShareCount: Number(fact.aggregateShareCount) } : {}),
+      ...(scope === "aggregate" && Array.isArray(fact.memberRefs)
+        ? { memberRefs: fact.memberRefs.filter((item): item is string => typeof item === "string") }
+        : {}),
+      evidence: storedEvidence(fact.evidence),
+    });
+  }
+  const unverified = Array.isArray(raw.unverified) ? raw.unverified.filter((item): item is string => typeof item === "string") : [];
+  const unverifiedReasons: Record<string, "draft" | "ambiguous" | "commentary"> = {};
+  if (raw.unverifiedReasons && typeof raw.unverifiedReasons === "object" && !Array.isArray(raw.unverifiedReasons)) {
+    for (const [text, reason] of Object.entries(raw.unverifiedReasons as Record<string, unknown>)) {
+      if (reason === "draft" || reason === "ambiguous" || reason === "commentary") unverifiedReasons[text] = reason;
+    }
+  }
+  const unverifiedCount = Number(raw.unverifiedCount);
+  const unverifiedListedCount = Number(raw.unverifiedListedCount);
+  return {
+    status: raw.status,
+    facts,
+    unverified,
+    ...(Object.keys(unverifiedReasons).length > 0 ? { unverifiedReasons } : {}),
+    unverifiedCount: Number.isFinite(unverifiedCount) && unverifiedCount >= 0 ? unverifiedCount : unverified.length,
+    unverifiedListedCount: Number.isFinite(unverifiedListedCount) && unverifiedListedCount >= 0
+      ? unverifiedListedCount
+      : unverified.length,
+    contradictions: Array.isArray(raw.contradictions)
+      ? raw.contradictions.filter((item): item is string => typeof item === "string")
+      : [],
+    ...(raw.appliesTo === "original_suggestion" ? { appliesTo: "original_suggestion" as const } : {}),
+  };
+}
+
+function storedEvidence(value: unknown): FactEvidence[] {
+  if (!Array.isArray(value)) return [];
+  const out: FactEvidence[] = [];
+  for (const entry of value) {
+    if (!entry || typeof entry !== "object") continue;
+    const raw = entry as Record<string, unknown>;
+    if (typeof raw.kind !== "string" || typeof raw.label !== "string" || typeof raw.href !== "string") continue;
+    const recordId = raw.recordId === null || raw.recordId === undefined ? null : Number(raw.recordId);
+    const groupId = raw.groupId === null || raw.groupId === undefined ? null : Number(raw.groupId);
+    out.push({
+      kind: raw.kind,
+      label: raw.label,
+      href: raw.href,
+      recordId: Number.isSafeInteger(recordId) ? recordId : null,
+      groupId: Number.isSafeInteger(groupId) ? groupId : null,
+      groupName: typeof raw.groupName === "string" ? raw.groupName : null,
+    });
+  }
+  return out;
+}
+
+function storedEvent(value: unknown, groupId: number): AiAppEvent | null {
+  if (!value || typeof value !== "object") return null;
+  const raw = value as Record<string, unknown>;
+  if (raw.type !== "expense_confirmed") return null;
+  const expenseId = Number(raw.expenseId);
+  if (!Number.isSafeInteger(expenseId) || expenseId <= 0) return null;
+  if (typeof raw.title !== "string" || typeof raw.currency !== "string" || typeof raw.date !== "string") return null;
+  const amountCents = Number(raw.amountCents);
+  if (!Number.isFinite(amountCents)) return null;
+  const receipt = raw.receipt && typeof raw.receipt === "object"
+    ? (() => {
+      const candidate = raw.receipt as Record<string, unknown>;
+      const messageId = Number(candidate.messageId);
+      return candidate.location === "private_chat" && Number.isSafeInteger(messageId) && messageId > 0
+        ? { location: "private_chat" as const, messageId }
+        : null;
+    })()
+    : null;
+  return {
+    type: "expense_confirmed",
+    expenseId,
+    href: `/groups/${groupId}?expense=${expenseId}`,
+    title: raw.title,
+    amountCents,
+    currency: raw.currency,
+    date: raw.date,
+    ...(receipt ? { receipt } : {}),
+  };
+}
+
+function proposalFromRow(row: Record<string, unknown>): AiProposal | null {
+  const draftId = Number(row.proposal_draft_id);
+  if (!Number.isSafeInteger(draftId) || draftId <= 0) return null;
+  if (typeof row.proposal_state !== "string") return null;
+  const source = row.proposal_json ?? row.proposal_draft_json;
+  const coerced = coerceDraft(source);
+  if (!coerced.ok) return null;
+  const superseded = row.proposal_superseded === true;
+  const state: AiProposal["state"] = superseded
+    ? "replaced"
+    : row.proposal_state === "replaced"
+      ? "replaced"
+      : row.proposal_state === "confirmed"
+        ? "saved"
+        : row.proposal_state === "cancelled"
+          ? "cancelled"
+          : "pending";
+  let saved: AiProposalSaved | null = null;
+  if (state === "saved" && row.proposal_saved && typeof row.proposal_saved === "object") {
+    const raw = row.proposal_saved as Record<string, unknown>;
+    const expenseId = Number(raw.expenseId);
+    const groupId = Number(raw.groupId);
+    const amountCents = Number(raw.amountCents);
+    if (Number.isSafeInteger(expenseId) && expenseId > 0 && Number.isSafeInteger(groupId) && groupId > 0 &&
+      Number.isFinite(amountCents) && typeof raw.title === "string" && typeof raw.currency === "string" &&
+      typeof raw.date === "string" && typeof raw.payerName === "string") {
+      const shares: AiProposalSavedShare[] = Array.isArray(raw.shares)
+        ? raw.shares.flatMap((entry) => {
+          if (!entry || typeof entry !== "object") return [];
+          const share = entry as Record<string, unknown>;
+          const userId = Number(share.userId);
+          const shareCents = Number(share.amountCents);
+          if (!Number.isSafeInteger(userId) || !Number.isFinite(shareCents) || typeof share.name !== "string") return [];
+          return [{ userId, name: share.name, amountCents: shareCents }];
+        })
+        : [];
+      const receiptMessageId = Number(row.proposal_receipt_message_id);
+      saved = {
+        expenseId,
+        href: `/groups/${groupId}?expense=${expenseId}`,
+        title: raw.title,
+        amountCents,
+        currency: raw.currency,
+        date: raw.date,
+        payerName: raw.payerName,
+        payerId: raw.payerId === null || raw.payerId === undefined ? null : Number(raw.payerId),
+        splitMethod: typeof raw.splitMethod === "string" ? raw.splitMethod : null,
+        shares,
+        receipt: Number.isSafeInteger(receiptMessageId) && receiptMessageId > 0
+          ? { location: "private_chat", messageId: receiptMessageId }
+          : null,
+      };
+    }
+  }
+  let original: AiProposalOriginal | null = null;
+  try {
+    const preview = buildDraftPreview(coerced.draft);
+    original = {
+      title: coerced.draft.title,
+      amountCents: coerced.draft.amountCents,
+      currency: coerced.draft.currency,
+      date: coerced.draft.date,
+      payerId: coerced.draft.payerId,
+      splitMethod: coerced.draft.splitMethod,
+      shares: preview.computedShares.map((share) => ({ userId: share.userId, amountCents: share.shareCents })),
+    };
+  } catch {
+    original = null;
+  }
+  let savedWithEdits = false;
+  if (state === "saved" && saved) {
+    const shareMap = new Map(saved.shares.map((share) => [share.userId, share.amountCents]));
+    const expectedToCents = (input: AiDraftInput): Map<number, number> => {
+      const preview = buildDraftPreview(input);
+      return new Map(preview.computedShares.map((share) => [share.userId, share.shareCents]));
+    };
+    let draftShareCents: Map<number, number> | null = null;
+    try {
+      draftShareCents = expectedToCents(coerced.draft);
+    } catch {
+      draftShareCents = null;
+    }
+    const sharesMatch = draftShareCents !== null &&
+      draftShareCents.size === shareMap.size &&
+      [...draftShareCents.entries()].every(([userId, cents]) => shareMap.get(userId) === cents);
+    savedWithEdits =
+      saved.title !== coerced.draft.title ||
+      saved.amountCents !== coerced.draft.amountCents ||
+      saved.currency !== coerced.draft.currency ||
+      saved.date !== coerced.draft.date ||
+      (saved.payerId !== null && saved.payerId !== undefined && saved.payerId !== coerced.draft.payerId) ||
+      (saved.splitMethod !== null && saved.splitMethod !== undefined && saved.splitMethod !== coerced.draft.splitMethod) ||
+      !sharesMatch;
+  }
+  return {
+    draftId,
+    state,
+    title: coerced.draft.title,
+    amountCents: coerced.draft.amountCents,
+    currency: coerced.draft.currency,
+    savedWithEdits,
+    saved,
+    original,
+  };
+}
+
+export function proposalHistoryNote(proposal: AiProposal | null): {
+  draftId: number;
+  state: AiProposal["state"];
+  recorded: boolean;
+  savedExpense?: {
+    expenseId: number;
+    href: string;
+    title: string;
+    amountCents: number;
+    currency: string;
+    date: string;
+    payerName: string;
+    payerId: number | null;
+    splitMethod: string | null;
+    shares: AiProposalSavedShare[];
+  } | null;
+  originalSuggestion?: {
+    label: "Superseded original - never recorded";
+    status: "superseded_original";
+    neverRecorded: true;
+    title: string;
+    amountCents: number;
+    currency: string;
+    date: string;
+    payerId: number;
+    splitMethod: string;
+    shares: AiProposalOriginalShare[];
+  };
+  suggestion?: {
+    title: string;
+    amountCents: number;
+    currency: string;
+    date: string;
+    payerId: number;
+    splitMethod: string;
+    shares: AiProposalOriginalShare[];
+  };
+  nothingWasRecorded?: true;
+} | null {
+  if (!proposal) return null;
+  if (proposal.state === "saved") {
+    if (!proposal.saved) {
+      return { draftId: proposal.draftId, state: "saved", recorded: true, savedExpense: null };
+    }
+    return {
+      draftId: proposal.draftId,
+      state: "saved",
+      recorded: true,
+      savedExpense: {
+        expenseId: proposal.saved.expenseId,
+        href: proposal.saved.href,
+        title: proposal.saved.title,
+        amountCents: proposal.saved.amountCents,
+        currency: proposal.saved.currency,
+        date: proposal.saved.date,
+        payerName: proposal.saved.payerName,
+        payerId: proposal.saved.payerId ?? null,
+        splitMethod: proposal.saved.splitMethod ?? null,
+        shares: proposal.saved.shares,
+      },
+      ...(proposal.savedWithEdits && proposal.original
+        ? {
+          originalSuggestion: {
+            label: "Superseded original - never recorded" as const,
+            status: "superseded_original" as const,
+            neverRecorded: true as const,
+            ...proposal.original,
+          },
+        }
+        : {}),
+    };
+  }
+  if (proposal.state === "pending" && proposal.original) {
+    return {
+      draftId: proposal.draftId,
+      state: "pending",
+      recorded: false,
+      suggestion: proposal.original,
+    };
+  }
+  return {
+    draftId: proposal.draftId,
+    state: proposal.state,
+    recorded: false,
+    nothingWasRecorded: true,
+  };
+}
+
+export function sourceContributorKeys(check: AiLedgerCheck | null): Set<string> {
+  const contributors = new Set<string>();
+  if (check === null) return contributors;
+  for (const subject of check.subjects ?? []) {
+    if (subject.kind === "record") {
+      contributors.add(`${subject.recordKind}:${subject.recordId}`);
+    } else if (subject.kind === "balance") {
+      for (const entry of subject.contributing) contributors.add(`${entry.kind}:${entry.recordId}`);
+      for (const ref of subject.contributingRefs ?? []) contributors.add(ref);
+    } else if (subject.kind === "aggregate") {
+      for (const entry of subject.records ?? []) contributors.add(`${entry.kind}:${entry.recordId}`);
+      for (const ref of subject.recordRefs ?? []) contributors.add(ref);
+    }
+  }
+  for (const fact of check.facts ?? []) {
+    const evidence = fact.evidence ?? [];
+    for (const item of evidence) {
+      const ref = evidenceRef(item);
+      if (ref) contributors.add(ref.ref);
+    }
+    for (const ref of fact.memberRefs ?? []) {
+      contributors.add(ref);
+    }
+  }
+  return contributors;
+}
+
+export function messageSourceRefs(
+  row: { role: string; source_refs?: unknown; evidence_links?: unknown },
+  conversationGroupId: number
+): SourceRef[] | null {
+  if (row.role === "user") return [];
+  if (row.source_refs !== null && row.source_refs !== undefined) {
+    return parseSourceRefList(row.source_refs);
+  }
+  const links = storedLinks(row.evidence_links);
+  if (links === null) return null;
+  const linkRefs = sourceRefsFromEvidenceLinks(links);
+  if (linkRefs === null) return null;
+  return mergeSourceRefs(
+    [{ ref: `group:${conversationGroupId}`, groupId: conversationGroupId }],
+    linkRefs
+  );
+}
+
+export function messageEvidenceRefs(row: { evidence_refs?: unknown }): SourceRef[] {
+  if (row.evidence_refs === null || row.evidence_refs === undefined) return [];
+  return parseSourceRefList(row.evidence_refs) ?? [];
+}
+
+export function draftSourceRefs(
+  row: { source_refs?: unknown; group_id?: unknown },
+  fallbackGroupId: number
+): SourceRef[] | null {
+  if (row.source_refs !== null && row.source_refs !== undefined) {
+    return parseSourceRefList(row.source_refs);
+  }
+  const rawGroupId = row.group_id ?? fallbackGroupId;
+  const groupId = Number(rawGroupId);
+  if (!Number.isSafeInteger(groupId) || groupId <= 0) return null;
+  return [{ ref: `group:${groupId}`, groupId }];
+}
+
+export async function draftIsAccessible(
+  row: { source_refs?: unknown; group_id?: unknown },
+  viewerId: number,
+  fallbackGroupId: number
+): Promise<boolean> {
+  const refs = draftSourceRefs(row, fallbackGroupId);
+  if (refs === null) return false;
+  return sourceRefsAccessible(refs, viewerId);
+}
+
+function filterDisplayLinks(messages: AiChatMessage[]): void {
+  for (const message of messages) {
+    const deps = new Set((message.sourceRefs ?? []).map((source) => sourceRefKey(source)));
+    message.links = message.links.filter((link) => {
+      const parsed = storedLinkRef(link);
+      if (!parsed) return false;
+      if (parsed.kind === "balances") {
+        return parsed.groupId !== null &&
+          deps.has(sourceRefKey({ ref: `group:${parsed.groupId}`, groupId: parsed.groupId }));
+      }
+      return deps.has(sourceRefKey({ ref: `${parsed.kind}:${parsed.id}`, groupId: parsed.groupId }));
+    });
+  }
+}
+
+async function recheckDisplayEvidence(messages: AiChatMessage[], viewerId: number): Promise<void> {
+  const infos = new Map<string, RefInfo>();
+  const dependencies = messages.map((message) =>
+    new Set((message.sourceRefs ?? []).map((source) => sourceRefKey(source)))
+  );
+  messages.forEach((message, index) => {
+    const deps = dependencies[index];
+    for (const link of message.links) {
+      const parsed = storedLinkRef(link);
+      if (!parsed) continue;
+      if (parsed.kind === "balances") {
+        if (parsed.groupId !== null && !deps.has(sourceRefKey({ ref: `group:${parsed.groupId}`, groupId: parsed.groupId }))) {
+          infos.set(`group:${parsed.groupId}`, refInfo("group", parsed.groupId, link.label, parsed.groupId));
+        }
+        continue;
+      }
+      if (!deps.has(sourceRefKey({ ref: `${parsed.kind}:${parsed.id}`, groupId: parsed.groupId }))) {
+        infos.set(`${parsed.kind}:${parsed.id}`, refInfo(parsed.kind, parsed.id, link.label, parsed.groupId));
+      }
+    }
+    for (const fact of message.check?.facts ?? []) {
+      for (const item of fact.evidence) {
+        const ref = evidenceRef(item);
+        if (ref && !deps.has(sourceRefKey({ ref: ref.ref, groupId: ref.groupId }))) infos.set(ref.ref, ref);
+      }
+    }
+    for (const entry of subjectRefs(message.check?.subjects ?? [])) {
+      if (!deps.has(sourceRefKey({ ref: entry.ref, groupId: entry.groupId }))) {
+        infos.set(entry.ref, refInfo(entry.kind as RefKind, Number(entry.recordId), entry.label, entry.groupId));
+      }
+    }
+  });
+  if (infos.size === 0) return;
+  const accessible = await accessibleRefs([...infos.values()], viewerId);
+  messages.forEach((message, index) => {
+    const deps = dependencies[index];
+    message.links = message.links.filter((link) => {
+      const parsed = storedLinkRef(link);
+      if (!parsed) return false;
+      if (parsed.kind === "balances") {
+        if (parsed.groupId === null) return false;
+        return deps.has(sourceRefKey({ ref: `group:${parsed.groupId}`, groupId: parsed.groupId })) ||
+          accessible.has(`group:${parsed.groupId}`);
+      }
+      return deps.has(sourceRefKey({ ref: `${parsed.kind}:${parsed.id}`, groupId: parsed.groupId })) ||
+        accessible.has(`${parsed.kind}:${parsed.id}`);
+    });
+    if (message.check) {
+      message.check.facts = (message.check.facts ?? []).map((fact) => ({
+        ...fact,
+        evidence: fact.evidence.filter((item) => {
+          const ref = evidenceRef(item);
+          if (!ref) return false;
+          return deps.has(sourceRefKey({ ref: ref.ref, groupId: ref.groupId })) || accessible.has(ref.ref);
+        }),
+      }));
+      if (message.check.subjects) {
+        const depRefs = new Set([...deps].map((key) => key.split("|")[0]));
+        const before = message.check.subjects.length;
+        const visible = filterSubjectsForAccess(
+          message.check.subjects,
+          new Set([...accessible, ...depRefs]),
+          accessible
+        );
+        message.check.subjects = visible;
+        message.check.hiddenCount = (message.check.hiddenCount ?? 0) + Math.max(0, before - visible.length);
+      }
+    }
+  });
+}
 
 export async function loadConversationMessages(
   conversationId: number,
@@ -200,35 +856,79 @@ export async function loadConversationMessages(
   beforeId: number | null = null
 ): Promise<{ messages: AiChatMessage[]; hasMore: boolean }> {
   const rows = await sql`
-    SELECT m.id, m.role, m.body, m.status, m.created_at, COALESCE(m.evidence_links, '[]'::jsonb) AS evidence_links,
+    SELECT m.id, m.role, m.body, m.status, m.created_at, m.source_refs, m.evidence_refs, m.ledger_check, m.app_event, m.client_request_id, m.claim_expires_at,
+      CASE WHEN m.role = 'user' AND m.client_request_id IS NOT NULL THEN
+        CASE
+          WHEN EXISTS (
+            SELECT 1 FROM ai_chat_messages reply
+            WHERE reply.conversation_id = m.conversation_id AND reply.role = 'assistant'
+              AND reply.client_request_id = m.client_request_id
+          ) THEN 'answered'
+          WHEN m.claim_expires_at IS NOT NULL AND m.claim_expires_at > now() THEN 'running'
+          ELSE 'unfinished'
+        END
+      END AS request_state,
+      COALESCE(m.evidence_links, '[]'::jsonb) AS evidence_links,
+      m.proposal_draft_id, (d.state) AS proposal_state, (d.draft_json) AS proposal_draft_json, (d.receipt_message_id) AS proposal_receipt_message_id,
+      (d.proposal) AS proposal_json, (d.confirmed_expense_id) AS proposal_expense_id,
+      CASE WHEN m.proposal_draft_id IS NULL THEN NULL ELSE EXISTS (
+        SELECT 1 FROM ai_chat_messages later
+        WHERE later.conversation_id = m.conversation_id
+          AND later.proposal_draft_id = m.proposal_draft_id AND later.id > m.id
+      ) END AS proposal_superseded,
+      CASE WHEN d.state = 'confirmed' AND d.confirmed_expense_id IS NOT NULL THEN (
+        SELECT jsonb_build_object(
+          'expenseId', e.id, 'groupId', e.group_id, 'title', e.title,
+          'amountCents', e.amount_cents, 'currency', e.currency,
+          'date', to_char(e.expense_date, 'YYYY-MM-DD'), 'payerName', p.display_name,
+          'payerId', e.payer_id, 'splitMethod', e.split_method,
+          'shares', COALESCE((
+            SELECT jsonb_agg(jsonb_build_object('userId', es.user_id, 'name', u.display_name, 'amountCents', es.share_cents) ORDER BY es.user_id)
+            FROM expense_shares es JOIN users u ON u.id = es.user_id WHERE es.expense_id = e.id
+          ), '[]'::jsonb)
+        )
+        FROM expenses e JOIN users p ON p.id = e.payer_id
+        WHERE e.id = d.confirmed_expense_id
+          AND EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = e.group_id AND gm.user_id = ${viewerId})
+      ) END AS proposal_saved,
       COALESCE((
         SELECT jsonb_agg(jsonb_build_object('id', a.id, 'filename', a.filename, 'mime', a.mime, 'sizeBytes', a.size_bytes) ORDER BY a.id)
         FROM ai_chat_attachments a
         WHERE a.message_id = m.id
       ), '[]'::jsonb) AS attachments
     FROM ai_chat_messages m
+    LEFT JOIN ai_chat_drafts d ON d.id = m.proposal_draft_id
     WHERE m.conversation_id = ${conversationId}
       AND (${beforeId}::bigint IS NULL OR m.id < ${beforeId})
     ORDER BY m.id DESC
     LIMIT ${limit + 1}`;
   const hasMore = rows.length > limit;
   const page = hasMore ? rows.slice(0, limit) : rows;
+  const sourceRows = new Map(page.map((row) => [Number(row.id), row]));
   const messages: AiChatMessage[] = page.reverse().map((row) => {
-    const links = Array.isArray(row.evidence_links) ? row.evidence_links as DebtEvidenceLink[] : [];
+    const links = Array.isArray(row.evidence_links)
+      ? (row.evidence_links as unknown[]).map(storedLink).filter((link): link is DebtEvidenceLink => link !== null)
+      : [];
+    const event = storedEvent(row.app_event, groupId);
+    const receiptMessageId = Number(row.proposal_receipt_message_id);
+    if (event && !event.receipt && Number.isSafeInteger(receiptMessageId) && receiptMessageId > 0) {
+      event.receipt = { location: "private_chat", messageId: receiptMessageId };
+    }
     return {
       id: Number(row.id),
       role: row.role as "user" | "assistant",
       body: row.body as string,
-      status: row.status as "complete" | "error",
+      status: row.status === "mismatch" ? "complete" : row.status as "complete" | "error",
       createdAt: row.created_at as string,
-      links: links
-        .filter((link) => link && typeof link.href === "string" && link.href.startsWith(`/groups/${groupId}`))
-        .map((link) => ({
-          kind: link.kind,
-          label: String(link.label ?? ""),
-          href: link.href,
-          recordId: link.recordId === null || link.recordId === undefined ? null : Number(link.recordId),
-        })),
+      links,
+      sourceRefs: undefined,
+      clientRequestId: row.client_request_id === null || row.client_request_id === undefined ? null : String(row.client_request_id),
+      ...(row.request_state === "answered" || row.request_state === "running" || row.request_state === "unfinished"
+        ? { requestState: row.request_state as "answered" | "running" | "unfinished" }
+        : {}),
+      check: storedCheck(row.ledger_check),
+      event,
+      proposal: proposalFromRow(row as Record<string, unknown>),
       attachments: ((row.attachments ?? []) as { id: number; filename: string; mime: string; sizeBytes: number }[]).map((attachment) => ({
         id: Number(attachment.id),
         filename: attachment.filename,
@@ -237,53 +937,84 @@ export async function loadConversationMessages(
       })),
     };
   });
-  const recordIds = (kind: DebtEvidenceLink["kind"]) => [...new Set(messages.flatMap((message) =>
-    message.role !== "assistant"
-      ? []
-      : message.links
-        .filter((link) => link.kind === kind && link.recordId !== null)
-        .map((link) => Number(link.recordId))
-  ))];
-  const expenseIds = recordIds("expense");
-  const settlementIds = recordIds("repayment");
-  const obligationIds = recordIds("adjustment");
-  const liveExpenseIds = expenseIds.length > 0
-    ? new Set((await sql`
-        SELECT id FROM expenses
-        WHERE id = ANY(${expenseIds}::bigint[]) AND group_id = ${groupId} AND unit_id IS NULL
-          AND EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = expenses.group_id AND gm.user_id = ${viewerId})`
-      ).map((row) => Number(row.id)))
-    : new Set<number>();
-  const liveSettlementIds = settlementIds.length > 0
-    ? new Set((await sql`
-        SELECT id FROM settlements
-        WHERE id = ANY(${settlementIds}::bigint[]) AND group_id = ${groupId} AND unit_id IS NULL
-          AND EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = settlements.group_id AND gm.user_id = ${viewerId})`
-      ).map((row) => Number(row.id)))
-    : new Set<number>();
-  const liveObligationIds = obligationIds.length > 0
-    ? new Set((await sql`
-        SELECT id FROM group_obligations
-        WHERE id = ANY(${obligationIds}::bigint[]) AND group_id = ${groupId}
-          AND EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = group_obligations.group_id AND gm.user_id = ${viewerId})`
-      ).map((row) => Number(row.id)))
-    : new Set<number>();
-  const accessible = (link: DebtEvidenceLink): boolean => {
-    if (link.kind === "balances") return true;
-    if (link.recordId === null) return false;
-    if (link.kind === "expense") return liveExpenseIds.has(Number(link.recordId));
-    if (link.kind === "repayment") return liveSettlementIds.has(Number(link.recordId));
-    if (link.kind === "adjustment") return liveObligationIds.has(Number(link.recordId));
-    return false;
-  };
+  const latestProposal = new Map<number, number>();
   for (const message of messages) {
+    if (!message.proposal) continue;
+    const latest = latestProposal.get(message.proposal.draftId) ?? 0;
+    if (message.id > latest) latestProposal.set(message.proposal.draftId, message.id);
+  }
+  for (const message of messages) {
+    if (!message.proposal) continue;
+    if (message.id < (latestProposal.get(message.proposal.draftId) ?? message.id)) {
+      message.proposal = { ...message.proposal, state: "replaced", saved: null };
+    }
+    if (message.proposal.state !== "pending" && message.check) {
+      message.check = { ...message.check, appliesTo: "original_suggestion" };
+    }
+  }
+  const sourceRefsByMessage = messages.map((message) => {
+    if (message.role !== "assistant") return [];
+    const row = sourceRows.get(message.id);
+    return messageSourceRefs(
+      { role: message.role, source_refs: row?.source_refs, evidence_links: row?.evidence_links },
+      groupId
+    );
+  });
+  const allowedByMessage = await sourceRefsBatchAccessible(sourceRefsByMessage, viewerId);
+  const evidenceRefsByMessage = messages.map((message, index) => {
+    if (message.role !== "assistant" || !allowedByMessage[index]) return [];
+    const row = sourceRows.get(message.id);
+    return messageEvidenceRefs({ evidence_refs: row?.evidence_refs });
+  });
+  const evidenceInfos = sourceRefsToRefInfos(evidenceRefsByMessage.flat());
+  const readableEvidence = evidenceInfos === null || evidenceInfos.length === 0
+    ? new Set<string>()
+    : await accessibleRefs(evidenceInfos, viewerId);
+  for (let index = 0; index < messages.length; index++) {
+    const message = messages[index];
     if (message.role !== "assistant") continue;
-    const lost = message.links.some((link) => link.kind !== "balances" && !accessible(link));
-    if (lost) {
+    const sourceRefs = sourceRefsByMessage[index];
+    const allowed = allowedByMessage[index];
+    if (!allowed) {
       message.body = WITHHELD_DEBT_BODY;
-      message.links = message.links.filter((link) => link.kind === "balances");
+      message.links = [];
+      message.sourceRefs = [];
+      message.check = null;
+      message.event = null;
+      message.proposal = null;
     } else {
-      message.links = message.links.filter(accessible);
+      message.sourceRefs = sourceRefs ?? [];
+    }
+    const readableRefs = allowed
+      ? evidenceRefsByMessage[index].filter((source) => readableEvidence.has(source.ref))
+      : [];
+    message.sourceCount = readableRefs.length;
+    const contributors = sourceContributorKeys(message.check);
+    message.contributorSourceCount = readableRefs.filter((source) => contributors.has(source.ref)).length;
+    message.contextSourceCount = readableRefs.length - message.contributorSourceCount;
+  }
+  for (const message of messages) {
+    if (message.check?.subjects && message.check.answer === undefined && message.check.explanation === undefined) {
+      message.check.unchecked = true;
+    }
+  }
+  filterDisplayLinks(messages);
+  await recheckDisplayEvidence(messages, viewerId);
+  for (const message of messages) {
+    if (message.check?.answer) {
+      const visibleIds = new Set((message.check.subjects ?? []).map((subject) => subject.id));
+      const body = renderStoredAnswer(message.check.answer, visibleIds);
+      const coverage = message.check.coverageNote ?? "";
+      message.body = coverage
+        ? `${body.slice(0, Math.max(0, 4_000 - coverage.length))}${coverage}`
+        : body.slice(0, 4_000);
+    } else if (message.check?.explanation !== undefined) {
+      const typedAmounts = message.check.draftAmount ? [message.check.draftAmount] : [];
+      const composed = composeFactAnswer(message.check.explanation ?? "", message.check.subjects ?? [], "", typedAmounts, viewerId).body;
+      const coverage = message.check.coverageNote ?? "";
+      message.body = coverage
+        ? `${composed.slice(0, Math.max(0, 4_000 - coverage.length))}${coverage}`
+        : composed.slice(0, 4_000);
     }
   }
   return { messages, hasMore };
@@ -293,47 +1024,405 @@ export async function loadRouterWindow(
   conversationId: number,
   afterMessageId: number | null,
   currentUserMessageId: number,
-  limit: number
-): Promise<{ role: "user" | "assistant"; body: string }[]> {
+  limit: number,
+  viewerId: number,
+  groupId: number
+): Promise<{
+  role: "user" | "assistant";
+  body: string;
+  sourceRefs: SourceRef[];
+  unverifiedFigures?: string[];
+  ledgerFacts?: string[];
+  ledgerExplanation?: string;
+  event?: AiAppEvent;
+  proposal?: NonNullable<ReturnType<typeof proposalHistoryNote>>;
+}[]> {
   const after = afterMessageId ?? 0;
   const rows = await sql`
-    SELECT role, body FROM ai_chat_messages
-    WHERE conversation_id = ${conversationId} AND status = 'complete'
-      AND id > ${after} AND id < ${currentUserMessageId}
-      AND NOT (role = 'assistant' AND evidence_links IS NOT NULL AND jsonb_array_length(evidence_links) > 0)
-    ORDER BY id DESC
+    SELECT m.role, m.body, m.status, m.source_refs, m.ledger_check, m.app_event, COALESCE(m.evidence_links, '[]'::jsonb) AS evidence_links,
+      m.proposal_draft_id, (d.state) AS proposal_state, (d.draft_json) AS proposal_draft_json,
+      (d.proposal) AS proposal_json, (d.confirmed_expense_id) AS proposal_expense_id,
+      (d.receipt_message_id) AS proposal_receipt_message_id,
+      CASE WHEN d.state = 'confirmed' AND d.confirmed_expense_id IS NOT NULL THEN (
+        SELECT jsonb_build_object(
+          'expenseId', e.id, 'groupId', e.group_id, 'title', e.title,
+          'amountCents', e.amount_cents, 'currency', e.currency,
+          'date', to_char(e.expense_date, 'YYYY-MM-DD'), 'payerName', p.display_name,
+          'payerId', e.payer_id, 'splitMethod', e.split_method,
+          'shares', COALESCE((
+            SELECT jsonb_agg(jsonb_build_object('userId', es.user_id, 'name', u.display_name, 'amountCents', es.share_cents) ORDER BY es.user_id)
+            FROM expense_shares es JOIN users u ON u.id = es.user_id WHERE es.expense_id = e.id
+          ), '[]'::jsonb)
+        )
+        FROM expenses e JOIN users p ON p.id = e.payer_id
+        WHERE e.id = d.confirmed_expense_id
+          AND EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = e.group_id AND gm.user_id = ${viewerId})
+      ) END AS proposal_saved,
+      CASE WHEN m.proposal_draft_id IS NULL THEN NULL ELSE EXISTS (
+        SELECT 1 FROM ai_chat_messages later
+        WHERE later.conversation_id = m.conversation_id
+          AND later.proposal_draft_id = m.proposal_draft_id AND later.id > m.id
+      ) END AS proposal_superseded
+    FROM ai_chat_messages m
+    LEFT JOIN ai_chat_drafts d ON d.id = m.proposal_draft_id
+    WHERE m.conversation_id = ${conversationId} AND m.status = 'complete'
+      AND m.id > ${after} AND m.id < ${currentUserMessageId}
+    ORDER BY m.id DESC
     LIMIT ${limit}`;
-  return rows.reverse().map((row) => ({ role: row.role as "user" | "assistant", body: row.body as string }));
-}
-
-export async function loadRouterHistory(conversationId: number): Promise<{ role: "user" | "assistant"; body: string }[]> {
-  const rows = await sql`
-    SELECT role, body FROM ai_chat_messages
-    WHERE conversation_id = ${conversationId} AND status = 'complete'
-      AND NOT (role = 'assistant' AND evidence_links IS NOT NULL AND jsonb_array_length(evidence_links) > 0)
-    ORDER BY id DESC
-    LIMIT 16`;
-  return rows.reverse().map((row) => ({ role: row.role as "user" | "assistant", body: row.body as string }));
+  const orderedRows = rows.reverse();
+  const sourceRefsByRow = orderedRows.map((row) => messageSourceRefs(
+    { role: row.role as "user" | "assistant", source_refs: row.source_refs, evidence_links: row.evidence_links },
+    groupId
+  ));
+  const allowedByRow = await sourceRefsBatchAccessibleStrict(sourceRefsByRow, viewerId);
+  const messages: {
+    role: "user" | "assistant";
+    body: string;
+    sourceRefs: SourceRef[];
+    unverifiedFigures?: string[];
+    ledgerFacts?: string[];
+    ledgerExplanation?: string;
+    event?: AiAppEvent;
+    proposal?: NonNullable<ReturnType<typeof proposalHistoryNote>>;
+  }[] = [];
+  for (let index = 0; index < orderedRows.length; index++) {
+    const row = orderedRows[index];
+    const role = row.role as "user" | "assistant";
+    if (role === "assistant" && row.status === "mismatch") continue;
+    const sourceRefs = sourceRefsByRow[index];
+    if (sourceRefs === null || !allowedByRow[index]) continue;
+    const event = storedEvent(row.app_event, groupId);
+    const proposal = proposalHistoryNote(proposalFromRow(row as Record<string, unknown>));
+    const check = storedCheck(row.ledger_check);
+    const subjectInfos = subjectRefs(check?.subjects ?? []).map((entry) =>
+      refInfo(entry.kind as RefKind, Number(entry.recordId), entry.label, entry.groupId)
+    );
+    const subjectAccess = subjectInfos.length > 0
+      ? await accessibleRefs(subjectInfos, viewerId)
+      : new Set<string>();
+    const visibleSubjects = check?.subjects
+      ? filterSubjectsForAccess(check.subjects, subjectAccess)
+      : [];
+    const visibleSubjectIds = new Set(visibleSubjects.map((subject) => subject.id));
+    const ledgerFacts = check?.answer
+      ? check.answer.facts
+        .filter((fact) => visibleSubjectIds.has(fact.subjectId))
+        .map((fact) => fact.text)
+        .filter((text) => text.trim().length > 0)
+      : check?.explanation !== undefined && check.subjects?.length
+        ? composeFactAnswer("", visibleSubjects, "", [], viewerId).body
+          .split("\n")
+          .filter((text) => text.trim().length > 0)
+        : undefined;
+    const hasFinancial = visibleSubjects.some((subject) =>
+      subject.kind !== "record" || (subject.recordKind === "expense" || subject.recordKind === "payment" || subject.recordKind === "adjustment")
+    );
+    const noteText = ledgerFacts?.length && hasFinancial
+      ? ""
+      : check?.answer
+      ? check.answer.facts.length > 0 ? "" : check.answer.note
+      : check?.explanation !== undefined ? withoutFactMarkers(check.explanation) : "";
+    const ledgerExplanation = check?.answer || check?.explanation !== undefined
+      ? [
+        noteText.trim(),
+        check.hiddenCount && check.hiddenCount > 0 ? `${check.hiddenCount} fact${check.hiddenCount === 1 ? "" : "s"} hidden.` : "",
+        (check.coverageNote ?? "").trim(),
+      ].filter((text) => text.length > 0).join("\n")
+      : undefined;
+    messages.push({
+      role,
+      body: row.body as string,
+      sourceRefs,
+      ...(check?.unsupported?.length
+        ? { unverifiedFigures: check.unsupported }
+        : {}),
+      ...(ledgerFacts?.length ? { ledgerFacts } : {}),
+      ...(ledgerExplanation ? { ledgerExplanation } : {}),
+      ...(event ? { event } : {}),
+      ...(proposal ? { proposal } : {}),
+    });
+  }
+  return messages;
 }
 
 export async function appendMessage(args: {
   conversationId: number;
   role: "user" | "assistant";
   body: string;
-  status?: "complete" | "error";
+  clientRequestId?: string | null;
+  status?: "complete" | "mismatch" | "error";
   routerMeta?: unknown;
   evidenceLinks?: DebtEvidenceLink[];
+  sourceRefs?: SourceRef[] | null;
+  ledgerCheck?: AiLedgerCheck | null;
+  appEvent?: AiAppEvent | null;
+  proposalDraftId?: number | null;
 }): Promise<number> {
   const status = args.status ?? "complete";
   const meta = args.routerMeta === undefined ? null : JSON.stringify(args.routerMeta);
   const links = args.evidenceLinks === undefined || args.evidenceLinks.length === 0
     ? null
     : JSON.stringify(args.evidenceLinks);
+  const sourceRefs = args.sourceRefs === undefined || args.sourceRefs === null
+    ? null
+    : JSON.stringify(mergeSourceRefs(args.sourceRefs));
+  const ledgerCheck = args.ledgerCheck === undefined || args.ledgerCheck === null
+    ? null
+    : JSON.stringify(args.ledgerCheck);
+  const appEvent = args.appEvent === undefined || args.appEvent === null
+    ? null
+    : JSON.stringify(args.appEvent);
+  const proposalDraftId = args.proposalDraftId === undefined || args.proposalDraftId === null
+    ? null
+    : args.proposalDraftId;
   const rows = await sql`
-    INSERT INTO ai_chat_messages (conversation_id, role, body, status, router_meta, evidence_links)
-    VALUES (${args.conversationId}, ${args.role}, ${args.body}, ${status}, ${meta}::jsonb, ${links}::jsonb)
+    INSERT INTO ai_chat_messages (conversation_id, role, body, status, client_request_id, router_meta, evidence_links, source_refs, ledger_check, app_event, proposal_draft_id)
+    VALUES (${args.conversationId}, ${args.role}, ${args.body}, ${status}, ${args.clientRequestId ?? null}::uuid, ${meta}::jsonb, ${links}::jsonb, ${sourceRefs}::jsonb, ${ledgerCheck}::jsonb, ${appEvent}::jsonb, ${proposalDraftId}::bigint)
     RETURNING id`;
   return Number(rows[0].id);
+}
+
+export const AI_CHAT_CLAIM_TTL_MS = 120_000;
+
+export interface ClaimResult {
+  id: number;
+  claimed: boolean;
+  requestState: "answered" | "running" | "unfinished";
+  attemptToken: string | null;
+  claimExpiresAt: string | null;
+  retryAfterMs: number;
+  body: string;
+}
+
+export async function claimUserMessage(args: {
+  conversationId: number;
+  body: string;
+  clientRequestId: string;
+  attemptToken: string;
+  claimTtlMs?: number;
+}): Promise<ClaimResult> {
+  const ttl = args.claimTtlMs ?? AI_CHAT_CLAIM_TTL_MS;
+  const rows = await sql`
+    INSERT INTO ai_chat_messages (conversation_id, role, body, status, client_request_id, attempt_token, claim_expires_at)
+    VALUES (${args.conversationId}, 'user', ${args.body}, 'complete', ${args.clientRequestId}::uuid,
+      ${args.attemptToken}::uuid, now() + ${ttl} * interval '1 millisecond')
+    ON CONFLICT (conversation_id, client_request_id) WHERE role = 'user' AND client_request_id IS NOT NULL
+    DO UPDATE SET attempt_token = EXCLUDED.attempt_token, claim_expires_at = EXCLUDED.claim_expires_at
+    WHERE (ai_chat_messages.claim_expires_at IS NULL OR ai_chat_messages.claim_expires_at <= now())
+      AND NOT EXISTS (
+        SELECT 1 FROM ai_chat_messages reply
+        WHERE reply.conversation_id = ai_chat_messages.conversation_id
+          AND reply.role = 'assistant'
+          AND reply.client_request_id = ai_chat_messages.client_request_id
+      )
+    RETURNING id, body, attempt_token, claim_expires_at,
+      to_char(claim_expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS claim_expires`;
+  if (rows[0]) {
+    return {
+      id: Number(rows[0].id),
+      claimed: true,
+      requestState: "running",
+      attemptToken: rows[0].attempt_token === null ? args.attemptToken : String(rows[0].attempt_token),
+      claimExpiresAt: rows[0].claim_expires === null ? null : String(rows[0].claim_expires),
+      retryAfterMs: ttl,
+      body: String(rows[0].body),
+    };
+  }
+  const existing = await sql`
+    SELECT m.id, m.body, m.attempt_token,
+      to_char(m.claim_expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS claim_expires,
+      GREATEST(0, EXTRACT(EPOCH FROM (m.claim_expires_at - now())) * 1000)::int AS retry_after_ms,
+      EXISTS (
+        SELECT 1 FROM ai_chat_messages reply
+        WHERE reply.conversation_id = m.conversation_id
+          AND reply.role = 'assistant'
+          AND reply.client_request_id = m.client_request_id
+      ) AS answered
+    FROM ai_chat_messages m
+    WHERE m.conversation_id = ${args.conversationId} AND m.role = 'user' AND m.client_request_id = ${args.clientRequestId}::uuid
+    ORDER BY m.id DESC LIMIT 1`;
+  if (!existing[0]) throw new DomainError("That message could not be saved.", 409);
+  const answered = existing[0].answered === true;
+  const running = !answered && existing[0].retry_after_ms !== null &&
+    Number(existing[0].retry_after_ms) > 0;
+  return {
+    id: Number(existing[0].id),
+    claimed: false,
+    requestState: answered ? "answered" : running ? "running" : "unfinished",
+    attemptToken: existing[0].attempt_token === null ? null : String(existing[0].attempt_token),
+    claimExpiresAt: existing[0].claim_expires === null ? null : String(existing[0].claim_expires),
+    retryAfterMs: Math.max(0, Number(existing[0].retry_after_ms) || 0),
+    body: String(existing[0].body),
+  };
+}
+
+export interface StoredRequest {
+  id: number;
+  body: string;
+  attachments: { filename: string; mime: string; sizeBytes: number; data: Buffer }[];
+}
+
+export async function loadStoredRequest(conversationId: number, clientRequestId: string): Promise<StoredRequest | null> {
+  const rows = await sql`
+    SELECT id, body FROM ai_chat_messages
+    WHERE conversation_id = ${conversationId} AND role = 'user' AND client_request_id = ${clientRequestId}::uuid
+    ORDER BY id LIMIT 1`;
+  if (!rows[0]) return null;
+  const id = Number(rows[0].id);
+  const attachments = await sql`
+    SELECT filename, mime, size_bytes, data FROM ai_chat_attachments
+    WHERE message_id = ${id} ORDER BY id`;
+  return {
+    id,
+    body: String(rows[0].body),
+    attachments: (attachments ?? []).map((row) => ({
+      filename: String(row.filename),
+      mime: String(row.mime),
+      sizeBytes: Number(row.size_bytes),
+      data: row.data as Buffer,
+    })),
+  };
+}
+
+export function storedRequestMatches(
+  stored: StoredRequest,
+  body: string,
+  attachments: { filename: string; mime: string; data: Buffer }[]
+): boolean {
+  if (stored.body !== body) return false;
+  if (stored.attachments.length > attachments.length) return false;
+  const remaining = [...attachments];
+  for (const entry of stored.attachments) {
+    const index = remaining.findIndex((incoming) =>
+      entry.filename === incoming.filename && entry.mime === incoming.mime &&
+      Buffer.from(entry.data).equals(Buffer.from(incoming.data))
+    );
+    if (index < 0) return false;
+    remaining.splice(index, 1);
+  }
+  return true;
+}
+
+export async function findClientRequestReply(conversationId: number, clientRequestId: string): Promise<number | null> {
+  const rows = await sql`
+    SELECT id FROM ai_chat_messages
+    WHERE conversation_id = ${conversationId} AND role = 'assistant' AND client_request_id = ${clientRequestId}::uuid
+    ORDER BY id DESC LIMIT 1`;
+  return rows[0] ? Number(rows[0].id) : null;
+}
+
+export interface FinalizeReplyArgs {
+  conversationId: number;
+  userId: number;
+  userMessageId: number;
+  attemptToken: string | null;
+  clientRequestId: string | null;
+  body: string;
+  status: "complete" | "mismatch" | "error";
+  routerMeta?: unknown;
+  evidenceLinks?: DebtEvidenceLink[];
+  sourceRefs?: SourceRef[] | null;
+  evidenceRefs?: SourceRef[] | null;
+  ledgerCheck?: AiLedgerCheck | null;
+  appEvent?: AiAppEvent | null;
+  proposalDraftId?: number | null;
+}
+
+export interface FinalizeReplyResult {
+  won: boolean;
+  messageId: number | null;
+  replyId: number | null;
+}
+
+export async function finalizeAssistantReply(args: FinalizeReplyArgs): Promise<FinalizeReplyResult> {
+  const meta = args.routerMeta === undefined ? null : JSON.stringify(args.routerMeta);
+  const links = args.evidenceLinks === undefined || args.evidenceLinks.length === 0 ? null : JSON.stringify(args.evidenceLinks);
+  const sourceRefs = args.sourceRefs === undefined || args.sourceRefs === null ? null : JSON.stringify(mergeSourceRefs(args.sourceRefs));
+  const evidenceRefs = args.evidenceRefs === undefined || args.evidenceRefs === null ? null : JSON.stringify(mergeSourceRefs(args.evidenceRefs));
+  const ledgerCheck = args.ledgerCheck === undefined || args.ledgerCheck === null ? null : JSON.stringify(args.ledgerCheck);
+  const appEvent = args.appEvent === undefined || args.appEvent === null ? null : JSON.stringify(args.appEvent);
+  const proposalDraftId = args.proposalDraftId ?? null;
+  const attemptToken = args.attemptToken === null ? null : args.attemptToken;
+  const [, inserted, , , , , existing] = await sql.transaction((tx) => [
+    tx`SELECT pg_advisory_xact_lock(174831, ${args.conversationId}::int)`,
+    tx`
+    INSERT INTO ai_chat_messages
+      (conversation_id, role, body, status, client_request_id, router_meta, evidence_links, source_refs, evidence_refs, ledger_check, app_event, proposal_draft_id)
+    SELECT ${args.conversationId}, 'assistant', ${args.body}, ${args.status}, ${args.clientRequestId}::uuid,
+      ${meta}::jsonb, ${links}::jsonb, ${sourceRefs}::jsonb, ${evidenceRefs}::jsonb, ${ledgerCheck}::jsonb, ${appEvent}::jsonb, ${proposalDraftId}::bigint
+    WHERE (${attemptToken}::uuid IS NULL OR EXISTS (
+      SELECT 1 FROM ai_chat_messages u
+      WHERE u.id = ${args.userMessageId} AND u.conversation_id = ${args.conversationId}
+        AND u.role = 'user' AND u.attempt_token = ${attemptToken}::uuid
+        AND u.claim_expires_at IS NOT NULL AND u.claim_expires_at > now()
+    ))
+    ON CONFLICT (conversation_id, client_request_id) WHERE role = 'assistant' AND client_request_id IS NOT NULL
+    DO NOTHING
+    RETURNING id`,
+    tx`
+    UPDATE ai_chat_drafts SET state = 'replaced', updated_at = now()
+    WHERE conversation_id = ${args.conversationId} AND user_id = ${args.userId}
+      AND ${proposalDraftId}::bigint IS NOT NULL
+      AND state = 'draft' AND id <> COALESCE(${proposalDraftId}::bigint, -1)
+      AND (${attemptToken}::uuid IS NULL OR EXISTS (
+        SELECT 1 FROM ai_chat_messages u WHERE u.id = ${args.userMessageId}
+          AND u.attempt_token = ${attemptToken}::uuid
+      ))
+      AND EXISTS (
+        SELECT 1 FROM ai_chat_messages m
+        WHERE m.conversation_id = ${args.conversationId} AND m.role = 'assistant'
+          AND m.client_request_id IS NOT DISTINCT FROM ${args.clientRequestId}::uuid
+          AND m.xmin = pg_current_xact_id()::xid
+      )`,
+    tx`
+    UPDATE ai_chat_drafts SET state = 'cancelled', updated_at = now()
+    WHERE conversation_id = ${args.conversationId} AND user_id = ${args.userId}
+      AND attempt_token IS NOT DISTINCT FROM ${attemptToken}::uuid AND state = 'staged'
+      AND (${proposalDraftId}::bigint IS NULL OR id <> ${proposalDraftId}::bigint)
+      AND EXISTS (
+        SELECT 1 FROM ai_chat_messages m
+        WHERE m.conversation_id = ${args.conversationId} AND m.role = 'assistant'
+          AND m.client_request_id IS NOT DISTINCT FROM ${args.clientRequestId}::uuid
+          AND m.xmin = pg_current_xact_id()::xid
+      )`,
+    tx`
+    UPDATE ai_chat_drafts d
+    SET state = 'draft', attempt_token = NULL, updated_at = now(),
+      receipt_message_id = CASE WHEN EXISTS (
+        SELECT 1 FROM ai_chat_attachments a WHERE a.message_id = ${args.userMessageId}
+      ) THEN ${args.userMessageId}::bigint ELSE NULL END
+    WHERE d.id = ${proposalDraftId}::bigint AND d.conversation_id = ${args.conversationId}
+      AND d.user_id = ${args.userId} AND d.state = 'staged'
+      AND d.attempt_token IS NOT DISTINCT FROM ${attemptToken}::uuid
+      AND EXISTS (
+        SELECT 1 FROM ai_chat_messages m
+        WHERE m.conversation_id = ${args.conversationId} AND m.role = 'assistant'
+          AND m.client_request_id IS NOT DISTINCT FROM ${args.clientRequestId}::uuid
+          AND m.xmin = pg_current_xact_id()::xid
+      )
+    RETURNING d.id`,
+    tx`
+    UPDATE ai_chat_messages SET attempt_token = NULL, claim_expires_at = NULL
+    WHERE id = ${args.userMessageId} AND role = 'user'
+      AND (${attemptToken}::uuid IS NULL OR attempt_token = ${attemptToken}::uuid)
+      AND EXISTS (
+        SELECT 1 FROM ai_chat_messages m
+        WHERE m.conversation_id = ${args.conversationId} AND m.role = 'assistant'
+          AND m.client_request_id IS NOT DISTINCT FROM ${args.clientRequestId}::uuid
+          AND m.xmin = pg_current_xact_id()::xid
+      )
+    RETURNING id`,
+    tx`
+    SELECT id FROM ai_chat_messages
+    WHERE conversation_id = ${args.conversationId} AND role = 'assistant'
+      AND client_request_id = ${args.clientRequestId}::uuid
+    ORDER BY id DESC LIMIT 1`,
+  ]);
+  const insertedRow = inserted?.[0] as { id?: unknown } | undefined;
+  const existingRow = existing?.[0] as { id?: unknown } | undefined;
+  const messageId = insertedRow?.id === null || insertedRow?.id === undefined ? null : Number(insertedRow.id);
+  const replyId = messageId ?? (existingRow?.id === null || existingRow?.id === undefined ? null : Number(existingRow.id));
+  return { won: messageId !== null, messageId, replyId };
 }
 
 export async function insertChatAttachment(args: {
@@ -352,20 +1441,31 @@ export async function insertChatAttachment(args: {
   return Number(rows[0].id);
 }
 
-export async function loadActiveDraft(conversationId: number, userId: number): Promise<AiChatDraftResponse | null> {
+export async function loadActiveDraft(
+  conversationId: number,
+  userId: number,
+  groupId: number
+): Promise<AiChatDraftResponse | null> {
   const rows = await sql`
-    SELECT id, state, draft_json, confirm_request_id, confirmed_expense_id, created_at, updated_at,
+    SELECT id, group_id, state, draft_json, proposal, source_refs, attempt_token, receipt_message_id, confirm_request_id, confirmed_expense_id, created_at, updated_at,
       md5(draft_json::text) AS revision
     FROM ai_chat_drafts
     WHERE conversation_id = ${conversationId} AND user_id = ${userId} AND state = 'draft'
     ORDER BY id DESC
     LIMIT 1`;
   if (rows.length === 0) return null;
-  return draftResponse(rows[0] as AiChatDraftRow);
+  const row = rows[0] as AiChatDraftRow;
+  const refs = draftSourceRefs(row, groupId);
+  if (refs === null || !(await sourceRefsAccessible(refs, userId))) return null;
+  return draftResponse(row, groupId);
 }
 
-export function draftResponse(row: AiChatDraftRow): AiChatDraftResponse {
+export function draftResponse(row: AiChatDraftRow, groupId: number): AiChatDraftResponse {
   const coerced = coerceDraft(row.draft_json);
+  const proposalCoerced = row.proposal === null || row.proposal === undefined
+    ? null
+    : coerceDraft(row.proposal);
+  const proposal = proposalCoerced && proposalCoerced.ok ? proposalCoerced.draft : null;
   let preview: AiDraftPreview | null = null;
   if (coerced.ok) {
     try {
@@ -381,6 +1481,9 @@ export function draftResponse(row: AiChatDraftRow): AiChatDraftResponse {
     preview,
     revision: row.revision,
     confirmedExpenseId: row.confirmed_expense_id === null ? null : Number(row.confirmed_expense_id),
+    proposal,
+    edited: coerced.ok && proposal !== null ? !draftContentEquals(coerced.draft, proposal) : false,
+    sourceRefs: draftSourceRefs(row, groupId) ?? [],
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -391,14 +1494,45 @@ export async function saveActiveDraft(args: {
   groupId: number;
   userId: number;
   draft: AiDraftInput;
+  sourceRefs?: SourceRef[] | null;
+  attemptToken?: string | null;
 }): Promise<number> {
   const json = JSON.stringify(args.draft);
-  const rows = await sql`
-    INSERT INTO ai_chat_drafts (conversation_id, group_id, user_id, state, draft_json)
-    VALUES (${args.conversationId}, ${args.groupId}, ${args.userId}, 'draft', ${json}::jsonb)
-    ON CONFLICT (conversation_id) WHERE state = 'draft'
-    DO UPDATE SET draft_json = EXCLUDED.draft_json, confirm_request_id = NULL, updated_at = now()
-    RETURNING id`;
+  const sourceRefs = args.sourceRefs === undefined || args.sourceRefs === null
+    ? null
+    : JSON.stringify(mergeSourceRefs(args.sourceRefs));
+  const [, , , rows] = await sql.transaction((tx) => [
+    tx`SELECT pg_advisory_xact_lock(174830, ${args.conversationId}::int)`,
+    tx`
+    UPDATE ai_chat_drafts
+    SET state = 'replaced', updated_at = now()
+    WHERE conversation_id = ${args.conversationId} AND group_id = ${args.groupId}
+      AND user_id = ${args.userId} AND state = 'staged'
+      AND attempt_token IS NOT DISTINCT FROM ${args.attemptToken ?? null}::uuid`,
+    tx`
+    UPDATE ai_chat_drafts d
+    SET state = 'cancelled', updated_at = now()
+    WHERE d.conversation_id = ${args.conversationId} AND d.group_id = ${args.groupId}
+      AND d.user_id = ${args.userId} AND d.state = 'staged'
+      AND (d.attempt_token IS NULL OR d.attempt_token IS DISTINCT FROM ${args.attemptToken ?? null}::uuid)
+      AND NOT EXISTS (
+        SELECT 1 FROM ai_chat_messages u
+        WHERE u.conversation_id = d.conversation_id AND u.role = 'user'
+          AND u.attempt_token = d.attempt_token
+          AND u.claim_expires_at IS NOT NULL AND u.claim_expires_at > now()
+      )`,
+    tx`
+    INSERT INTO ai_chat_drafts (conversation_id, group_id, user_id, state, draft_json, proposal, source_refs, attempt_token, replaced_draft_id)
+    VALUES (${args.conversationId}, ${args.groupId}, ${args.userId}, 'staged', ${json}::jsonb, ${json}::jsonb, ${sourceRefs}::jsonb,
+      ${args.attemptToken ?? null}::uuid, (
+      SELECT id FROM ai_chat_drafts
+      WHERE conversation_id = ${args.conversationId} AND group_id = ${args.groupId}
+        AND user_id = ${args.userId} AND state = 'replaced' AND updated_at = now()
+        AND attempt_token IS NOT DISTINCT FROM ${args.attemptToken ?? null}::uuid
+      ORDER BY id DESC LIMIT 1
+    ))
+    RETURNING id`,
+  ]);
   if (!rows[0]) badRequest("Could not save the expense preview");
   return Number(rows[0].id);
 }
@@ -427,7 +1561,7 @@ export async function loadDraftForUser(
   userId: number
 ): Promise<AiChatDraftRow> {
   const rows = await sql`
-    SELECT id, state, draft_json, confirm_request_id, confirmed_expense_id, created_at, updated_at,
+    SELECT id, group_id, state, draft_json, proposal, source_refs, attempt_token, receipt_message_id, confirm_request_id, confirmed_expense_id, created_at, updated_at,
       md5(draft_json::text) AS revision
     FROM ai_chat_drafts
     WHERE id = ${draftId} AND conversation_id = ${conversationId} AND group_id = ${groupId} AND user_id = ${userId}`;
@@ -451,12 +1585,12 @@ export async function updateDraft(args: {
     WHERE id = ${args.draftId} AND conversation_id = ${args.conversationId}
       AND group_id = ${args.groupId} AND user_id = ${args.userId} AND state = 'draft'
       AND (${expectedRevision}::text IS NULL OR md5(draft_json::text) = ${expectedRevision})
-    RETURNING id, state, draft_json, confirm_request_id, confirmed_expense_id, created_at, updated_at,
+    RETURNING id, group_id, state, draft_json, proposal, source_refs, attempt_token, receipt_message_id, confirm_request_id, confirmed_expense_id, created_at, updated_at,
       md5(draft_json::text) AS revision`;
   if (rows.length === 0) {
     throw new DomainError("This preview changed in another tab. Reload it before saving.", 409);
   }
-  return draftResponse(rows[0] as AiChatDraftRow);
+  return draftResponse(rows[0] as AiChatDraftRow, args.groupId);
 }
 
 export async function cancelActiveDraft(conversationId: number, userId: number): Promise<boolean> {
@@ -466,6 +1600,32 @@ export async function cancelActiveDraft(conversationId: number, userId: number):
     WHERE conversation_id = ${conversationId} AND user_id = ${userId} AND state = 'draft'
     RETURNING id`;
   return rows.length > 0;
+}
+
+export async function cancelDraftById(draftId: number, conversationId: number, userId: number): Promise<boolean> {
+  const [, cancelled] = await sql.transaction((tx) => [
+    tx`SELECT pg_advisory_xact_lock(174830, ${conversationId}::int)`,
+    tx`
+    UPDATE ai_chat_drafts
+    SET state = 'cancelled', updated_at = now()
+    WHERE id = ${draftId} AND conversation_id = ${conversationId} AND user_id = ${userId} AND state = 'draft'
+    RETURNING id`,
+    tx`
+    UPDATE ai_chat_drafts d
+    SET state = 'draft', updated_at = now()
+    WHERE d.state = 'replaced'
+      AND d.conversation_id = ${conversationId} AND d.user_id = ${userId}
+      AND d.id = (
+        SELECT replaced_draft_id FROM ai_chat_drafts
+        WHERE id = ${draftId} AND conversation_id = ${conversationId} AND user_id = ${userId}
+          AND state = 'cancelled' AND updated_at = now()
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM ai_chat_drafts active
+        WHERE active.conversation_id = ${conversationId} AND active.user_id = ${userId} AND active.state = 'draft'
+      )`,
+  ]);
+  return cancelled.length > 0;
 }
 
 export interface CancelOutcome {
@@ -565,7 +1725,7 @@ export async function confirmDraft(args: {
         AND EXISTS (SELECT 1 FROM users u WHERE u.id = ${args.user.id} AND u.deleted_at IS NULL)
     ),
     target AS (
-      SELECT d.id, d.state, d.confirmed_expense_id, d.confirm_request_id,
+      SELECT d.id, d.state, d.confirmed_expense_id, d.confirm_request_id, d.source_refs AS draft_source_refs, d.receipt_message_id,
         md5(d.draft_json::text) = ${args.revision} AS revision_matches
       FROM ai_chat_drafts d
       JOIN g ON g.id = d.group_id
@@ -628,9 +1788,21 @@ export async function confirmDraft(args: {
       RETURNING d.id
     ),
     ins_confirmation AS (
-      INSERT INTO ai_chat_messages (conversation_id, role, body, status)
-      SELECT ${args.conversationId}, 'assistant', ${confirmationBody}, 'complete'
-      FROM upd_draft
+      INSERT INTO ai_chat_messages (conversation_id, role, body, status, source_refs, app_event)
+      SELECT ${args.conversationId}, 'assistant', ${confirmationBody}, 'complete', t.draft_source_refs,
+        jsonb_build_object(
+          'type', 'expense_confirmed',
+          'expenseId', ne.id,
+          'title', ${draft.title}::text,
+          'amountCents', ${draft.amountCents}::bigint,
+          'currency', ${draft.currency}::text,
+          'date', ${draft.date}::date,
+          'payerId', ${draft.payerId}::bigint,
+          'receipt', CASE WHEN t.receipt_message_id IS NOT NULL
+            THEN jsonb_build_object('location', 'private_chat', 'messageId', t.receipt_message_id)
+            ELSE NULL END
+        )
+      FROM upd_draft u, target t, new_expense ne
       RETURNING 1
     ),
     touch AS (
@@ -643,7 +1815,210 @@ export async function confirmDraft(args: {
       (SELECT revision_matches FROM target) AS revision_matches,
       (SELECT confirm_request_id FROM target) AS existing_request_id,
       (SELECT id FROM new_expense) AS new_expense_id,
-      (SELECT confirmed_expense_id FROM target) AS existing_expense_id`,
+      (SELECT confirmed_expense_id FROM target) AS existing_expense_id,
+      (SELECT receipt_message_id FROM target) AS receipt_message_id`,
   ]);
   return interpretConfirmResult(rows[0] as ConfirmRow | undefined, args.confirmRequestId);
+}
+
+export interface AiMessageSourceItem {
+  ref: string;
+  kind: RefKind;
+  label: string;
+  date: string | null;
+  amount?: string;
+  currency?: string;
+  href: string;
+  contributes: boolean;
+}
+
+interface SourceDetail {
+  label: string;
+  date: string | null;
+  amountCents?: number;
+  currency?: string;
+  counterpartyId?: number | null;
+}
+
+async function sourceDetails(refs: SourceRef[], timeZone: string): Promise<Map<string, SourceDetail>> {
+  const details = new Map<string, SourceDetail>();
+  const ids = (kind: RefKind) => refs
+    .filter((ref) => parseRef(ref.ref)?.kind === kind)
+    .map((ref) => Number(parseRef(ref.ref)!.id));
+  const expenseIds = ids("expense");
+  if (expenseIds.length > 0) {
+    const rows = await sql`
+      SELECT e.id, e.title, to_char(e.expense_date, 'YYYY-MM-DD') AS date, e.amount_cents, e.currency
+      FROM expenses e WHERE e.id = ANY(${expenseIds}::bigint[])`;
+    for (const row of rows) {
+      details.set(`expense:${Number(row.id)}`, {
+        label: String(row.title), date: String(row.date), amountCents: Number(row.amount_cents), currency: String(row.currency),
+      });
+    }
+  }
+  const paymentIds = ids("payment");
+  if (paymentIds.length > 0) {
+    const rows = await sql`
+      SELECT s.id, s.payer_id, p.display_name AS payer_name, s.recipient_id, r.display_name AS recipient_name,
+        to_char(s.settled_date, 'YYYY-MM-DD') AS date, s.amount_cents, s.currency
+      FROM settlements s JOIN users p ON p.id = s.payer_id JOIN users r ON r.id = s.recipient_id
+      WHERE s.id = ANY(${paymentIds}::bigint[])`;
+    for (const row of rows) {
+      details.set(`payment:${Number(row.id)}`, {
+        label: `Payment from ${String(row.payer_name)} to ${String(row.recipient_name)}`,
+        date: String(row.date),
+        amountCents: Number(row.amount_cents),
+        currency: String(row.currency),
+      });
+    }
+  }
+  const adjustmentIds = ids("adjustment");
+  if (adjustmentIds.length > 0) {
+    const rows = await sql`
+      SELECT go.id, go.title, go.created_at, go.amount_cents, g.currency
+      FROM group_obligations go JOIN groups g ON g.id = go.group_id
+      WHERE go.id = ANY(${adjustmentIds}::bigint[])`;
+    for (const row of rows) {
+      details.set(`adjustment:${Number(row.id)}`, {
+        label: String(row.title), date: viewerDate(row.created_at, timeZone), amountCents: Number(row.amount_cents), currency: String(row.currency),
+      });
+    }
+  }
+  const groupIds = ids("group");
+  if (groupIds.length > 0) {
+    const rows = await sql`SELECT id, name FROM groups WHERE id = ANY(${groupIds}::bigint[])`;
+    for (const row of rows) details.set(`group:${Number(row.id)}`, { label: String(row.name), date: null });
+  }
+  const personIds = ids("person");
+  if (personIds.length > 0) {
+    const rows = await sql`SELECT id, display_name FROM users WHERE id = ANY(${personIds}::bigint[])`;
+    for (const row of rows) details.set(`person:${Number(row.id)}`, { label: String(row.display_name), date: null });
+  }
+  const messageIds = ids("message");
+  if (messageIds.length > 0) {
+    const rows = await sql`
+      SELECT m.id, left(m.body, 90) AS body, m.created_at
+      FROM messages m WHERE m.id = ANY(${messageIds}::bigint[])`;
+    for (const row of rows) details.set(`message:${Number(row.id)}`, { label: String(row.body), date: viewerDate(row.created_at, timeZone) });
+  }
+  const commentIds = ids("comment");
+  if (commentIds.length > 0) {
+    const rows = await sql`
+      SELECT c.id, left(c.body, 90) AS body, c.created_at
+      FROM expense_comments c WHERE c.id = ANY(${commentIds}::bigint[])`;
+    for (const row of rows) details.set(`comment:${Number(row.id)}`, { label: String(row.body), date: viewerDate(row.created_at, timeZone) });
+  }
+  const receiptIds = ids("receipt");
+  if (receiptIds.length > 0) {
+    const rows = await sql`
+      SELECT a.id, a.filename, a.created_at
+      FROM attachments a WHERE a.id = ANY(${receiptIds}::bigint[])`;
+    for (const row of rows) details.set(`receipt:${Number(row.id)}`, { label: String(row.filename), date: viewerDate(row.created_at, timeZone) });
+  }
+  const recurringIds = ids("recurring");
+  if (recurringIds.length > 0) {
+    const rows = await sql`
+      SELECT r.id, r.title, to_char(r.next_date, 'YYYY-MM-DD') AS date, r.amount_cents, r.currency
+      FROM recurring_expenses r WHERE r.id = ANY(${recurringIds}::bigint[])`;
+    for (const row of rows) {
+      details.set(`recurring:${Number(row.id)}`, {
+        label: String(row.title), date: String(row.date), amountCents: Number(row.amount_cents), currency: String(row.currency),
+      });
+    }
+  }
+  const unitIds = ids("unit");
+  if (unitIds.length > 0) {
+    const rows = await sql`SELECT id, name FROM group_units WHERE id = ANY(${unitIds}::bigint[])`;
+    for (const row of rows) details.set(`unit:${Number(row.id)}`, { label: String(row.name), date: null });
+  }
+  const activityIds = ids("activity");
+  if (activityIds.length > 0) {
+    const rows = await sql`
+      SELECT id, summary, created_at
+      FROM activity WHERE id = ANY(${activityIds}::bigint[])`;
+    for (const row of rows) details.set(`activity:${Number(row.id)}`, { label: String(row.summary), date: viewerDate(row.created_at, timeZone) });
+  }
+  const notificationIds = ids("notification");
+  if (notificationIds.length > 0) {
+    const rows = await sql`
+      SELECT id, title, created_at
+      FROM notifications WHERE id = ANY(${notificationIds}::bigint[])`;
+    for (const row of rows) details.set(`notification:${Number(row.id)}`, { label: String(row.title), date: viewerDate(row.created_at, timeZone) });
+  }
+  const nudgeIds = ids("nudge");
+  if (nudgeIds.length > 0) {
+    const rows = await sql`
+      SELECT id, note, created_at FROM nudges WHERE id = ANY(${nudgeIds}::bigint[])`;
+    for (const row of rows) details.set(`nudge:${Number(row.id)}`, { label: String(row.note || "Reminder"), date: viewerDate(row.created_at, timeZone) });
+  }
+  const requestIds = ids("friend_request");
+  if (requestIds.length > 0) {
+    const rows = await sql`
+      SELECT id, created_at FROM friend_requests WHERE id = ANY(${requestIds}::bigint[])`;
+    for (const row of rows) details.set(`friend_request:${Number(row.id)}`, { label: "Friend request", date: viewerDate(row.created_at, timeZone) });
+  }
+  return details;
+}
+
+export async function loadMessageSources(args: {
+  conversationId: number;
+  groupId: number;
+  viewerId: number;
+  messageId: number;
+  after: string | null;
+  timeZone: string;
+}): Promise<{
+  total: number;
+  contributorTotal: number;
+  contextTotal: number;
+  items: AiMessageSourceItem[];
+  next: string | null;
+}> {
+  const rows = await sql`
+    SELECT id, role, source_refs, evidence_refs, ledger_check, COALESCE(evidence_links, '[]'::jsonb) AS evidence_links FROM ai_chat_messages
+    WHERE id = ${args.messageId} AND conversation_id = ${args.conversationId}`;
+  if (!rows[0] || rows[0].role !== "assistant") notFound("Message not found");
+  const dependencyRefs = messageSourceRefs({
+    role: "assistant",
+    source_refs: rows[0].source_refs,
+    evidence_links: rows[0].evidence_links,
+  }, args.groupId);
+  if (dependencyRefs === null) notFound("Message not found");
+  const allowed = await sourceRefsBatchAccessible([dependencyRefs], args.viewerId);
+  if (!allowed[0]) notFound("Message not found");
+  const evidenceRefs = messageEvidenceRefs({ evidence_refs: rows[0].evidence_refs });
+  const evidenceInfos = sourceRefsToRefInfos(evidenceRefs);
+  const readableEvidence = evidenceInfos === null || evidenceInfos.length === 0
+    ? new Set<string>()
+    : await accessibleRefs(evidenceInfos, args.viewerId);
+  const refs = evidenceRefs.filter((source) => readableEvidence.has(source.ref));
+  const total = refs.length;
+  const check = storedCheck(rows[0].ledger_check);
+  const contributors = sourceContributorKeys(check);
+  const contributorTotal = refs.filter((source) => contributors.has(source.ref)).length;
+  const contextTotal = total - contributorTotal;
+  let start = 0;
+  if (args.after) {
+    const index = refs.findIndex((ref) => ref.ref === args.after);
+    if (index < 0) badRequest("Unknown source cursor.");
+    start = index + 1;
+  }
+  const page = refs.slice(start, start + 50);
+  const details = await sourceDetails(page, args.timeZone);
+  const items = page.map((source): AiMessageSourceItem => {
+    const parsed = parseRef(source.ref)!;
+    const detail = details.get(source.ref);
+    return {
+      ref: source.ref,
+      kind: parsed.kind,
+      label: detail?.label ?? source.ref,
+      date: detail?.date ?? null,
+      ...(detail?.amountCents !== undefined ? { amount: (detail.amountCents / 100).toFixed(2) } : {}),
+      ...(detail?.currency ? { currency: detail.currency } : {}),
+      href: refHrefWithPayment(parsed.kind, parsed.id, source.groupId, detail?.counterpartyId),
+      contributes: contributors.has(source.ref),
+    };
+  });
+  const next = start + page.length < total && page.length > 0 ? page[page.length - 1].ref : null;
+  return { total, contributorTotal, contextTotal, items, next };
 }
