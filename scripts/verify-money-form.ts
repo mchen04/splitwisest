@@ -168,7 +168,8 @@ async function verifySettlePeople(context: BrowserContext, page: Page) {
   await page.goto(`${base}/groups/${usd.id}`);
   await page.getByRole("tab", { name: "Balances", exact: true }).click();
   await page.getByRole("button", { name: "Record payment: Ben pays Ann", exact: true }).click();
-  const moneyForm = page.getByRole("dialog", { name: "Settle up", exact: true });
+  const moneyForm = page.getByRole("dialog", { name: /^Settle (up|with )/ });
+  await moneyForm.getByRole("button", { name: "Change amount or people", exact: true }).click();
   const moneyOptions = await moneyForm.getByLabel("Who received").locator("option").allTextContents();
   assert.deepEqual(moneyOptions.sort(), ["Ann", "Ben", "Cat"]);
   const moneySaved = page.waitForResponse((r) => r.url().endsWith(`/api/groups/${usd.id}/settlements`) && r.request().method() === "POST");
@@ -204,7 +205,8 @@ async function verifySettlePeople(context: BrowserContext, page: Page) {
   await page.goto(`${base}/groups/${group.id}`);
   await page.getByRole("tab", { name: "Balances", exact: true }).click();
   await page.getByRole("button", { name: "Record payment: Ben pays Ann", exact: true }).click();
-  const unitGroupForm = page.getByRole("dialog", { name: "Settle up", exact: true });
+  const unitGroupForm = page.getByRole("dialog", { name: /^Settle (up|with )/ });
+  await unitGroupForm.getByRole("button", { name: "Change amount or people", exact: true }).click();
   const unitGroupOptions = await unitGroupForm.getByLabel("Who received").locator("option").allTextContents();
   assert.deepEqual(unitGroupOptions.sort(), ["Ann", "Ben"]);
   proofs.push({ action: "money settle omits former member", options: unitGroupOptions });

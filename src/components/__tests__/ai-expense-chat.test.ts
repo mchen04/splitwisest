@@ -1008,7 +1008,7 @@ describe("chat action focus", () => {
     expect(CHAT_ACTION_FOCUS).toContain("focus-visible:ring-(length:--focus-ring)!");
     expect(CHAT_ACTION_FOCUS).toContain("focus-visible:ring-accent!");
     const html = renderToStaticMarkup(createElement(Button, { className: CHAT_ACTION_FOCUS }, "Edit details"));
-    expect(html).toContain("focus-visible:ring-[var(--focus-ring)]");
+    expect(html).toContain("focus-visible:outline-none");
     expect(html).toContain("focus-visible:ring-(length:--focus-ring)!");
     const source = readFileSync(new URL("../ai-expense-chat.tsx", import.meta.url), "utf8");
     expect((source.match(/\$\{CHAT_ACTION_FOCUS\}/g) ?? []).length).toBeGreaterThanOrEqual(8);

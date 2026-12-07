@@ -30,7 +30,7 @@ export default function RecoverPage() {
 
   return (
     <AuthFrame>
-      <h1 className="text-title font-semibold tracking-tight">Reset password</h1>
+      <h1 className="text-title font-semibold tracking-tight text-ink">Reset password</h1>
       <p className="mt-1 text-body text-ink-soft">Enter your username and a recovery code to set a new password.</p>
       <form onSubmit={submit} className="mt-6 space-y-4">
         <Field label="Username">
@@ -45,7 +45,7 @@ export default function RecoverPage() {
         <ErrorNote message={error} />
         <Button type="submit" busy={busy} className="w-full">Reset password</Button>
       </form>
-      <p className="mt-4 text-center text-body">
+      <p className="mt-6 border-t border-line pt-5 text-center text-body">
         <Link href="/login" className="font-semibold text-accent hover:text-accent-dark">Back to log in</Link>
       </p>
     </AuthFrame>

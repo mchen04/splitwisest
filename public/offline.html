@@ -22,34 +22,43 @@
         display: grid;
         place-items: center;
         padding: calc(1rem + env(safe-area-inset-top)) calc(1rem + env(safe-area-inset-right)) calc(1rem + env(safe-area-inset-bottom)) calc(1rem + env(safe-area-inset-left));
-        background: #f5f6f7;
-        color: #181b1f;
+        background: #faf6f1;
+        color: #2a1626;
         font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
         text-align: center;
       }
-      .card { box-sizing: border-box; width: min(28rem, 100%); padding: 1rem; }
+      .card {
+        box-sizing: border-box;
+        width: min(28rem, 100%);
+        padding: 2rem 1.5rem;
+        background: #ffffff;
+        border: 1px solid #ece4dc;
+        border-radius: 1rem;
+        box-shadow: 0 1px 2px rgba(42, 22, 38, 0.04), 0 4px 14px rgba(42, 22, 38, 0.03);
+      }
       img { width: 72px; height: 72px; border-radius: 18px; }
-      h1 { font-size: 1.25rem; margin: 1rem 0 0.25rem; }
-      p { color: #545b63; margin: 0 0 1.25rem; }
+      h1 { font-size: 1.25rem; font-weight: 700; letter-spacing: -0.01em; margin: 1rem 0 0.25rem; }
+      p { color: #5c4957; margin: 0 0 1.25rem; }
       button {
         min-height: 44px;
-        background: #15795f;
+        background: #274ec5;
         color: #fff;
         border: 0;
-        border-radius: 8px;
-        padding: 0.6rem 1.2rem;
+        border-radius: 12px;
+        padding: 0.6rem 1.4rem;
         font-size: 0.9rem;
         font-weight: 600;
         cursor: pointer;
       }
-      button:hover { background: #0f5a46; }
-      button:focus-visible { outline: 3px solid #e7f1ed; outline-offset: 2px; }
+      button:hover { background: #1d3da0; }
+      button:focus-visible { outline: 3px solid #e6ecfa; outline-offset: 2px; }
       html[data-theme="dark"] { color-scheme: dark; }
-      html[data-theme="dark"] body { background: #131619; color: #e9ecef; }
-      html[data-theme="dark"] p { color: #aab3bc; }
-      html[data-theme="dark"] button { background: #3fb488; color: #07130d; }
-      html[data-theme="dark"] button:hover { background: #63c79f; }
-      html[data-theme="dark"] button:focus-visible { outline-color: #1b362b; }
+      html[data-theme="dark"] body { background: #171318; color: #f5efea; }
+      html[data-theme="dark"] .card { background: #211b22; border-color: #342b36; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.4); }
+      html[data-theme="dark"] p { color: #cdbfc7; }
+      html[data-theme="dark"] button { background: #6f92ff; color: #0b1229; }
+      html[data-theme="dark"] button:hover { background: #9bb3ff; }
+      html[data-theme="dark"] button:focus-visible { outline-color: #1d2647; }
     </style>
   </head>
   <body>

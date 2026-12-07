@@ -2,11 +2,15 @@
 
 import { useState } from "react";
 import Link from "next/link";
-import { api, fmtMoney, todayStr, useFormState, amountInputToCents, useMe } from "@/lib/client";
+import { CheckCircle2 } from "lucide-react";
+import { api, fmtMoney, todayStr, useFormState, amountInputToCents, useMe, useApiData } from "@/lib/client";
 import { Button, ErrorNote, Field, Modal, Select, toast } from "./ui";
-import { SettleFields } from "./settle-fields";
+import { InfoNote, PaymentFlow, PaymentPreview, SettleFields } from "./settle-fields";
 import type { FriendObligation } from "@/lib/balances";
 import { obligationKey } from "@/lib/obligation-key";
+import { formatUnitAmount } from "@/lib/units";
+import type { GroupDetail } from "@/app/groups/[id]/use-group-page-data";
+import { directGroupBalanceNote, directPairPreviewLabel, directSettleToast } from "@/lib/settlement-copy";
 export { obligationKey };
 
 export interface DirectSettleFriend {
@@ -62,19 +66,26 @@ function DirectSettleForm({
   initialKey?: string;
 }) {
   const me = useMe();
-  const obligations = friend.obligations.filter((item) => item.netCents !== 0 && item.kind !== "unit");
+  const obligations = friend.obligations.filter((item) => item.netCents !== 0);
   const pickedIndex = initialKey ? obligations.findIndex((item) => obligationKey(item) === initialKey) : -1;
-  const initialIndex = pickedIndex >= 0 ? pickedIndex : Math.max(
-    0,
-    obligations.findIndex((item) =>
-      preferredSign ? Math.sign(item.netCents) === preferredSign : item.netCents < 0
-    )
-  );
+  const moneyObligations = obligations.filter((item) => item.kind !== "unit");
+  const matchesSign = (item: FriendObligation) =>
+    preferredSign ? Math.sign(item.netCents) === preferredSign : item.netCents < 0;
+  const defaultPick = moneyObligations.find(matchesSign)
+    ?? obligations.find(matchesSign)
+    ?? moneyObligations[0]
+    ?? obligations[0];
+  const initialIndex = pickedIndex >= 0 ? pickedIndex : Math.max(0, defaultPick ? obligations.indexOf(defaultPick) : -1);
   const initialObligation = obligations[initialIndex];
   const [selectedKey, setSelectedKey] = useState(
     !existing && initialObligation ? obligationKey(initialObligation) : null
   );
   const obligation = obligations.find((item) => obligationKey(item) === selectedKey);
+  const { data: groupDetail } = useApiData<GroupDetail>(
+    `/api/groups/${obligation?.groupId ?? 0}`,
+    0,
+    { sync: false, enabled: Boolean(obligation && obligation.groupId !== null && obligation.kind !== "unit") },
+  );
   const [direction, setDirection] = useState<"i-paid" | "they-paid">("i-paid");
   const [amount, setAmount] = useState(existing ? (existing.amountCents / 100).toFixed(2) : "");
   const [currency, setCurrency] = useState(existing?.currency ?? initialObligation?.currency ?? "USD");
@@ -83,6 +94,31 @@ function DirectSettleForm({
   const { error, setError, busy, run } = useFormState();
   const shownAmount = obligation ? (Math.abs(obligation.netCents) / 100).toFixed(2) : amount;
   const shownCurrency = obligation?.currency ?? currency;
+  const unitName = obligation?.kind === "unit" ? obligation.unitName ?? "unit" : null;
+  const formatValue = (cents: number) =>
+    obligation?.kind === "unit" ? formatUnitAmount(cents, unitName ?? "unit") : fmtMoney(cents, obligation?.currency ?? currency);
+  const openUnitObligations = obligation && obligation.kind !== "unit"
+    ? friend.obligations.filter((item) => item.kind === "unit" && item.netCents !== 0)
+    : [];
+  const groupDetailLoaded = Boolean(obligation && groupDetail?.group.id === obligation.groupId);
+  const groupUnitSummaries = groupDetailLoaded && groupDetail
+    ? groupDetail.unitBalances.flatMap((unit) => {
+        const total = unit.reconcile
+          ? unit.nets.reduce((sum, row) => sum + Math.max(row.netCents, 0), 0)
+          : unit.obligations.reduce((sum, row) => sum + row.amountCents, 0);
+        return total > 0 ? [formatUnitAmount(total, unit.name)] : [];
+      })
+    : [];
+  const friendUnitSummaries = openUnitObligations
+    .filter((item) => item.groupId === obligation?.groupId)
+    .map((item) => formatUnitAmount(Math.abs(item.netCents), item.unitName ?? "unit"));
+  const openUnitsSummary = (groupDetailLoaded ? groupUnitSummaries : friendUnitSummaries).join(" · ") || null;
+  const openUnitNote = openUnitObligations.length > 0
+    ? `${openUnitObligations.map((item) => {
+        const where = item.groupName ? ` in ${item.groupName}` : "";
+        return `${formatUnitAmount(Math.abs(item.netCents), item.unitName ?? "unit")}${where}`;
+      }).join(" · ")} ${openUnitObligations.length === 1 ? "stays" : "stay"} open`
+    : null;
 
   function submit(e: React.FormEvent) {
     e.preventDefault();
@@ -107,7 +143,8 @@ function DirectSettleForm({
             currency: paymentCurrency,
             date,
             note,
-            settleFullBalance: true,
+            settleFullBalance: obligation.kind !== "unit",
+            unitId: obligation.kind === "unit" ? obligation.unitId : null,
           },
         });
       } else {
@@ -124,7 +161,40 @@ function DirectSettleForm({
         });
       }
       onSaved();
-      toast(existing ? "Payment updated" : `Payment of ${fmtMoney(amountCents, paymentCurrency)} recorded`);
+      const groupLoaded = Boolean(
+        obligation &&
+        obligation.kind !== "unit" &&
+        groupDetail?.group.id === obligation.groupId &&
+        paymentCurrency === groupDetail.group.currency
+      );
+      const mine = groupLoaded && me
+        ? groupDetail?.balances.find((row) => row.userId === me.id)?.netCents
+        : undefined;
+      const after = groupLoaded && mine !== undefined
+        ? mine + (paymentDirection === "i-paid" ? amountCents : -amountCents)
+        : undefined;
+      const groupAllUsdSettled = groupLoaded && groupDetail && me
+        ? groupDetail.balances.every((row) => {
+            const payerId = paymentDirection === "i-paid" ? me.id : friend.id;
+            const recipientId = paymentDirection === "i-paid" ? friend.id : me.id;
+            const projectedNet = row.netCents
+              + (row.userId === payerId ? amountCents : 0)
+              - (row.userId === recipientId ? amountCents : 0);
+            return projectedNet === 0;
+          })
+        : undefined;
+      toast(existing ? "Payment updated" : directSettleToast({
+        amountText: formatValue(amountCents),
+        direction: paymentDirection,
+        friendName: friend.displayName,
+        groupName: obligation?.groupName ?? null,
+        kind: obligation?.kind ?? "money",
+        groupLoaded,
+        afterCents: after,
+        openUnitsSummary,
+        currency: paymentCurrency,
+        groupAllUsdSettled,
+      }), { key: "settlement" });
       onClose();
     }, existing ? "Could not update settlement" : "Could not record settlement");
   }
@@ -132,27 +202,6 @@ function DirectSettleForm({
   return (
     <Modal open onClose={onClose} title={existing ? `Edit payment with ${friend.displayName}` : `Settle with ${friend.displayName}`}>
       <form onSubmit={submit} className="space-y-3">
-        {obligation && (
-          <div className="rounded-xl bg-subtle px-3 py-2.5">
-            <p className="text-body text-ink-soft">
-              {obligation.netCents < 0 ? <>You pay <strong className="text-ink">{friend.displayName}</strong></> : <><strong className="text-ink">{friend.displayName}</strong> pays you</>}
-              {" · "}{obligation.groupName ?? "Direct balance"}
-            </p>
-            <p className={`tnum text-amount font-semibold tracking-tight ${obligation.netCents < 0 ? "text-owe" : "text-owed"}`}>
-              {fmtMoney(Math.abs(obligation.netCents), obligation.currency)}
-            </p>
-            {/* This records the whole balance. Paying part of a group balance is
-                the group's own Settle up form, opened with the same two people. */}
-            {!existing && obligation.groupId !== null && me && (
-              <Link
-                href={`/groups/${obligation.groupId}?settle=partial&payer=${obligation.netCents < 0 ? me.id : friend.id}&recipient=${obligation.netCents < 0 ? friend.id : me.id}`}
-                className="-ml-1 mt-0.5 inline-flex min-h-[var(--control-h-sm)] items-center rounded-lg px-1 text-body font-medium text-accent hover:bg-accent-soft"
-              >
-                Record a partial payment in {obligation.groupName ?? "the group"}
-              </Link>
-            )}
-          </div>
-        )}
         {!existing && obligations.length > 1 && (
           <Field label="Balance">
             <Select value={selectedKey ?? ""} onChange={(e) => setSelectedKey(e.target.value)}>
@@ -160,12 +209,79 @@ function DirectSettleForm({
                 <option key={obligationKey(item)} value={obligationKey(item)}>
                   {item.groupName ?? "Direct balance"} ·{" "}
                   {item.netCents < 0 ? "You owe" : `${friend.displayName} owes you`}{" "}
-                  {fmtMoney(Math.abs(item.netCents), item.currency)}
+                  {item.kind === "unit"
+                    ? formatUnitAmount(Math.abs(item.netCents), item.unitName ?? "unit")
+                    : fmtMoney(Math.abs(item.netCents), item.currency)}
                 </option>
               ))}
             </Select>
           </Field>
         )}
+        {obligation && (() => {
+          const cents = Math.abs(obligation.netCents);
+          const iPay = obligation.netCents < 0;
+          const format = (value: number) => obligation.kind === "unit"
+            ? formatUnitAmount(value, obligation.unitName ?? "unit")
+            : fmtMoney(value, obligation.currency);
+          const payer = iPay ? "You" : friend.displayName;
+          const recipient = iPay ? friend.displayName : "You";
+          const paymentText = iPay ? `Record that you paid ${friend.displayName}` : `Record that ${friend.displayName} paid you`;
+          const friendLabel = `${friend.displayName}’s balance`;
+          const previewLabel = directPairPreviewLabel(
+            obligation.groupName,
+            friend.displayName,
+            obligation.kind === "unit" ? (obligation.unitName ?? "unit") : obligation.currency,
+          );
+          return (
+            <div className="space-y-3">
+              {obligations.length <= 1 && (
+                <p className="text-meta font-medium text-ink-faint">{obligation.groupName ?? "Direct balance"}</p>
+              )}
+              <p className="text-row font-semibold text-ink">
+                {paymentText} <span className="tnum">{format(cents)}</span>
+              </p>
+              <PaymentFlow payer={payer} recipient={recipient} cents={cents} format={format} />
+              <PaymentPreview
+                label={previewLabel}
+                format={format}
+                rows={[
+                  { label: iPay ? "Your balance" : friendLabel, before: -cents, after: 0 },
+                  { label: iPay ? friendLabel : "Your balance", before: cents, after: 0 },
+                ]}
+              />
+              {!existing && obligation.kind !== "unit" && me && groupDetail?.group.id === obligation.groupId &&
+                obligation.currency === groupDetail.group.currency && (() => {
+                  const mine = groupDetail.balances.find((row) => row.userId === me.id)?.netCents;
+                  if (mine === undefined) return null;
+                  const note = directGroupBalanceNote({
+                    mine,
+                    iPay,
+                    cents,
+                    friendName: friend.displayName,
+                    groupName: obligation.groupName,
+                    currency: obligation.currency,
+                  });
+                  if (!note) return null;
+                  return (
+                    <p className="text-body font-medium text-ink-soft">
+                      {note}
+                    </p>
+                  );
+                })()}
+              {openUnitNote && (
+                <p className="text-body font-medium text-ink-soft">{openUnitNote}</p>
+              )}
+              {!existing && obligation.kind !== "unit" && obligation.groupId !== null && me && (
+                <Link
+                  href={`/groups/${obligation.groupId}?settle=partial&payer=${iPay ? me.id : friend.id}&recipient=${iPay ? friend.id : me.id}`}
+                  className="-ml-1 inline-flex min-h-[var(--control-h-sm)] items-center rounded-lg px-1 text-body font-medium text-accent hover:bg-accent-soft"
+                >
+                  Change amount or people
+                </Link>
+              )}
+            </div>
+          );
+        })()}
         {!existing && obligations.length === 0 && (
           <Field label="Direction">
             <Select value={direction} onChange={(e) => setDirection(e.target.value as typeof direction)}>
@@ -188,16 +304,23 @@ function DirectSettleForm({
           lockCurrency={Boolean(obligation)}
           showAmount={!obligation}
         />
-        <p className="text-meta text-ink-faint">Records a payment made outside Splitsies, such as cash or a bank transfer. No money moves.</p>
+        <InfoNote>
+          {unitName
+            ? `This records ${unitName} paid back outside Splitsies${obligation?.groupName ? ` in ${obligation.groupName}` : ""}. Money balances do not change.`
+            : "This records a payment made outside Splitsies. No money moves."}
+        </InfoNote>
         <ErrorNote message={error} />
-        <div className="flex justify-end gap-2">
-          <Button type="button" variant="secondary" onClick={onClose}>Cancel</Button>
-          <Button type="submit" busy={busy} data-autofocus>
-            {existing
-              ? "Save changes"
-              : shownAmount
-                ? `Record ${fmtMoney(obligation ? Math.abs(obligation.netCents) : amountInputToCents(amount) ?? 0, shownCurrency)}`
-                : "Record payment"}
+        <div className="flex min-w-0 gap-2">
+          <Button type="button" variant="secondary" onClick={onClose} className="shrink-0">Cancel</Button>
+          <Button type="submit" busy={busy} data-autofocus className="min-w-0 flex-1 !shrink">
+            {!busy && <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden />}
+            <span className="truncate">
+              {existing
+                ? "Save changes"
+                : shownAmount
+                  ? `Record ${formatValue(obligation ? Math.abs(obligation.netCents) : amountInputToCents(amount) ?? 0)}`
+                  : "Record payment"}
+            </span>
           </Button>
         </div>
       </form>

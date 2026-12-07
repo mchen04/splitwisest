@@ -26,8 +26,36 @@ export function formatUnitQuantity(cents: number): string {
   return `${sign}${whole}.${String(fraction).padStart(2, "0").replace(/0$/, "")}`;
 }
 
+const SINGULAR_UNIT_NAMES: Record<string, string> = {
+  drinks: "drink",
+  coffees: "coffee",
+  points: "point",
+  meals: "meal",
+  rides: "ride",
+  tickets: "ticket",
+  beers: "beer",
+  cups: "cup",
+  credits: "credit",
+  hours: "hour",
+  days: "day",
+};
+
+function singularUnitName(name: string): string {
+  const trimmed = name.trim();
+  const singular = SINGULAR_UNIT_NAMES[trimmed.toLowerCase()];
+  if (!singular) return name;
+  if (/^[A-Z]+$/.test(trimmed)) return singular.toUpperCase();
+  if (/^[A-Z]/.test(trimmed)) return singular[0].toUpperCase() + singular.slice(1);
+  return singular;
+}
+
+export function formatUnitLabel(cents: number, name: string): string {
+  const label = Math.abs(cents) === 100 ? singularUnitName(name) : name;
+  return `${formatUnitQuantity(cents)} ${label}`;
+}
+
 export function formatUnitAmount(cents: number, name: string): string {
-  return `${formatUnitQuantity(cents)} ${name}`;
+  return formatUnitLabel(cents, name);
 }
 
 export function unitSummaryText(summary: { reconcile: boolean; netCents: number; owesCents: number; owedCents: number }): string {

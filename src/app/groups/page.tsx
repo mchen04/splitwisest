@@ -3,12 +3,11 @@
 import { useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { Plus, Users, KeyRound } from "lucide-react";
+import { ChevronRight, Plus, Users, KeyRound } from "lucide-react";
 import { api, useApiData, useFormState, CURRENCIES } from "@/lib/client";
 import { AppShell } from "@/components/shell";
 import { Card, EmptyState, Button, Modal, Field, Input, Select, ErrorNote, LoadError, RowMeta, RowTitle } from "@/components/ui";
-import { GroupNet } from "@/components/group-net";
-import { unitSummaryText } from "@/lib/units";
+import { GroupNet, UnitDebts } from "@/components/group-net";
 
 interface Group {
   id: number;
@@ -52,27 +51,32 @@ export default function GroupsPage() {
   }
 
   return (
-    <AppShell title="Groups">
+    <AppShell>
       {/* Actions first, so starting or joining a group never sits below a long list. */}
-      <div className="mb-3 flex items-center gap-2 md:shrink-0">
-        <p className="min-w-0 flex-1 text-body text-ink-soft">
-          {groups && groups.length > 0 ? `${groups.length} ${groups.length === 1 ? "group" : "groups"}` : "\u00a0"}
-        </p>
-        <Button variant="secondary" onClick={openJoin} aria-label="Join with code">
-          <KeyRound className="h-4 w-4" /> <span className="hidden min-[22rem]:inline">Join with code</span><span className="min-[22rem]:hidden">Join</span>
-        </Button>
-        <Button onClick={openCreate}>
-          <Plus className="h-4 w-4" /> New group
-        </Button>
+      <div className="mb-3 flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between md:shrink-0">
+        <div className="min-w-0 px-1">
+          <h1 className="text-title font-bold tracking-tight text-ink">Groups</h1>
+          <p className="text-meta text-ink-faint">
+            {groups && groups.length > 0 ? `${groups.length} ${groups.length === 1 ? "group" : "groups"}` : "\u00a0"}
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <Button variant="secondary" onClick={openJoin} aria-label="Join with code">
+            <KeyRound className="h-4 w-4" /> <span className="hidden min-[22rem]:inline">Join with code</span><span className="min-[22rem]:hidden">Join</span>
+          </Button>
+          <Button onClick={openCreate}>
+            <Plus className="h-4 w-4" /> New group
+          </Button>
+        </div>
       </div>
       <div className="flex flex-col md:min-h-0 md:flex-1">
         <div className="md:min-h-0 md:flex-1 md:overflow-y-auto">
         {groups === null && loadError ? (
           <Card><LoadError what="your groups" message={loadError} onRetry={reload} /></Card>
         ) : groups === null ? (
-          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
             {[...Array(3)].map((_, i) => (
-              <div key={i} className="skeleton h-16 w-full" />
+              <div key={i} className="skeleton h-20 w-full rounded-2xl" />
             ))}
           </div>
         ) : groups.length === 0 ? (
@@ -84,26 +88,29 @@ export default function GroupsPage() {
             />
           </Card>
         ) : (
-          <ul className="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-3">
+          <ul className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
             {groups.map((g) => (
-              <li key={g.id}>
-                <Link href={`/groups/${g.id}`} className={`group-choice group-hue-${g.id % 6} flex min-h-16 items-center gap-3 rounded-xl border border-line bg-card px-3.5 py-2 shadow-card transition-colors hover:bg-subtle`}>
-                  <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[var(--group-soft)] text-[var(--group-ink)]">
-                    <Users className="h-5 w-5" />
+              <li key={g.id} className="min-w-0">
+                <Link href={`/groups/${g.id}`} className={`group-hue-${g.id % 6} flex h-full min-h-20 items-center gap-3 rounded-2xl border border-line bg-card px-4 py-3 shadow-card transition-colors hover:border-line-strong hover:bg-subtle/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-paper`}>
+                  <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-[var(--group-soft)] text-[var(--group-ink)]">
+                    <Users className="h-5 w-5" aria-hidden />
                   </span>
                   <span className="min-w-0 flex-1">
-                    <RowTitle className="!font-semibold" title={g.name}>{g.name}</RowTitle>
-                    <RowMeta>
+                    <RowTitle className="!font-semibold text-ink" title={g.name}>{g.name}</RowTitle>
+                    <span className="mt-0.5 block truncate text-meta leading-snug text-ink-faint">
                       {g.memberCount} {g.memberCount === 1 ? "member" : "members"} · {g.expenseCount}{" "}
                       {g.expenseCount === 1 ? "expense" : "expenses"} · {g.currency}
-                    </RowMeta>
-                    {g.unitNets?.map((unit) => (
-                      <RowMeta key={unit.unitId} className="tnum">
-                        {`${unit.name}: ${unitSummaryText(unit)}`}
+                    </span>
+                    {g.unitNets?.some((unit) => unit.netCents !== 0 || unit.owesCents > 0 || unit.owedCents > 0) && (
+                      <RowMeta className="tnum">
+                        <UnitDebts units={g.unitNets} />
                       </RowMeta>
-                    ))}
+                    )}
                   </span>
-                  <GroupNet cents={g.myNetCents} currency={g.currency} />
+                  <span className="flex shrink-0 items-center gap-1.5 self-center">
+                    <GroupNet cents={g.myNetCents} currency={g.currency} unitNets={g.unitNets} />
+                    <ChevronRight className="h-4 w-4 text-ink-faint" aria-hidden />
+                  </span>
                 </Link>
               </li>
             ))}
@@ -115,7 +122,7 @@ export default function GroupsPage() {
       <Modal open={createOpen} onClose={() => setCreateOpen(false)} title="New group">
         <form onSubmit={create} className="space-y-3">
           <Field label="Group name">
-            <Input value={name} onChange={(e) => setName(e.target.value)} required maxLength={60} placeholder="Tahoe ski trip" data-autofocus />
+            <Input value={name} onChange={(e) => setName(e.target.value)} required maxLength={60} placeholder="e.g. Tahoe ski trip" data-autofocus />
           </Field>
           <Field label="Group currency" hint="Balances are shown in this currency. Expenses in other currencies convert automatically.">
             <Select value={currency} onChange={(e) => setCurrency(e.target.value)}>
@@ -127,7 +134,7 @@ export default function GroupsPage() {
           <ErrorNote message={error} />
           <div className="flex justify-end gap-2">
             <Button type="button" variant="secondary" onClick={() => setCreateOpen(false)}>Cancel</Button>
-            <Button type="submit" busy={busy}>Create group</Button>
+            <Button type="submit" busy={busy} disabled={!name.trim()}>Create group</Button>
           </div>
         </form>
       </Modal>
@@ -140,7 +147,7 @@ export default function GroupsPage() {
           <ErrorNote message={error} />
           <div className="flex justify-end gap-2">
             <Button type="button" variant="secondary" onClick={() => setJoinOpen(false)}>Cancel</Button>
-            <Button type="submit" busy={busy}>Join group</Button>
+            <Button type="submit" busy={busy} disabled={!code.trim()}>Join group</Button>
           </div>
         </form>
       </Modal>

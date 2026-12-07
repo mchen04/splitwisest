@@ -39,8 +39,8 @@ export const viewport: Viewport = {
   initialScale: 1,
   viewportFit: "cover",
   themeColor: [
-    { media: "(prefers-color-scheme: light)", color: "#f5f6f7" }, // ui-token-allow: browser metadata cannot use CSS variables
-    { media: "(prefers-color-scheme: dark)", color: "#131619" }, // ui-token-allow: browser metadata cannot use CSS variables
+    { media: "(prefers-color-scheme: light)", color: "#faf6f1" }, // ui-token-allow: browser metadata cannot use CSS variables
+    { media: "(prefers-color-scheme: dark)", color: "#171318" }, // ui-token-allow: browser metadata cannot use CSS variables
   ],
 };
 

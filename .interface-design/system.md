@@ -2,19 +2,34 @@
 
 ## Foundation
 
-Use flat neutral surfaces, sans-serif text, and a restrained green accent.
+The base is warm paper, deep plum type, a cobalt primary, and coral debt.
+Cards are crisp white on a warm paper canvas, with warm hairline borders.
 Keep color, type, spacing, control size, and elevation tokens in `src/app/globals.css`.
 Use named tokens in components; the Avatar uses a deterministic HSL hue.
-Dark mode changes the same token names and raises card lightness above the canvas.
+Dark mode uses a warm plum-charcoal canvas and raises card lightness above it.
 The saved theme wins; without a saved choice, follow the system theme.
+
+| Token | Light | Dark | Use |
+|---|---|---|---|
+| `paper` | `#faf6f1` | `#171318` | App canvas. |
+| `card` | `#ffffff` | `#211b22` | Cards, sheets, and menus. |
+| `subtle` | `#f3ece5` | `#2d2530` | Hover wash, quiet chips, and fills. |
+| `ink` | `#2a1626` | `#f5efea` | Primary text. |
+| `ink-soft` | `#5c4957` | `#cdbfc7` | Secondary text. |
+| `ink-faint` | `#6c5966` | `#a8999f` | Metadata, at least 4.5:1 on paper, card, and subtle. |
+| `accent` | `#274ec5` | `#6f92ff` | Primary actions, links, active navigation, and unread badges. |
+| `owe` | `#b8442d` | `#f37f6e` | Debts; coral, at least 4.5:1 on paper, card, and `owe-soft`. |
+| `owed` | `#1b7a5e` | `#49d0a2` | Positive balances. |
+| `danger` | `#c4302a` | `#ff7b72` | Destructive actions only. |
 
 Use `accent` for primary actions, links, and active navigation.
 Use `owed` for positive balances, `owe` for debts, and `danger` for destructive actions.
 Pair money colors with a sign or words so color never carries meaning alone.
 Use `tnum` for money and aligned numbers.
+Group hues draw from the same palette: cobalt, coral, emerald, plum, ochre, and violet.
 
-Instrument Sans serves text and money.
-Fraunces serves only the wordmark.
+Instrument Sans serves text, money, and the wordmark.
+The wordmark is `SPLITWISEST` in bold, widely tracked, uppercase plum.
 Use type roles outside `src/components/ui.tsx`:
 
 | Role | Purpose |
@@ -34,6 +49,8 @@ Reuse the primitives in `src/components/ui.tsx`.
 Standard controls use `--control-h`; compact controls use `--control-h-sm`.
 Both become 44 pixels on phones and touch-first screens.
 Use the shared radius, focus-ring, and shadow tokens.
+Buttons, inputs, and menu items use `rounded-xl`; cards and dialogs use `rounded-2xl`.
+Segmented controls are pill tab bars; the active pill uses `bg-accent-soft text-accent-dark`.
 Cards size to their content.
 
 Icon-only controls need an accessible name.
@@ -57,7 +74,9 @@ Show a retry action for failed reads and writes.
 ## Layout
 
 The sidebar appears from 768 pixels and owns the persistent Add expense action.
-Phones use a fixed app frame with bottom navigation.
+Phones use a fixed app frame with a top bar and bottom navigation.
+The top bar centers the wordmark, with a back link on the left and notifications and settings on the right.
+Home keeps its own notifications and settings links, so its top bar omits them.
 Only its content region scrolls; chat scrolls its own message list.
 Navigation hides while the chat composer has focus.
 Login, signup, and recovery can scroll outside this frame.

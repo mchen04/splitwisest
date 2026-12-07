@@ -1,38 +1,26 @@
 @import "tailwindcss";
 
-/* ──────────────────────────────────────────────────────────────────────────
-   Splitsies design tokens — single source of truth.
-   Direction: modern · clean · minimal. Flat, near-neutral surfaces, one sans
-   typeface with tabular figures for money, restrained green accent used as
-   signal, money semantics kept distinct from the brand. No texture, no serif
-   in the UI (the serif lives only in the wordmark via `.font-wordmark`).
-   Never hard-code hex in components — reference these tokens. The single
-   sanctioned exception is the deterministic Avatar hue.
-   ──────────────────────────────────────────────────────────────────────── */
-
 @theme {
-  /* ─── Surfaces (light) — flat, near-neutral, a whisper of warmth ─── */
-  --color-paper: #f5f6f7;        /* app canvas */
-  --color-card: #ffffff;         /* cards, sheets, menus */
-  --color-subtle: #eef0f2;       /* input fills, hover wash, quiet chips */
-  --color-ink: #181b1f;          /* primary text */
-  --color-ink-soft: #545b63;     /* secondary text — AA on card + canvas */
-  --color-ink-faint: #565d64;    /* metadata — ~6.2:1 on the paper canvas / 6.6:1 on cards, comfortably clear of AA 4.5:1 (was #6c747d ≈ 4.4:1) */
-  --color-line: #e5e7ea;         /* hairline borders */
-  --color-line-strong: #d2d6db;  /* stronger dividers */
+  --color-paper: #faf6f1;
+  --color-card: #ffffff;
+  --color-subtle: #f3ece5;
+  --color-ink: #2a1626;
+  --color-ink-soft: #5c4957;
+  --color-ink-faint: #6c5966;
+  --color-line: #ece4dc;
+  --color-line-strong: #d9cec4;
+  --color-line-input: #8f8478;
 
-  /* ─── Brand / accent (green) — buttons, active nav, links ─── */
-  --color-accent: #15795f;
-  --color-accent-soft: #e7f1ed;  /* active-nav pill, subtle fills */
-  --color-accent-dark: #0f5a46;  /* hover / pressed */
+  --color-accent: #274ec5;
+  --color-accent-soft: #e6ecfa;
+  --color-accent-dark: #1d3da0;
   --color-on-accent: #ffffff;
 
-  /* ─── Money semantics (intentionally distinct from the brand green) ─── */
-  --color-owed: #0e8a63;         /* you're owed / positive */
-  --color-owed-soft: #e6f3ed;
-  --color-owe: #c2540f;          /* you owe / negative — warm, not alarm-red */
-  --color-owe-soft: #fbeee3;
-  --color-danger: #d4342a;       /* destructive actions only */
+  --color-owed: #1b7a5e;
+  --color-owed-soft: #e5f4ee;
+  --color-owe: #b8442d;
+  --color-owe-soft: #fcebe8;
+  --color-danger: #c4302a;
   --color-danger-soft: #fceae8;
   --color-on-danger: #ffffff;
 
@@ -42,8 +30,8 @@
   --font-wordmark: var(--font-fraunces), Georgia, serif;
 
   /* ─── Elevation — border-first; one soft shadow reserved for overlays ─── */
-  --shadow-card: 0 1px 2px rgba(20, 23, 28, 0.04);
-  --shadow-pop: 0 10px 30px rgba(20, 23, 28, 0.12), 0 2px 6px rgba(20, 23, 28, 0.06);
+  --shadow-card: 0 1px 2px rgba(42, 22, 38, 0.04), 0 4px 14px rgba(42, 22, 38, 0.03);
+  --shadow-pop: 0 14px 36px rgba(42, 22, 38, 0.14), 0 2px 8px rgba(42, 22, 38, 0.06);
 
   /* ─── Type ramp — one role per step, every size on the 4px baseline.
      The app has no page-title bar, so the section heading is the top of the
@@ -118,42 +106,42 @@
   --overlay-blur: 2px;
 }
 
-/* Dark mode — cool charcoal. Cards LIFT above the canvas (depth comes from a
-   surface-lightness step, not shadows, which are near-invisible in the dark).
-   Money + accent colors are re-tuned for ≥4.5:1 on the dark surface. */
 [data-theme="dark"] {
-  --color-paper: #131619;
-  --color-card: #1c2024;
-  --color-subtle: #262b30;
-  --color-ink: #e9ecef;
-  --color-ink-soft: #aab3bc;
-  --color-ink-faint: #97a0aa;
-  --color-line: #2b3138;
-  --color-line-strong: #3a4149;
+  --color-paper: #171318;
+  --color-card: #211b22;
+  --color-subtle: #2d2530;
+  --color-ink: #f5efea;
+  --color-ink-soft: #cdbfc7;
+  --color-ink-faint: #a8999f;
+  --color-line: #342b36;
+  --color-line-strong: #4a3f4c;
+  --color-line-input: #6f6678;
 
-  --color-accent: #3fb488;
-  --color-accent-soft: #1b362b;
-  --color-accent-dark: #63c79f;
-  --color-on-accent: #07130d;
+  --color-accent: #6f92ff;
+  --color-accent-soft: #1d2647;
+  --color-accent-dark: #9bb3ff;
+  --color-on-accent: #0b1229;
 
-  --color-owed: #35d399;
-  --color-owed-soft: #173a2c;
-  --color-owe: #f0925b;
-  --color-owe-soft: #392619;
-  --color-danger: #f3766b;
-  --color-danger-soft: #3a211e;
+  --color-owed: #49d0a2;
+  --color-owed-soft: #173a2f;
+  --color-owe: #f37f6e;
+  --color-owe-soft: #3d2420;
+  --color-danger: #ff7b72;
+  --color-danger-soft: #3e1f1f;
   --color-on-danger: #2a0f0c;
 
   --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.4);
-  --shadow-pop: 0 10px 30px rgba(0, 0, 0, 0.5), 0 2px 6px rgba(0, 0, 0, 0.4);
+  --shadow-pop: 0 14px 36px rgba(0, 0, 0, 0.55), 0 2px 8px rgba(0, 0, 0, 0.4);
 }
 
 :root {
   color-scheme: light;
   --safe-area-top: env(safe-area-inset-top, 0px);
   --safe-area-bottom: env(safe-area-inset-bottom, 0px);
+  --mobile-nav-h: 4rem;
   --mobile-nav-lift: 0.25rem;
   --nav-h: 2.25rem;              /* 36 — sidebar rows with a mouse */
+  --scrim: rgba(20, 12, 18, 0.42);
 }
 
 /* Touch-first screens get thumb-sized controls at any width (an iPad shows the
@@ -165,14 +153,11 @@
     --nav-h: 2.75rem;
   }
 }
-[data-theme="dark"] { color-scheme: dark; }
+[data-theme="dark"] { color-scheme: dark; --scrim: rgba(0, 0, 0, 0.68); }
 
 html {
-  /* Reserve the scrollbar gutter on every route so the fixed bottom nav keeps
-     one width whether or not the page happens to scroll. */
   overflow-y: auto;
   overflow-x: hidden;
-  scrollbar-gutter: stable;
   background: var(--color-paper);
   color: var(--color-ink);
   font-family: var(--font-body);
@@ -214,7 +199,7 @@ body {
   html:has(.app-frame),
   html:has(.app-frame) body {
     height: 100%;
-    overflow: hidden;
+    overflow: clip;
   }
 
   .app-frame {
@@ -226,7 +211,7 @@ body {
     padding-top: var(--safe-area-top);
     display: flex;
     flex-direction: column;
-    overflow: hidden;
+    overflow: clip;
   }
 
   /* The one scrolling region. `min-height: 0` is what lets it shrink below its
@@ -264,7 +249,8 @@ body {
   z-index: 60;
   left: 0;
   right: 0;
-  bottom: calc(var(--safe-area-bottom) + 5rem);
+  top: calc(var(--safe-area-top) + 4rem);
+  bottom: auto;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -273,28 +259,64 @@ body {
   pointer-events: none;
 }
 
+@media (max-width: 47.999rem) {
+  .toast-region {
+    position: static;
+    flex: 0 0 auto;
+    width: 100%;
+    max-width: none;
+    top: auto;
+    right: auto;
+    bottom: auto;
+    left: auto;
+    padding: 0.5rem 0.75rem 0;
+    align-items: stretch;
+    overflow: visible;
+  }
+
+  .toast-region:empty {
+    padding: 0;
+    gap: 0;
+  }
+
+  .toast-region .rise-in {
+    animation: fade-in 0.18s ease-out both;
+  }
+}
+
 @media (min-width: 48rem) {
   .toast-region {
+    position: static;
+    flex: 0 0 auto;
+    width: auto;
+    max-width: none;
     left: auto;
-    bottom: 1.5rem;
-    right: 1.5rem;
-    align-items: flex-end;
+    top: auto;
+    right: auto;
+    bottom: auto;
+    margin-left: 15rem;
+    padding: 0.5rem 1.5rem 0;
+    align-items: center;
+  }
+
+  .toast-region:empty {
+    padding: 0;
   }
 }
 
 /* A stable color gives each group its own workspace identity. */
-.group-hue-0 { --group-color: #15795f; --group-soft: #dff0e9; --group-ink: #0d503e; --group-muted: #42685d; }
-.group-hue-1 { --group-color: #3767a6; --group-soft: #e1ebf7; --group-ink: #254b7c; --group-muted: #526b89; }
-.group-hue-2 { --group-color: #9a5b18; --group-soft: #f7e8d4; --group-ink: #70400f; --group-muted: #7d654b; }
-.group-hue-3 { --group-color: #7552a3; --group-soft: #ece4f6; --group-ink: #55397b; --group-muted: #71627f; }
-.group-hue-4 { --group-color: #a4465c; --group-soft: #f6e2e7; --group-ink: #793244; --group-muted: #805e67; }
-.group-hue-5 { --group-color: #32767f; --group-soft: #ddf0f1; --group-ink: #22545b; --group-muted: #4f7074; }
+.group-hue-0 { --group-color: #274ec5; --group-soft: #e6ecfa; --group-ink: #1d3da0; --group-muted: #4f5d86; }
+.group-hue-1 { --group-color: #9a6a12; --group-soft: #f7ecd6; --group-ink: #6b4a0c; --group-muted: #7a6a4f; }
+.group-hue-2 { --group-color: #256c86; --group-soft: #e1f0f5; --group-ink: #174b5e; --group-muted: #4b6b76; }
+.group-hue-3 { --group-color: #7a3f6e; --group-soft: #f3e5ef; --group-ink: #5a2c51; --group-muted: #735f6e; }
+.group-hue-4 { --group-color: #2f7a54; --group-soft: #e3f3ea; --group-ink: #1f593b; --group-muted: #4e7360; }
+.group-hue-5 { --group-color: #5a4db5; --group-soft: #ebe8f8; --group-ink: #42388a; --group-muted: #686286; }
 
 .group-context {
-  border: 1px solid color-mix(in srgb, var(--group-color) 20%, var(--color-line));
-  border-top: 4px solid var(--group-color);
-  border-radius: 0.875rem;
-  background: var(--group-soft);
+  border: 1px solid var(--color-line);
+  border-left: 4px solid var(--group-color);
+  border-radius: 1rem;
+  background: var(--color-card);
   padding: 0.75rem;
   box-shadow: var(--shadow-card);
 }
@@ -314,6 +336,7 @@ body {
 
 .group-choice {
   border-left: 3px solid var(--group-color);
+  background: var(--color-card);
 }
 
 /* The control wash is a white veil over the group's color. On the dark canvas
@@ -336,6 +359,10 @@ body {
   --group-ink: var(--color-ink);
   --group-muted: var(--color-ink-soft);
 }
+
+[data-theme="dark"] .group-hue-1 { --group-color: #d9a441; }
+[data-theme="dark"] .group-hue-2 { --group-color: #54a9c2; }
+[data-theme="dark"] .group-hue-4 { --group-color: #57b887; }
 
 /* The wordmark is the only place the serif survives — a small mark of identity
    against an otherwise all-sans, modern UI. */
@@ -372,7 +399,7 @@ body {
   100% { background-position: 400px 0; }
 }
 .skeleton {
-  background: linear-gradient(90deg, #eceef0 25%, #f4f5f6 50%, #eceef0 75%);
+  background: linear-gradient(90deg, #efe8e0 25%, #f7f2ec 50%, #efe8e0 75%);
   background-size: 800px 100%;
   animation: shimmer 1.4s linear infinite;
   border-radius: 8px;
@@ -381,12 +408,14 @@ body {
 }
 
 [data-theme="dark"] .skeleton {
-  background: linear-gradient(90deg, #21262b 25%, #2a3035 50%, #21262b 75%);
+  background: linear-gradient(90deg, #241e26 25%, #2e2631 50%, #241e26 75%);
   background-size: 800px 100%;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .rise-in, .fade-in, .skeleton { animation: none; }
+  .rise-in, .fade-in, .skeleton, .toast-region .rise-in { animation: none; }
 }
 
 input[type="date"] { min-height: var(--control-h); }
+input[type="date"]::-webkit-datetime-edit { padding: 0; }
+input[type="date"]::-webkit-date-and-time-value { text-align: left; }

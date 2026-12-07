@@ -3,7 +3,7 @@ import { readGroup } from "@/app/api/_lib/read-group";
 import { NextRequest } from "next/server";
 import { sql } from "@/lib/db";
 import { intParam } from "@/lib/api";
-import { activityActionText } from "@/lib/activity";
+import { activityActionText, activityPartyId } from "@/lib/activity";
 
 type Ctx = { params: Promise<{ id: string }> };
 
@@ -15,14 +15,19 @@ export const GET = privateHandler(async (req: NextRequest, { params }: Ctx) => {
     WHERE a.group_id = ${groupId} AND a.id > ${since}
     ORDER BY a.id DESC LIMIT 100`]);
   return privateJson(req, {
-    activity: rows.map((a) => ({
-      id: Number(a.id),
-      type: a.type,
-      summary: a.summary,
-      actorId: Number(a.actor_id),
-      actorName: a.display_name,
-      actionText: activityActionText({ summary: a.summary, actorName: a.display_name, data: a.data }),
-      createdAt: a.created_at,
-    })),
+    activity: rows.map((a) => {
+      const data = a.data && typeof a.data === "object" ? a.data as Record<string, unknown> : {};
+      return {
+        id: Number(a.id),
+        type: a.type,
+        summary: a.summary,
+        actorId: Number(a.actor_id),
+        actorName: a.display_name,
+        actionText: activityActionText({ summary: a.summary, actorName: a.display_name, data: a.data }),
+        payerId: activityPartyId(data.payerId),
+        recipientId: activityPartyId(data.recipientId),
+        createdAt: a.created_at,
+      };
+    }),
   });
 });

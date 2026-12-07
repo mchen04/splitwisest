@@ -141,7 +141,7 @@ export async function recordGroupSettlement(
     a AS (
       INSERT INTO activity (group_id, actor_id, type, summary, data)
       SELECT ${groupId}, ${createdBy}, 'settlement.recorded', ${summary},
-        jsonb_build_object('settlementId', s.id, 'actionText', ${summary}::text)
+        jsonb_build_object('settlementId', s.id, 'payerId', ${body.payerId}::bigint, 'recipientId', ${body.recipientId}::bigint, 'actionText', ${summary}::text)
       FROM s
       RETURNING 1
     )
@@ -224,6 +224,8 @@ export async function recordDirectSettlement(
         jsonb_build_object(
           'visibleUserIds', to_jsonb(ARRAY[${String(body.payerId)}::text, ${String(body.recipientId)}::text]),
           'settlementId', s.id,
+          'payerId', ${body.payerId}::bigint,
+          'recipientId', ${body.recipientId}::bigint,
           'actionText', ${summary}::text
         )
       FROM s

@@ -13,7 +13,7 @@ type Ctx = { params: Promise<{ id: string }> };
 
 function buildCompleteQuery(groupId: ReturnType<typeof sql> | number) {
   return sql`
-    SELECT e.converted_cents, e.expense_date, p.display_name AS payer_name,
+    SELECT e.converted_cents, to_char(e.expense_date, 'YYYY-MM-DD') AS expense_date_text, p.display_name AS payer_name,
       c.name AS category_name, e.unit_id, gu.name AS unit_name
     FROM expenses e
     JOIN users p ON p.id = e.payer_id
@@ -30,7 +30,8 @@ function buildPageQuery(
 ) {
   const { text, categoryId, payerId, from, to } = filters;
   return sql`
-    SELECT e.id, e.title, e.amount_cents, e.currency, e.converted_cents, e.expense_date,
+    SELECT e.id, e.title, e.amount_cents, e.currency, e.converted_cents,
+      to_char(e.expense_date, 'YYYY-MM-DD') AS expense_date_text,
       e.payer_id,
       to_char(e.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS updated_at_token,
       p.display_name AS payer_name, c.name AS category_name,
@@ -102,7 +103,7 @@ export const GET = privateHandler(async (req: NextRequest, { params }: Ctx) => {
       hasMore: false,
       expenses: rows.map((e) => ({
         convertedCents: Number(e.converted_cents),
-        date: e.expense_date,
+        date: e.expense_date_text,
         payerName: e.payer_name,
         categoryName: e.category_name,
         unitId: e.unit_id === null ? null : Number(e.unit_id),
@@ -121,7 +122,7 @@ export const GET = privateHandler(async (req: NextRequest, { params }: Ctx) => {
       amountCents: Number(e.amount_cents),
       currency: e.currency,
       convertedCents: Number(e.converted_cents),
-      date: e.expense_date,
+      date: e.expense_date_text,
       payerId: Number(e.payer_id),
       payerName: e.payer_name,
       categoryName: e.category_name,

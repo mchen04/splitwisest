@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { RefreshCcw } from "lucide-react";
 import { api, useFormState, amountInputToCents, localDateStr } from "@/lib/client";
 import { Button, Field, Input, Select, Modal, ErrorNote, toast } from "./ui";
 import { Member } from "./expense-form";
@@ -92,8 +93,18 @@ export function RecurringModal({
   }
 
   return (
-    <Modal open={open} onClose={onClose} title={existing ? "Edit recurring expense" : "Add recurring expense"}>
-      <form onSubmit={submit} className="space-y-3">
+    <Modal
+      open={open}
+      onClose={onClose}
+      title={existing ? "Edit recurring expense" : "Add recurring expense"}
+      footer={
+        <>
+          <Button type="button" variant="secondary" onClick={onClose}>Cancel</Button>
+          <Button type="submit" form="recurring-form" busy={busy}>{existing ? "Save changes" : "Add recurring"}</Button>
+        </>
+      }
+    >
+      <form id="recurring-form" onSubmit={submit} className="space-y-3">
         <Field label="Title">
           <Input value={title} onChange={(e) => setTitle(e.target.value)} required maxLength={120} placeholder="Rent" data-autofocus />
         </Field>
@@ -122,14 +133,11 @@ export function RecurringModal({
             <Input type="date" value={startDate} onChange={(e) => setStartDate(e.target.value)} required />
           </Field>
         </div>
-        <p className="text-meta text-ink-faint">
+        <p className="flex items-start gap-2 rounded-xl bg-accent-soft/60 px-3.5 py-2.5 text-body text-ink-soft">
+          <RefreshCcw className="mt-0.5 h-4 w-4 shrink-0 text-accent" aria-hidden />
           Splits equally among all current group members each time it runs.
         </p>
         <ErrorNote message={error} />
-        <div className="flex justify-end gap-2">
-          <Button type="button" variant="secondary" onClick={onClose}>Cancel</Button>
-          <Button type="submit" busy={busy}>{existing ? "Save changes" : "Add recurring"}</Button>
-        </div>
       </form>
     </Modal>
   );

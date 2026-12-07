@@ -3,11 +3,11 @@
 import { Suspense, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import { ScrollText } from "lucide-react";
-import { fmtTime, markRead, useApiData, useSync } from "@/lib/client";
+import { ChevronRight, ScrollText, UserRound, Users } from "lucide-react";
+import { fmtTime, markRead, useApiData, useMe, useSync } from "@/lib/client";
 import { AppShell } from "@/components/shell";
 import { Card, EmptyState, Button, LoadError, SectionLabel } from "@/components/ui";
-import { ActivitySummary } from "@/components/activity-summary";
+import { ActivityIcon, ActivitySummary } from "@/components/activity-summary";
 import { TARGET_ROW_CLASS, positiveRecordId, rowMatchesId } from "@/components/ai-chat/record-targets";
 
 // Calendar-day bucket for the feed, so events scan by day instead of as one wall.
@@ -37,6 +37,8 @@ interface Activity {
   actionText: string;
   type: string;
   summary: string;
+  payerId: number | null;
+  recipientId: number | null;
   createdAt: string;
 }
 
@@ -45,6 +47,7 @@ export default function ActivityPage() {
 }
 
 function ActivityFeed() {
+  const me = useMe();
   const [limit, setLimit] = useState(50);
   const params = useSearchParams();
   const targetActivityId = positiveRecordId(params.get("activity"));
@@ -54,14 +57,22 @@ function ActivityFeed() {
   );
   const activity = data?.activity ?? null;
   const hasMore = data?.hasMore ?? false;
+  const markedRef = useRef(0);
 
   useEffect(() => {
     const maxId = activity?.reduce((max, item) => Math.max(max, item.id), 0) ?? 0;
-    if (maxId > 0) markRead("activity", maxId);
+    if (maxId > markedRef.current) {
+      markedRef.current = maxId;
+      void markRead("activity", maxId);
+    }
   }, [activity]);
   useSync((c, prev) => {
     if (c.activityCursor !== prev.activityCursor) reload();
-  });
+    if (c.activityCursor > markedRef.current) {
+      markedRef.current = c.activityCursor;
+      void markRead("activity", c.activityCursor);
+    }
+  }, true);
   useEffect(() => {
     if (targetActivityId === null || !activity || focusedActivity.current === targetActivityId) return;
     const element = document.getElementById(`activity-${targetActivityId}`);
@@ -72,8 +83,9 @@ function ActivityFeed() {
   }, [targetActivityId, activity]);
 
   return (
-    <AppShell title="Activity">
-      <Card className="flex flex-col md:min-h-0 md:flex-1">
+    <AppShell>
+      <h1 className="mb-3 px-1 text-title font-bold tracking-tight text-ink md:shrink-0">Activity</h1>
+      <Card className="flex flex-col overflow-hidden md:min-h-0 md:flex-1">
         <div className="md:min-h-0 md:flex-1 md:overflow-y-auto">
           {activity === null && error ? (
             <LoadError what="activity" message={error} onRetry={reload} />
@@ -86,6 +98,13 @@ function ActivityFeed() {
               {activity.map((a, i) => {
                 const showDay = i === 0 || dayLabel(a.createdAt) !== dayLabel(activity[i - 1].createdAt);
                 const target = rowMatchesId(a, targetActivityId);
+                const otherUserId = a.type === "settlement.recorded" && a.groupId === null
+                  ? me && a.payerId === me.id
+                    ? a.recipientId
+                    : me && a.recipientId === me.id
+                      ? a.payerId
+                      : null
+                  : null;
                 return (
                   <li
                     key={a.id}
@@ -94,17 +113,47 @@ function ActivityFeed() {
                     className={`border-b border-line focus-visible:outline-none last:border-0 ${target ? TARGET_ROW_CLASS : ""}`}
                   >
                     {showDay && (
-                      <SectionLabel className="border-b border-line bg-subtle px-4 py-1">{dayLabel(a.createdAt)}</SectionLabel>
+                      <SectionLabel className="border-b border-line bg-subtle/60 px-4 py-1.5">{dayLabel(a.createdAt)}</SectionLabel>
                     )}
-                    <div className="px-4 py-2">
-                      <ActivitySummary activity={a} />
-                      <p className="text-meta text-ink-faint">
-                        {/* The group opens on its own activity, where this event sits in context. */}
-                        {a.groupName && a.groupId ? (
-                          <><Link href={`/groups/${a.groupId}?tab=activity`} className="font-medium text-ink-soft hover:text-accent-dark hover:underline">{a.groupName}</Link>{" · "}</>
-                        ) : a.groupName ? `${a.groupName} · ` : ""}
-                        <time dateTime={a.createdAt} title={fmtTime(a.createdAt)}>{timeOnly(a.createdAt)}</time>
-                      </p>
+                    <div className="flex items-start gap-3 py-3 pl-4 pr-2">
+                      <ActivityIcon type={a.type} />
+                      <div className="min-w-0 flex-1 pt-0.5">
+                        <div className="flex items-start justify-between gap-3">
+                          <ActivitySummary activity={a} meId={me?.id} meName={me?.displayName} />
+                          <time dateTime={a.createdAt} title={fmtTime(a.createdAt)} className="shrink-0 pt-0.5 text-meta text-ink-faint">
+                            {timeOnly(a.createdAt)}
+                          </time>
+                        </div>
+                        <p className="mt-0.5 flex items-center gap-1 text-meta text-ink-faint">
+                          {a.groupName ? <Users className="h-3 w-3 shrink-0" aria-hidden /> : <UserRound className="h-3 w-3 shrink-0" aria-hidden />}
+                          {a.groupName ? (
+                            a.groupId ? (
+                              <Link href={`/groups/${a.groupId}?tab=activity`} className="truncate font-medium text-ink-soft hover:text-accent-dark hover:underline">{a.groupName}</Link>
+                            ) : <span className="truncate">{a.groupName}</span>
+                          ) : <span className="truncate">Direct</span>}
+                        </p>
+                      </div>
+                      {a.groupId ? (
+                        <Link
+                          href={`/groups/${a.groupId}?tab=activity`}
+                          aria-label={`Open ${a.groupName ?? "group"} activity`}
+                          tabIndex={-1}
+                          className="inline-flex h-[var(--control-h-sm)] w-[var(--control-h-sm)] shrink-0 items-center justify-center self-center rounded-xl text-ink-faint transition-colors hover:bg-subtle hover:text-ink"
+                        >
+                          <ChevronRight className="h-4 w-4" aria-hidden />
+                        </Link>
+                      ) : otherUserId !== null ? (
+                        <Link
+                          href={`/people/${otherUserId}`}
+                          aria-label="Open person"
+                          tabIndex={-1}
+                          className="inline-flex h-[var(--control-h-sm)] w-[var(--control-h-sm)] shrink-0 items-center justify-center self-center rounded-xl text-ink-faint transition-colors hover:bg-subtle hover:text-ink"
+                        >
+                          <ChevronRight className="h-4 w-4" aria-hidden />
+                        </Link>
+                      ) : (
+                        <span className="w-[var(--control-h-sm)] shrink-0" aria-hidden />
+                      )}
                     </div>
                   </li>
                 );

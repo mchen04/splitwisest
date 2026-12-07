@@ -47,17 +47,22 @@ export const GET = privateHandler(async (req?: NextRequest) => {
     WHERE f.user_a = ${userId} OR f.user_b = ${userId}`,
     sql`
     SELECT g.id, g.name, c.id AS conversation_id,
-      lm.id AS last_id, lm.role AS last_role, lm.body AS last_body, lm.created_at AS last_at,
+      lm.id AS last_id, lm.role AS last_role,
+      CASE WHEN ld.state = 'cancelled' THEN 'Cancelled expense preview' ELSE lm.body END AS last_body,
+      lm.created_at AS last_at,
       lm.source_refs AS last_source_refs, lm.evidence_links AS last_evidence_links,
       ad.draft_id, ad.draft_source_refs, ad.draft_group_id
     FROM groups g
     JOIN group_members gm ON gm.group_id = g.id AND gm.user_id = ${userId}
     LEFT JOIN ai_chat_conversations c ON c.group_id = g.id AND c.user_id = ${userId}
     LEFT JOIN LATERAL (
-      SELECT m.id, m.role, m.body, m.created_at, m.source_refs, m.evidence_links FROM ai_chat_messages m
+      SELECT m.id, m.role, m.body, m.created_at, m.source_refs, m.evidence_links, m.router_meta FROM ai_chat_messages m
       WHERE m.conversation_id = c.id
       ORDER BY m.id DESC LIMIT 1
     ) lm ON TRUE
+    LEFT JOIN ai_chat_drafts ld ON ld.conversation_id = c.id AND ld.user_id = ${userId}
+      AND ld.id = CASE WHEN (lm.router_meta->>'draftId') ~ '^[0-9]+$'
+        THEN (lm.router_meta->>'draftId')::bigint ELSE NULL END
     LEFT JOIN LATERAL (
       SELECT d.id AS draft_id, d.source_refs AS draft_source_refs, d.group_id AS draft_group_id
       FROM ai_chat_drafts d

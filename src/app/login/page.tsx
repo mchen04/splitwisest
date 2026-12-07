@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { api, ApiClientError } from "@/lib/client";
@@ -13,6 +13,7 @@ export default function LoginPage() {
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const usernameRef = useRef<HTMLInputElement>(null);
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
@@ -25,21 +26,24 @@ export default function LoginPage() {
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : "Could not log in");
       setBusy(false);
+      usernameRef.current?.focus();
     }
   }
 
   return (
     <AuthFrame>
-      <h1 className="text-title font-semibold tracking-tight">Welcome back</h1>
+      <h1 className="text-title font-semibold tracking-tight text-ink">Welcome back</h1>
       <p className="mt-1 text-body text-ink-soft">Log in to pick up where your group left off.</p>
       <form onSubmit={submit} className="mt-6 space-y-4">
         <Field label="Username">
           <Input
+            ref={usernameRef}
             value={username}
             onChange={(e) => setUsername(e.target.value)}
             autoComplete="username"
             autoFocus
             required
+            aria-invalid={error ? true : undefined}
           />
         </Field>
         <Field label="Password">
@@ -49,6 +53,7 @@ export default function LoginPage() {
             onChange={(e) => setPassword(e.target.value)}
             autoComplete="current-password"
             required
+            aria-invalid={error ? true : undefined}
           />
         </Field>
         <ErrorNote message={error} />
@@ -56,8 +61,8 @@ export default function LoginPage() {
           Log in
         </Button>
       </form>
-      <div className="mt-4 flex items-center justify-between text-body">
-        <Link href="/recover" className="whitespace-nowrap text-ink-soft hover:text-accent">
+      <div className="mt-6 flex items-center justify-between gap-3 border-t border-line pt-5 text-body">
+        <Link href="/recover" className="whitespace-nowrap font-medium text-accent hover:text-accent-dark">
           Forgot password?
         </Link>
         <Link href="/signup" className="whitespace-nowrap font-semibold text-accent hover:text-accent-dark">
