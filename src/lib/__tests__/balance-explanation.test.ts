@@ -14,6 +14,7 @@ import {
   buildRelatedBalanceEntries,
   loadDirectBalanceExplanation,
   loadGroupBalanceExplanation,
+  trimSettledHistory,
   type BalanceExplanation,
 } from "../balance-explanation";
 import type { DebtExplanation } from "../ai-debt-explanation";
@@ -374,5 +375,89 @@ describe("simplified group explanation related activity", () => {
 
     expect(result.relatedEntries).toBeUndefined();
     expect(db.sql).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("settled history trimming", () => {
+  it("trims everything up to and including the most recent $0.00 running balance", () => {
+    const result = buildGroupBalanceExplanation(debt({
+      expenses: [
+        { id: 1, title: "Old brunch", date: "2026-10-01", payerId: 2, convertedCents: 4000, viewerShareCents: 2000, counterpartyShareCents: 2000, rounded: false },
+        { id: 2, title: "New ramen", date: "2026-12-01", payerId: 2, convertedCents: 3600, viewerShareCents: 1800, counterpartyShareCents: 1800, rounded: false },
+      ],
+      repayments: [
+        { id: 10, payerId: 1, recipientId: 2, convertedCents: 2000, date: "2026-10-05" },
+      ],
+      canonicalSignedCents: -1800,
+      canonicalTransferCents: 1800,
+      directBilateralNetCents: -1800,
+    }), names);
+
+    expect(result.entries.map((entry) => entry.title)).toEqual(["New ramen"]);
+    expect(result.earlierEntries?.map((entry) => entry.title)).toEqual(["Old brunch", "Payment"]);
+    expect(sum(result)).toBe(-1800);
+  });
+
+  it("summarizes long partial-payoff history through the latest repayment into a single carry-forward line", () => {
+    const result = buildGroupBalanceExplanation(debt({
+      expenses: [
+        { id: 1, title: "Dinner 1", date: "2026-10-01", payerId: 2, convertedCents: 2000, viewerShareCents: 1000, counterpartyShareCents: 1000, rounded: false },
+        { id: 2, title: "Dinner 2", date: "2026-10-05", payerId: 2, convertedCents: 2000, viewerShareCents: 1000, counterpartyShareCents: 1000, rounded: false },
+        { id: 3, title: "Dinner 3", date: "2026-10-10", payerId: 2, convertedCents: 2000, viewerShareCents: 1000, counterpartyShareCents: 1000, rounded: false },
+        { id: 4, title: "Dinner 4", date: "2026-10-15", payerId: 2, convertedCents: 2000, viewerShareCents: 1000, counterpartyShareCents: 1000, rounded: false },
+        { id: 5, title: "Dinner 5", date: "2026-10-20", payerId: 2, convertedCents: 2000, viewerShareCents: 1000, counterpartyShareCents: 1000, rounded: false },
+        { id: 6, title: "Recent sushi", date: "2026-12-01", payerId: 2, convertedCents: 3000, viewerShareCents: 1500, counterpartyShareCents: 1500, rounded: false },
+      ],
+      repayments: [
+        { id: 20, payerId: 1, recipientId: 2, convertedCents: 4200, date: "2026-11-01" },
+      ],
+      canonicalSignedCents: -2300,
+      canonicalTransferCents: 2300,
+      directBilateralNetCents: -2300,
+    }), names);
+
+    expect(result.entries).toHaveLength(2);
+    expect(result.entries[0]).toMatchObject({
+      kind: "carry_forward",
+      title: "Earlier balance (6 items)",
+      date: "2026-11-01",
+      signedCents: -800,
+    });
+    expect(result.entries[1]).toMatchObject({
+      kind: "expense",
+      title: "Recent sushi",
+      signedCents: -1500,
+    });
+    expect(result.earlierEntries).toHaveLength(6);
+    expect(sum(result)).toBe(-2300);
+  });
+
+  it("preserves exact group simplification reconciliation after trimming settled history", () => {
+    const result = buildGroupBalanceExplanation(debt({
+      expenses: [
+        { id: 1, title: "Old coffee", date: "2026-10-01", payerId: 2, convertedCents: 1000, viewerShareCents: 500, counterpartyShareCents: 500, rounded: false },
+        { id: 2, title: "Recent dinner", date: "2026-12-01", payerId: 2, convertedCents: 2000, viewerShareCents: 1000, counterpartyShareCents: 1000, rounded: false },
+      ],
+      repayments: [
+        { id: 10, payerId: 1, recipientId: 2, convertedCents: 500, date: "2026-10-02" },
+      ],
+      canonicalSignedCents: -1800,
+      canonicalTransferCents: 1800,
+      directBilateralNetCents: -1000,
+      nettingDeltaCents: -800,
+    }), names);
+
+    expect(result.entries.map((entry) => entry.kind)).toEqual(["expense", "simplification"]);
+    expect(result.earlierEntries).toHaveLength(2);
+    expect(sum(result)).toBe(-1800);
+  });
+
+  it("keeps short unsettled history untouched", () => {
+    const trimmed = trimSettledHistory([
+      { kind: "expense", id: 1, title: "Lunch", date: "2026-12-01", signedCents: -1200, detail: "", href: null },
+      { kind: "repayment", id: 2, title: "Payment", date: "2026-12-02", signedCents: 500, detail: "", href: null },
+    ]);
+    expect(trimmed.active).toHaveLength(2);
+    expect(trimmed.earlier).toHaveLength(0);
   });
 });

@@ -5,7 +5,7 @@ import dynamic from "next/dynamic";
 import Link from "next/link";
 import {
   ArrowRight, Bell, Check, CheckCircle2, ChevronDown, ChevronRight, CreditCard,
-  HandCoins, Receipt, Scale, UserRound,
+  HandCoins, History, Receipt, Scale, UserRound,
 } from "lucide-react";
 import { fmtMoney, forgetReads, useApiData, useSync } from "@/lib/client";
 import { AppShell, useOffline } from "@/components/shell";
@@ -28,7 +28,7 @@ interface Friend {
 }
 
 interface BalanceExplanationEntry {
-  kind: "expense" | "repayment" | "adjustment" | "simplification";
+  kind: "expense" | "repayment" | "adjustment" | "simplification" | "carry_forward";
   id: number | null;
   title: string;
   date: string | null;
@@ -58,6 +58,7 @@ interface BalanceExplanationData {
   direction: "viewer_owes_counterparty" | "counterparty_owes_viewer" | "settled";
   simplified: boolean;
   entries: BalanceExplanationEntry[];
+  earlierEntries?: BalanceExplanationEntry[];
   relatedEntries?: BalanceExplanationEntry[];
   simplificationPath?: SimplificationPath;
   disclosures: string[];
@@ -359,6 +360,7 @@ function PersonBreakdownPanel({
   const currency = obligation.currency;
   const path = `/api/balances/explain?friendId=${friend.id}${obligation.groupId !== null ? `&groupId=${obligation.groupId}` : ""}&currency=${encodeURIComponent(currency)}`;
   const { data, error, reload, reloadFresh } = useApiData<BalanceExplanationData>(path, 0, { sync: false });
+  const [showEarlier, setShowEarlier] = useState(false);
 
   useEffect(() => {
     if (revision > 0) {
@@ -494,6 +496,35 @@ function PersonBreakdownPanel({
             </span>
           </div>
 
+          {data.earlierEntries && data.earlierEntries.length > 0 && (
+            <div className="pt-0.5">
+              <button
+                type="button"
+                onClick={() => setShowEarlier((open) => !open)}
+                aria-expanded={showEarlier}
+                className="inline-flex min-h-[var(--control-h-sm)] items-center gap-1.5 rounded-lg px-1.5 text-meta font-medium text-ink-faint transition-colors hover:text-ink focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+              >
+                <ChevronDown className={`h-3.5 w-3.5 transition-transform ${showEarlier ? "rotate-180" : ""}`} aria-hidden />
+                {showEarlier
+                  ? "Hide earlier settled history"
+                  : `Show earlier settled history (${data.earlierEntries.length})`}
+              </button>
+              {showEarlier && (
+                <ul className="mt-1.5 space-y-1.5 opacity-80">
+                  {data.earlierEntries.map((entry) => (
+                    <ExplanationRow
+                      key={`earlier-${entry.kind}-${entry.id ?? entry.title}`}
+                      entry={entry}
+                      currency={currency}
+                      owesDirection={owesDirection}
+                      creditor={creditor}
+                    />
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+
           <div className="flex flex-wrap items-center gap-2 pt-0.5">
             <Button
               type="button"
@@ -541,7 +572,13 @@ function ExplanationRow({
   creditor?: boolean;
   supporting?: boolean;
 }) {
-  const Icon = entry.kind === "expense" ? Receipt : entry.kind === "repayment" ? CreditCard : Scale;
+  const Icon = entry.kind === "expense"
+    ? Receipt
+    : entry.kind === "repayment"
+      ? CreditCard
+      : entry.kind === "carry_forward"
+        ? History
+        : Scale;
   const contribution = creditor || !owesDirection ? entry.signedCents : -entry.signedCents;
   const tone = contribution === 0
     ? "text-ink-faint"

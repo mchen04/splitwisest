@@ -8,7 +8,7 @@ import {
 } from "./ai-debt-explanation";
 import { fmtMoney } from "./money";
 
-export type BalanceExplanationKind = "expense" | "repayment" | "adjustment" | "simplification";
+export type BalanceExplanationKind = "expense" | "repayment" | "adjustment" | "simplification" | "carry_forward";
 
 export interface BalanceExplanationEntry {
   kind: BalanceExplanationKind;
@@ -41,9 +41,69 @@ export interface BalanceExplanation {
   direction: DebtDirection;
   simplified: boolean;
   entries: BalanceExplanationEntry[];
+  earlierEntries?: BalanceExplanationEntry[];
   relatedEntries?: BalanceExplanationEntry[];
   simplificationPath?: SimplificationPath;
   disclosures: string[];
+}
+
+const CARRY_FORWARD_THRESHOLD = 6;
+
+export function trimSettledHistory(bilateralEntries: BalanceExplanationEntry[]): {
+  active: BalanceExplanationEntry[];
+  earlier: BalanceExplanationEntry[];
+} {
+  if (bilateralEntries.length === 0) return { active: [], earlier: [] };
+  const kindOrder = (kind: BalanceExplanationKind) => (kind === "expense" ? 0 : 1);
+  const sorted = [...bilateralEntries].sort((a, b) =>
+    (a.date ?? "").localeCompare(b.date ?? "")
+    || kindOrder(a.kind) - kindOrder(b.kind)
+    || (a.id ?? 0) - (b.id ?? 0)
+  );
+
+  let running = 0;
+  let lastZeroIndex = -1;
+  for (let i = 0; i < sorted.length; i++) {
+    running += sorted[i].signedCents;
+    if (running === 0) lastZeroIndex = i;
+  }
+
+  if (lastZeroIndex >= 0) {
+    return {
+      active: sorted.slice(lastZeroIndex + 1),
+      earlier: sorted.slice(0, lastZeroIndex + 1),
+    };
+  }
+
+  if (sorted.length > CARRY_FORWARD_THRESHOLD) {
+    let lastRepaymentIndex = -1;
+    for (let i = sorted.length - 1; i >= 0; i--) {
+      if (sorted[i].kind === "repayment") {
+        lastRepaymentIndex = i;
+        break;
+      }
+    }
+    if (lastRepaymentIndex >= 1) {
+      const earlier = sorted.slice(0, lastRepaymentIndex + 1);
+      const carryForwardCents = earlier.reduce((sum, entry) => sum + entry.signedCents, 0);
+      const cutoffDate = earlier[earlier.length - 1].date;
+      const carryForward: BalanceExplanationEntry = {
+        kind: "carry_forward",
+        id: null,
+        title: `Earlier balance (${earlier.length} items)`,
+        date: cutoffDate,
+        signedCents: carryForwardCents,
+        detail: cutoffDate ? `Net balance through ${cutoffDate}` : "Net earlier balance",
+        href: null,
+      };
+      return {
+        active: [carryForward, ...sorted.slice(lastRepaymentIndex + 1)],
+        earlier,
+      };
+    }
+  }
+
+  return { active: sorted, earlier: [] };
 }
 
 function nameFor(names: Map<number, string>, userId: number, viewerId: number): string {
@@ -62,10 +122,11 @@ export function buildGroupBalanceExplanation(
   explanation: DebtExplanation,
   names: Map<number, string>,
 ): BalanceExplanation {
-  const entries: BalanceExplanationEntry[] = [];
+  const bilateralEntries: BalanceExplanationEntry[] = [];
+  const trailingEntries: BalanceExplanationEntry[] = [];
 
   for (const expense of explanation.expenses) {
-    entries.push({
+    bilateralEntries.push({
       kind: "expense",
       id: expense.id,
       title: expense.title,
@@ -79,7 +140,7 @@ export function buildGroupBalanceExplanation(
   }
 
   for (const repayment of explanation.repayments) {
-    entries.push({
+    bilateralEntries.push({
       kind: "repayment",
       id: repayment.id,
       title: "Payment",
@@ -94,7 +155,7 @@ export function buildGroupBalanceExplanation(
 
   for (const adjustment of explanation.adjustments) {
     if (adjustment.kind !== "one_to_one" || adjustment.viewerCents === 0) continue;
-    entries.push({
+    trailingEntries.push({
       kind: "adjustment",
       id: adjustment.id,
       title: adjustment.title,
@@ -106,7 +167,7 @@ export function buildGroupBalanceExplanation(
   }
 
   if (explanation.nettingDeltaCents !== 0) {
-    entries.push({
+    trailingEntries.push({
       kind: "simplification",
       id: null,
       title: "Group simplification",
@@ -116,6 +177,9 @@ export function buildGroupBalanceExplanation(
       href: `/groups/${explanation.groupId}?tab=balances`,
     });
   }
+
+  const trimmed = trimSettledHistory(bilateralEntries);
+  const entries = [...trimmed.active, ...trailingEntries];
 
   reconcile(entries, explanation.canonicalSignedCents);
 
@@ -162,6 +226,7 @@ export function buildGroupBalanceExplanation(
     simplified: explanation.nettingDeltaCents !== 0 ||
       explanation.adjustments.some((adjustment) => adjustment.kind !== "one_to_one"),
     entries,
+    ...(trimmed.earlier.length > 0 ? { earlierEntries: trimmed.earlier } : {}),
     ...(simplificationPath ? { simplificationPath } : {}),
     disclosures,
   };
@@ -416,7 +481,7 @@ export async function loadDirectBalanceExplanation(args: {
       )
     ORDER BY settled_date, id`;
 
-  const entries: BalanceExplanationEntry[] = rows.map((row) => {
+  const rawEntries: BalanceExplanationEntry[] = rows.map((row) => {
     const payerId = Number(row.payer_id);
     const recipientId = Number(row.recipient_id);
     const convertedCents = Number(row.converted_cents);
@@ -431,7 +496,9 @@ export async function loadDirectBalanceExplanation(args: {
     };
   });
 
-  const canonicalSignedCents = entries.reduce((sum, entry) => sum + entry.signedCents, 0);
+  const canonicalSignedCents = rawEntries.reduce((sum, entry) => sum + entry.signedCents, 0);
+  const trimmed = trimSettledHistory(rawEntries);
+  reconcile(trimmed.active, canonicalSignedCents);
   const direction: DebtDirection = canonicalSignedCents < 0
     ? "viewer_owes_counterparty"
     : canonicalSignedCents > 0 ? "counterparty_owes_viewer" : "settled";
@@ -447,7 +514,8 @@ export async function loadDirectBalanceExplanation(args: {
     canonicalTransferCents: Math.abs(canonicalSignedCents),
     direction,
     simplified: false,
-    entries,
+    entries: trimmed.active,
+    ...(trimmed.earlier.length > 0 ? { earlierEntries: trimmed.earlier } : {}),
     disclosures: [`Only direct payments in ${args.currency} are included.`],
   };
 }
