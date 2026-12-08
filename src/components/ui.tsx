@@ -173,7 +173,7 @@ export function Menu({
         <div
           ref={menuRef}
           role="menu"
-          className={`fade-in absolute z-50 mt-1.5 min-w-52 overflow-hidden rounded-2xl border border-line bg-card p-1.5 shadow-pop ${align === "end" ? "right-0" : "left-0"}`}
+          className={`absolute z-50 mt-1.5 min-w-52 overflow-hidden rounded-2xl border border-line bg-card p-1.5 shadow-pop ${align === "end" ? "right-0" : "left-0"}`}
           onClick={() => {
             setOpen(false);
             restoreTriggerIfFocusWasLost();
@@ -496,7 +496,7 @@ export function Modal({
   if (!open) return null;
   return (
     <div
-      className="fade-in fixed inset-0 z-50 flex w-screen items-end justify-center bg-[var(--scrim)] p-0 backdrop-blur-[var(--overlay-blur)] sm:items-center sm:p-6"
+      className="fixed inset-0 z-50 flex w-screen items-end justify-center bg-[var(--scrim)] p-0 backdrop-blur-[var(--overlay-blur)] sm:items-center sm:p-6"
       onMouseDown={(e) => e.target === e.currentTarget && !closeDisabled && onClose()}
       role="dialog"
       aria-modal="true"
@@ -505,7 +505,7 @@ export function Modal({
       <div
         ref={panelRef}
         tabIndex={-1}
-        className={`rise-in flex max-h-[92dvh] w-full flex-col overflow-hidden rounded-t-2xl border border-b-0 border-line bg-card pb-[var(--safe-area-bottom)] shadow-pop outline-none sm:max-h-[calc(100dvh-3rem)] sm:rounded-2xl sm:border-b sm:pb-0 ${wide ? "sm:max-w-2xl" : "sm:max-w-md"}`}
+        className={`flex max-h-[92dvh] w-full flex-col overflow-hidden rounded-t-2xl border border-b-0 border-line bg-card pb-[var(--safe-area-bottom)] shadow-pop outline-none sm:max-h-[calc(100dvh-3rem)] sm:rounded-2xl sm:border-b sm:pb-0 ${wide ? "sm:max-w-2xl" : "sm:max-w-md"}`}
       >
         <span aria-hidden className="mx-auto mt-2 h-1 w-10 shrink-0 rounded-full bg-line-strong sm:hidden" />
         <div className="flex shrink-0 items-center justify-between gap-2 border-b border-line py-1.5 pl-4 pr-2 sm:py-2 sm:pl-5">
@@ -684,7 +684,7 @@ export function ToastRegion() {
       {items.map((item) => (
         <div
           key={item.id}
-          className={`rise-in pointer-events-auto mx-auto flex w-full max-w-sm items-center gap-2 rounded-2xl py-1.5 pl-3.5 pr-1.5 text-body font-medium shadow-pop md:mx-0 md:w-auto ${
+          className={`pointer-events-auto mx-auto flex w-full max-w-sm items-center gap-2 rounded-2xl py-1.5 pl-3.5 pr-1.5 text-body font-medium shadow-pop md:mx-0 md:w-auto ${
             item.tone === "error" ? "bg-danger text-on-danger" : "bg-ink text-paper"
           }`}
         >
