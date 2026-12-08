@@ -19,6 +19,18 @@ import { formatUnitAmount } from "@/lib/units";
 
 const DirectSettleModal = dynamic(() => import("@/components/direct-settle-modal").then((m) => m.DirectSettleModal));
 
+const HOME_MODULE_PRELOADS = [
+  () => import("@/components/direct-settle-modal"),
+];
+const homeModulesPreloaded = new Set<() => Promise<unknown>>();
+function preloadHomeModules() {
+  for (const load of HOME_MODULE_PRELOADS) {
+    if (homeModulesPreloaded.has(load)) continue;
+    homeModulesPreloaded.add(load);
+    void load().catch(() => { homeModulesPreloaded.delete(load); });
+  }
+}
+
 interface Friend {
   id: number;
   displayName: string;
@@ -92,6 +104,21 @@ export default function Dashboard() {
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
   const [explainRevision, setExplainRevision] = useState(0);
   const { remind, sentTo } = useRemind();
+
+  useEffect(() => {
+    let idle: number | null = null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    if ("requestIdleCallback" in window) idle = window.requestIdleCallback(preloadHomeModules, { timeout: 150 });
+    else timer = setTimeout(preloadHomeModules, 120);
+    window.addEventListener("pointerdown", preloadHomeModules, { passive: true });
+    window.addEventListener("focus", preloadHomeModules);
+    return () => {
+      if (idle !== null) window.cancelIdleCallback(idle);
+      if (timer !== null) clearTimeout(timer);
+      window.removeEventListener("pointerdown", preloadHomeModules);
+      window.removeEventListener("focus", preloadHomeModules);
+    };
+  }, []);
 
   const owedItems: BalanceRowItem[] = [];
   const oweItems: BalanceRowItem[] = [];

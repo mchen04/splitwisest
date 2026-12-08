@@ -40,6 +40,24 @@ const ExpenseDetailModal = dynamic(() => import("@/components/expense-detail").t
 const ChatPane = dynamic(() => import("@/components/chat").then((m) => m.ChatPane));
 const SpendCharts = dynamic(() => import("@/components/spend-charts").then((m) => m.SpendCharts));
 
+const GROUP_MODULE_PRELOADS = [
+  () => import("@/components/expense-form"),
+  () => import("@/components/group-balance-form"),
+  () => import("@/components/settle-modal"),
+  () => import("@/components/recurring-modal"),
+  () => import("@/components/group-settings-modal"),
+  () => import("@/components/expense-detail"),
+  () => import("@/components/chat"),
+];
+const groupModulesPreloaded = new Set<() => Promise<unknown>>();
+function preloadGroupModules() {
+  for (const load of GROUP_MODULE_PRELOADS) {
+    if (groupModulesPreloaded.has(load)) continue;
+    groupModulesPreloaded.add(load);
+    void load().catch(() => { groupModulesPreloaded.delete(load); });
+  }
+}
+
 type Tab = "expenses" | "balances" | "insights" | "chat" | "activity";
 type GroupBalanceSummary = { id: number; title: string; amountCents: number; updatedAt: string };
 type GroupBalancePage = { version: string; balances: GroupBalanceSummary[]; hasMore: boolean; changeCursor: number };
@@ -77,6 +95,20 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
   const groupId = Number(id);
   const router = useRouter();
   const me = useMe();
+  useEffect(() => {
+    let idle: number | null = null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    if ("requestIdleCallback" in window) idle = window.requestIdleCallback(preloadGroupModules, { timeout: 150 });
+    else timer = setTimeout(preloadGroupModules, 120);
+    window.addEventListener("pointerdown", preloadGroupModules, { passive: true });
+    window.addEventListener("focus", preloadGroupModules);
+    return () => {
+      if (idle !== null) window.cancelIdleCallback(idle);
+      if (timer !== null) clearTimeout(timer);
+      window.removeEventListener("pointerdown", preloadGroupModules);
+      window.removeEventListener("focus", preloadGroupModules);
+    };
+  }, []);
   const offline = useOffline();
   const [expenseLimit, setExpenseLimit] = useState(50);
   const [settlementLimit, setSettlementLimit] = useState(50);

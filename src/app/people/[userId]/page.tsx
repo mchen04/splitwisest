@@ -18,6 +18,19 @@ import { parsePersonQuery } from "@/components/deep-links";
 const DirectPaymentsModal = dynamic(() => import("@/components/direct-payments-modal").then((m) => m.DirectPaymentsModal));
 const DirectSettleModal = dynamic(() => import("@/components/direct-settle-modal").then((m) => m.DirectSettleModal));
 
+const PERSON_MODULE_PRELOADS = [
+  () => import("@/components/direct-payments-modal"),
+  () => import("@/components/direct-settle-modal"),
+];
+const personModulesPreloaded = new Set<() => Promise<unknown>>();
+function preloadPersonModules() {
+  for (const load of PERSON_MODULE_PRELOADS) {
+    if (personModulesPreloaded.has(load)) continue;
+    personModulesPreloaded.add(load);
+    void load().catch(() => { personModulesPreloaded.delete(load); });
+  }
+}
+
 const relationshipLabel: Record<PersonProfile["relationship"], string> = {
   self: "You",
   friend: "Friend",
@@ -35,6 +48,20 @@ function PersonQuery({ onQuery }: { onQuery: (searchParams: URLSearchParams) => 
 export default function PersonPage({ params }: { params: Promise<{ userId: string }> }) {
   const { userId } = use(params);
   const me = useMe();
+  useEffect(() => {
+    let idle: number | null = null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    if ("requestIdleCallback" in window) idle = window.requestIdleCallback(preloadPersonModules, { timeout: 150 });
+    else timer = setTimeout(preloadPersonModules, 120);
+    window.addEventListener("pointerdown", preloadPersonModules, { passive: true });
+    window.addEventListener("focus", preloadPersonModules);
+    return () => {
+      if (idle !== null) window.cancelIdleCallback(idle);
+      if (timer !== null) clearTimeout(timer);
+      window.removeEventListener("pointerdown", preloadPersonModules);
+      window.removeEventListener("focus", preloadPersonModules);
+    };
+  }, []);
   const offline = useOffline();
   const { data, error: profileError, status: profileStatus, reload } = useApiData<{ profile: PersonProfile }>(`/api/people/${userId}`);
   const [settleSign, setSettleSign] = useState<-1 | 1 | null>(null);

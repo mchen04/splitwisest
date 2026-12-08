@@ -352,10 +352,19 @@ let syncInFlight = false;
 let syncRequested = false;
 let syncTimer: ReturnType<typeof setTimeout> | null = null;
 let lastInputAt: number | null = null;
+let lastSyncAt: number | null = null;
 
 function clearSyncTimer() {
   if (syncTimer !== null) clearTimeout(syncTimer);
   syncTimer = null;
+}
+
+function scheduleSyncPoll(delay: number) {
+  if (syncTimer !== null) return;
+  syncTimer = setTimeout(() => {
+    syncTimer = null;
+    void pollSync();
+  }, Math.max(0, delay));
 }
 
 function hasRecentInput() {
@@ -375,6 +384,7 @@ async function pollSync() {
   if (!syncRequested && !hasRecentInput()) return;
   syncRequested = false;
   syncInFlight = true;
+  lastSyncAt = Date.now();
   const accountVersion = syncAccountVersion;
   try {
     const c = await api<SyncCursors>("/api/sync");
@@ -390,10 +400,11 @@ async function pollSync() {
     }
   } finally {
     syncInFlight = false;
+    lastSyncAt = Date.now();
     if (syncLoopRunning && !syncLoggedOut && !document.hidden) {
       if (syncRequested) void pollSync();
       else if (hasRecentInput()) {
-        syncTimer = setTimeout(() => void pollSync(), Math.min(SYNC_INTERVAL_MS, SYNC_IDLE_MS - (Date.now() - lastInputAt!)));
+        scheduleSyncPoll(Math.min(SYNC_INTERVAL_MS, SYNC_IDLE_MS - (Date.now() - lastInputAt!)));
       }
     }
   }
@@ -403,7 +414,12 @@ function onSyncInput() {
   if (document.hidden) return;
   const wasActive = hasRecentInput();
   lastInputAt = Date.now();
-  if (!wasActive) requestSync();
+  if (wasActive) return;
+  if (syncInFlight || lastSyncAt !== null && Date.now() - lastSyncAt < SYNC_INTERVAL_MS) {
+    scheduleSyncPoll(SYNC_INTERVAL_MS - (lastSyncAt === null ? 0 : Date.now() - lastSyncAt));
+    return;
+  }
+  requestSync();
 }
 
 function onSyncResume() {
