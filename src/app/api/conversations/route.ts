@@ -107,7 +107,11 @@ export const GET = privateHandler(async (req?: NextRequest) => {
   const draftDependencies = aiRows.map((g) => g.draft_id == null
     ? null
     : draftSourceRefs({ source_refs: g.draft_source_refs, group_id: g.draft_group_id }, Number(g.id)));
-  const allowed = await sourceRefsBatchAccessible([...lastSourceRefs, ...draftDependencies], user.id);
+  const allowed = await sourceRefsBatchAccessible(
+    [...lastSourceRefs, ...draftDependencies],
+    user.id,
+    new Set(groupRows.map((g) => Number(g.id)))
+  );
   const aiChats = aiRows.map((g, index) => {
     const groupId = Number(g.id);
     const lastVisible = allowed[index];

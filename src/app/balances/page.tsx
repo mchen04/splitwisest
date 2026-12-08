@@ -88,12 +88,6 @@ function BalancesFeed() {
   const { error, setError, busy, run } = useFormState();
   const { remind, sentTo } = useRemind();
   useEffect(() => {
-    window.addEventListener("pointerdown", preloadBalancesModules, { passive: true });
-    return () => {
-      window.removeEventListener("pointerdown", preloadBalancesModules);
-    };
-  }, []);
-  useEffect(() => {
     if (addOpen && error) codeRef.current?.focus();
   }, [addOpen, error]);
 
@@ -180,9 +174,9 @@ function BalancesFeed() {
     return (
       <Menu label={`More actions for ${f.displayName}`} size="sm">
         {theyOweMe && (
-          <MenuItem icon={<HandCoins className="h-4 w-4" />} onClick={() => setSettle({ friendId: f.id, sign: 1 })} disabled={offline}>Record payment received</MenuItem>
+          <MenuItem icon={<HandCoins className="h-4 w-4" />} onPointerEnter={preloadBalancesModules} onFocus={preloadBalancesModules} onClick={() => setSettle({ friendId: f.id, sign: 1 })} disabled={offline}>Record payment received</MenuItem>
         )}
-        <MenuItem icon={<Receipt className="h-4 w-4" />} onClick={() => setHistoryFriend(f)}>Payment history</MenuItem>
+        <MenuItem icon={<Receipt className="h-4 w-4" />} onPointerEnter={preloadBalancesModules} onFocus={preloadBalancesModules} onClick={() => setHistoryFriend(f)}>Payment history</MenuItem>
         <MenuItem icon={<MessageSquare className="h-4 w-4" />} onClick={() => router.push(`/chat?dm=${f.id}`)}>Chat</MenuItem>
         <MenuItem icon={<UserRound className="h-4 w-4" />} onClick={() => router.push(`/people/${f.id}`)}>View profile</MenuItem>
         {f.canRemoveFriend && (
@@ -282,6 +276,8 @@ function BalancesFeed() {
                         <button
                           type="button"
                           onClick={() => setSettle({ friendId: from.id, sign: -1 })}
+                          onPointerEnter={preloadBalancesModules}
+                          onFocus={preloadBalancesModules}
                           disabled={offline}
                           className="inline-flex min-h-[var(--control-h-sm)] shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-xl border border-transparent bg-accent-soft px-2.5 py-1.5 text-body font-semibold text-accent-dark transition-colors hover:bg-accent hover:text-on-accent focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent disabled:pointer-events-none disabled:cursor-not-allowed disabled:opacity-45"
                         >

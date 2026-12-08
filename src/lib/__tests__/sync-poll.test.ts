@@ -187,6 +187,41 @@ describe("sync lifecycle", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it("does not fire a duplicate sync when a subscriber remounts within the interval", async () => {
+    client.useSync(vi.fn(), true);
+    await settle();
+    expect(requests).toHaveLength(1);
+    hooks.cleanups.pop()!();
+    await vi.advanceTimersByTimeAsync(1000);
+    client.useSync(vi.fn(), true);
+    await settle();
+    expect(requests).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(2999);
+    expect(requests).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(requests).toHaveLength(2);
+  });
+
+  it("syncs immediately when a subscriber remounts after the interval elapsed", async () => {
+    client.useSync(vi.fn(), true);
+    await settle();
+    expect(requests).toHaveLength(1);
+    hooks.cleanups.pop()!();
+    await vi.advanceTimersByTimeAsync(4000);
+    client.useSync(vi.fn(), true);
+    await settle();
+    expect(requests).toHaveLength(2);
+  });
+
+  it("syncs immediately on a fresh start and on an explicit refresh", async () => {
+    client.useSync(vi.fn(), true);
+    await settle();
+    expect(requests).toHaveLength(1);
+    await client.api("/api/expenses/1", { method: "PATCH", body: {} });
+    await settle();
+    expect(requests).toHaveLength(2);
+  });
+
   it("refreshes sync hooks and cached reads after an idle user's mutation", async () => {
     const changed = vi.fn();
     client.useSync(changed);

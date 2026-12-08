@@ -15,6 +15,7 @@ import {
   resolveStoredSourceRefs,
   scanSourceRefs,
   sourceRefsAccessible,
+  sourceRefsBatchAccessible,
   sourceRefsFromEvidenceLinks,
   storedLinkRef,
   type RefInfo,
@@ -439,6 +440,30 @@ describe("access checks", () => {
     const statement = (db.sql.mock.calls[0][0] as TemplateStringsArray).join("?");
     expect(statement).toContain("friendships");
     expect(statement).toContain("group_members");
+  });
+});
+
+describe("batch access checks", () => {
+  it("skips the access query when every ref is a known member group", async () => {
+    const allowed = await sourceRefsBatchAccessible(
+      [[{ ref: "group:7", groupId: 7 }], [{ ref: "person:2", groupId: null }]],
+      1,
+      new Set([7])
+    );
+    expect(allowed).toEqual([true, true]);
+    expect(db.sql).not.toHaveBeenCalled();
+  });
+
+  it("still checks unknown groups and non-group refs", async () => {
+    db.sql.mockResolvedValueOnce([{ id: "5", group_id: "7" }]);
+    db.sql.mockResolvedValueOnce([{ id: "8" }]);
+    const allowed = await sourceRefsBatchAccessible(
+      [[{ ref: "group:8", groupId: 8 }, { ref: "expense:5", groupId: 7 }], [{ ref: "group:9", groupId: 9 }]],
+      1,
+      new Set([7])
+    );
+    expect(allowed).toEqual([true, false]);
+    expect(db.sql).toHaveBeenCalledTimes(2);
   });
 });
 

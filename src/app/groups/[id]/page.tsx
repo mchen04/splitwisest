@@ -89,12 +89,6 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
   const groupId = Number(id);
   const router = useRouter();
   const me = useMe();
-  useEffect(() => {
-    window.addEventListener("pointerdown", preloadGroupModules, { passive: true });
-    return () => {
-      window.removeEventListener("pointerdown", preloadGroupModules);
-    };
-  }, []);
   const offline = useOffline();
   const [expenseLimit, setExpenseLimit] = useState(50);
   const [settlementLimit, setSettlementLimit] = useState(50);
@@ -791,6 +785,8 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
             aria-controls="group-tab-panel"
             data-group-tab={key}
             tabIndex={tab === key ? 0 : -1}
+            onPointerEnter={key === "balances" || key === "chat" ? preloadGroupModules : undefined}
+            onFocus={key === "balances" || key === "chat" ? preloadGroupModules : undefined}
             onClick={() => setTab(key)}
             onKeyDown={(event) => moveTabFocus(event, key)}
             className={`flex min-h-[var(--control-h)] min-w-0 flex-col items-center justify-center gap-0.5 rounded-xl px-0.5 py-1 text-meta transition-colors focus-visible:outline-none focus-visible:ring-[var(--focus-ring)] focus-visible:ring-accent-soft sm:flex-row sm:gap-1.5 sm:rounded-full sm:text-body ${
@@ -912,6 +908,8 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
                     <div className="group flex min-h-[var(--row-h)] items-stretch gap-2 border-b border-line px-3.5">
                       <button
                         onClick={() => { setDetailFocus(null); setDetailFromHome(false); setDetailId(e.id); }}
+                        onPointerEnter={preloadGroupModules}
+                        onFocus={preloadGroupModules}
                         className="flex min-w-0 flex-1 items-center gap-3 rounded-lg py-1.5 text-left focus-visible:outline-none focus-visible:ring-[var(--focus-ring)] focus-visible:ring-accent-soft"
                         aria-label={`View ${e.title}`}
                       >
@@ -1114,7 +1112,7 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
 
         <Card>
           <CardHeader title="Group balances" action={
-            <Button size="sm" variant="ghost" onClick={() => {
+            <Button size="sm" variant="ghost" onPointerEnter={preloadGroupModules} onFocus={preloadGroupModules} onClick={() => {
               setEditingGroupBalance(null); setGroupBalanceOpen(true);
             }}>
               <Plus className="h-4 w-4" /> Add group balance
@@ -1134,7 +1132,7 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
               {[...groupBalancesData.balances, ...(activeExtraGroupBalancePage?.balances ?? [])].map((row) => {
                 const updating = groupBalanceUpdating(row.id);
                 return <li key={row.id} aria-busy={updating} className="flex min-h-[var(--row-h)] items-center gap-2 px-4 py-1.5">
-                <button type="button" onClick={() => openGroupBalance(row.id)} className="min-h-[var(--control-h)] min-w-0 flex-1 truncate rounded-lg text-left text-row font-medium hover:text-accent-dark">
+                <button type="button" onClick={() => openGroupBalance(row.id)} onPointerEnter={preloadGroupModules} onFocus={preloadGroupModules} className="min-h-[var(--control-h)] min-w-0 flex-1 truncate rounded-lg text-left text-row font-medium hover:text-accent-dark">
                   {row.title}
                 </button>
                 {updating
