@@ -106,7 +106,7 @@ function InboxPage() {
   const mark = useCallback(async (body: { id?: number; throughId?: number; read: boolean }) => {
     setBusy(true); setActionError(null);
     try {
-      await api("/api/notifications", { method: "PATCH", body });
+      const res = await api<{ ok: true; unreadCount?: number }>("/api/notifications", { method: "PATCH", body });
       const readAt = body.read ? new Date().toISOString() : null;
       mutate((current) => {
         const matches = (item: InboxItem) => body.id !== undefined
@@ -124,14 +124,13 @@ function InboxPage() {
           if (readAt && unreadOnly) continue;
           notifications.push({ ...item, readAt });
         }
-        const unreadCount = body.throughId !== undefined && readAt
-          ? 0
-          : Math.max(0, current.unreadCount + delta);
+        const unreadCount = typeof res.unreadCount === "number" ? res.unreadCount : Math.max(0, current.unreadCount + delta);
         return { ...current, notifications, unreadCount };
       });
+      if (body.throughId !== undefined && body.read && typeof res.unreadCount === "number" && res.unreadCount > 0) reload();
     } catch { setActionError("Could not save read status. Try again."); }
     finally { setBusy(false); }
-  }, [mutate, unreadOnly]);
+  }, [mutate, reload, unreadOnly]);
 
   return <AppShell title="Notifications">
     <div className="mb-2.5 flex min-h-[var(--control-h)] items-center justify-between gap-2 md:shrink-0">

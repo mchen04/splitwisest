@@ -240,10 +240,10 @@ describe("folded notification mark-read", () => {
   });
 
   it("marks notifications read in one transaction", async () => {
-    results.push([[viewer], []]);
+    results.push([[viewer], [], [{ unread: 0 }]]);
     const response = await notifications.PATCH(patch("/api/notifications", { id: 3, read: true }));
     expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ ok: true });
+    expect(await response.json()).toEqual({ ok: true, unreadCount: 0 });
     expect(transaction).toHaveBeenCalledOnce();
   });
 
