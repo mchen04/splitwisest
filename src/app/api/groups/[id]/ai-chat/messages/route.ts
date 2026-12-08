@@ -47,8 +47,11 @@ import {
   composeFactAnswer,
   dedupeSubjects,
   filterSubjectsForAccess,
+  printedReceiptText,
   renderStoredAnswer,
+  subjectAnswerFacts,
   subjectRefs,
+  UNSEEN_LEDGER_NOTE,
   type ComposedAnswerRecord,
   type EvidenceSubject,
 } from "@/lib/ai-evidence";
@@ -595,18 +598,35 @@ export const POST = handler(async (req: NextRequest, { params }: Ctx) => {
     const hasFinancial = storedSubjects.some((subject) =>
       subject.kind !== "record" || (subject.recordKind === "expense" || subject.recordKind === "payment" || subject.recordKind === "adjustment")
     );
+    const receiptTurn = receipts.length > 0;
+    const mixedReceipt = receiptTurn && (storedSubjects.length > 0 || Boolean(structured));
+    const pureReceipt = receiptTurn && storedSubjects.length === 0 && hiddenCount === 0 && !structured;
+    const totalHidden = structured ? structured.hiddenCount + droppedFacts : hiddenCount;
     const answerRecord: ComposedAnswerRecord | null = structured
       ? {
-        note: structuredFacts.length > 0 && hasFinancial ? "" : structured.note,
+        note: receiptTurn
+          ? printedReceiptText(structured.note).text || printedReceiptText(answer, true).text
+          : structuredFacts.length > 0 && hasFinancial ? "" : structured.note,
         facts: structuredFacts,
         hiddenCount: structured.hiddenCount + droppedFacts,
       }
-      : null;
-    const receiptRead = receipts.length > 0 && storedSubjects.length === 0 && hiddenCount === 0 && !structured;
-    const composed = structured
+      : pureReceipt || mixedReceipt
+        ? (() => {
+          const receipt = printedReceiptText(answer, mixedReceipt);
+          const note = pureReceipt && receipt.removedLedgerClaim
+            ? [receipt.text, UNSEEN_LEDGER_NOTE].filter(Boolean).join("\n\n")
+            : receipt.text;
+          return {
+            note,
+            facts: mixedReceipt ? subjectAnswerFacts(storedSubjects, user.id) : [],
+            hiddenCount: 0,
+          };
+        })()
+        : null;
+    const composed = answerRecord !== null
       ? {
-        body: renderStoredAnswer(answerRecord!),
-        explanation: structured.note,
+        body: renderStoredAnswer(answerRecord),
+        explanation: answerRecord.note,
         removedMoney: false,
       }
       : composeFactAnswer(
@@ -615,20 +635,19 @@ export const POST = handler(async (req: NextRequest, { params }: Ctx) => {
         text,
         typedAmounts,
         user.id,
-        receiptRead
+        false
       );
     const coverageNote = searchCoverageNote(coverage);
-    const totalHidden = structured ? (answerRecord?.hiddenCount ?? 0) : hiddenCount;
-    const check = storedSubjects.length > 0 || totalHidden > 0 || answerRecord !== null || typedAmounts.length > 0
+    const check = receiptTurn || storedSubjects.length > 0 || totalHidden > 0 || answerRecord !== null || typedAmounts.length > 0
       ? {
         version: 2 as const,
         subjects: storedSubjects,
         hiddenCount: totalHidden,
         unsupported: [],
-        explanation: composed.explanation,
+        explanation: receiptTurn && answerRecord === null ? composed.body : composed.explanation,
         ...(answerRecord ? { answer: answerRecord } : {}),
         ...(typedAmounts[0] ? { draftAmount: typedAmounts[0] } : {}),
-        ...(receiptRead ? { receiptRead: true } : {}),
+        ...(receiptTurn ? { receiptRead: true } : {}),
         ...(coverageNote ? { coverageNote } : {}),
       }
       : null;

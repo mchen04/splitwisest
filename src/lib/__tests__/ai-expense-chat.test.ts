@@ -2060,3 +2060,51 @@ describe("draft amount reload", () => {
     expect(page.messages[0].body).not.toContain("$95.00");
   });
 });
+
+describe("receipt answer reload parity", () => {
+  const row = (ledgerCheck: Record<string, unknown>) => ({
+    id: 10, role: "assistant", body: "stale", status: "complete", created_at: "2026-12-05T00:00:00Z",
+    evidence_links: [], evidence_refs: [], source_refs: [{ ref: "group:7", groupId: 7 }],
+    ledger_check: ledgerCheck,
+    app_event: null, attachments: [], proposal_draft_id: null, proposal_state: null,
+    proposal_draft_json: null, proposal_json: null, proposal_expense_id: null,
+    proposal_superseded: null, proposal_saved: null,
+  });
+  const mockRows = (entry: ReturnType<typeof row>) => {
+    db.sql.mockImplementation((strings: TemplateStringsArray) => {
+      const text = strings.join("?");
+      if (text.includes("SELECT m.id, m.role")) return Promise.resolve([entry]);
+      if (text.includes("SELECT g.id FROM groups g")) return Promise.resolve([{ id: 7 }]);
+      return Promise.resolve([]);
+    });
+  };
+
+  it("reloads a pure printed receipt answer exactly", async () => {
+    const note = "Harbor Lights Diner\n- Tacos $12.00\n- Coffee $3.50\nTotal $16.74";
+    mockRows(row({
+      version: 2, subjects: [], hiddenCount: 0, unsupported: [],
+      answer: { note, facts: [], hiddenCount: 0 },
+      receiptRead: true,
+    }));
+    const page = await loadConversationMessages(4, 7, 1, 50);
+    expect(page.messages[0].body).toBe(note);
+  });
+
+  it("reloads printed receipt lines beside verified ledger facts", async () => {
+    const note = "Printed receipt:\n- Tacos $12.00\nTotal $16.74";
+    const fact = "You owe Bob $35.00 in Eaters.";
+    mockRows(row({
+      version: 2,
+      subjects: [{
+        kind: "balance", id: "b1", person: { id: 2, name: "Bob" }, scope: "group",
+        group: { id: 7, name: "Eaters" }, currency: "USD", direction: "you_owe",
+        amountCents: 3500, contributing: [], groupBalancesHref: null,
+      }],
+      hiddenCount: 0, unsupported: [],
+      answer: { note, facts: [{ subjectId: "b1", text: fact }], hiddenCount: 0 },
+      receiptRead: true,
+    }));
+    const page = await loadConversationMessages(4, 7, 1, 50);
+    expect(page.messages[0].body).toBe(`${note}\n\n${fact}`);
+  });
+});

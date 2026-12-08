@@ -49,6 +49,9 @@ function useInbox(path: string) {
   const [revision, setRevision] = useState(0);
   const [state, setState] = useState<{ path: string; data: Inbox | null; error: string | null }>({ path, data: null, error: null });
   const reload = useCallback(() => setRevision((n) => n + 1), []);
+  const mutate = useCallback((updater: (current: Inbox) => Inbox) => {
+    setState((current) => current.data && current.path === path ? { ...current, data: updater(current.data) } : current);
+  }, [path]);
   useSync((c, previous) => {
     if (c.notificationCursor !== previous.notificationCursor || c.unread?.notifications !== previous.unread?.notifications) reload();
   });
@@ -58,7 +61,7 @@ function useInbox(path: string) {
       .catch(() => { if (active) setState({ path, data: null, error: "Could not load notifications. Check your connection and try again." }); });
     return () => { active = false; };
   }, [path, revision]);
-  return { data: state.path === path ? state.data : null, error: state.path === path ? state.error : null, reload };
+  return { data: state.path === path ? state.data : null, error: state.path === path ? state.error : null, reload, mutate };
 }
 
 export default function NotificationsPage() { return <Suspense><InboxPage /></Suspense>; }
@@ -66,7 +69,7 @@ function InboxPage() {
   const [unreadOnly, setUnreadOnly] = useState(false);
   const [before, setBefore] = useState<number | null>(null);
   const path = `/api/notifications?unread=${unreadOnly ? 1 : 0}${before ? `&before=${before}` : ""}`;
-  const { data, error, reload } = useInbox(path);
+  const { data, error, reload, mutate } = useInbox(path);
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const params = useSearchParams();
@@ -102,10 +105,33 @@ function InboxPage() {
   }, [nudgeId, data, nudgeHintTargetId]);
   const mark = useCallback(async (body: { id?: number; throughId?: number; read: boolean }) => {
     setBusy(true); setActionError(null);
-    try { await api("/api/notifications", { method: "PATCH", body }); reload(); }
-    catch { setActionError("Could not save read status. Try again."); }
+    try {
+      await api("/api/notifications", { method: "PATCH", body });
+      const readAt = body.read ? new Date().toISOString() : null;
+      mutate((current) => {
+        const matches = (item: InboxItem) => body.id !== undefined
+          ? item.id === body.id
+          : body.throughId !== undefined && item.id <= body.throughId;
+        let delta = 0;
+        const notifications: InboxItem[] = [];
+        for (const item of current.notifications) {
+          if (!matches(item)) {
+            notifications.push(item);
+            continue;
+          }
+          if (readAt && !item.readAt) delta -= 1;
+          else if (!readAt && item.readAt) delta += 1;
+          if (readAt && unreadOnly) continue;
+          notifications.push({ ...item, readAt });
+        }
+        const unreadCount = body.throughId !== undefined && readAt
+          ? 0
+          : Math.max(0, current.unreadCount + delta);
+        return { ...current, notifications, unreadCount };
+      });
+    } catch { setActionError("Could not save read status. Try again."); }
     finally { setBusy(false); }
-  }, [reload]);
+  }, [mutate, unreadOnly]);
 
   return <AppShell title="Notifications">
     <div className="mb-2.5 flex min-h-[var(--control-h)] items-center justify-between gap-2 md:shrink-0">

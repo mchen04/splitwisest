@@ -61,6 +61,17 @@ describe("AI assistant prompt", () => {
     expect(SYSTEM_PROMPT).toContain("[[person:123]]");
     expect(SYSTEM_PROMPT).toContain("will be omitted");
   });
+
+  it("separates saved ledger amounts from printed receipt transcription", () => {
+    expect(SYSTEM_PROMPT).toContain("An attached receipt image is not a saved ledger record");
+    expect(SYSTEM_PROMPT).toContain("printed prices");
+    expect(SYSTEM_PROMPT).toContain("Clearly label them as printed on the receipt");
+    expect(SYSTEM_PROMPT).toContain("Never refuse to state a printed receipt price");
+    expect(SYSTEM_PROMPT).toContain("Never invent a figure you cannot read");
+    expect(SYSTEM_PROMPT).toContain("mixed question with an attached receipt image");
+    expect(SYSTEM_PROMPT).toContain("For saved ledger records, never type a money amount");
+    expect(SYSTEM_PROMPT).toContain("For saved ledger records, never write a money amount in your own words");
+  });
 });
 
 describe("router messages", () => {

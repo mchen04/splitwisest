@@ -219,6 +219,18 @@ function subscribeReadUpdates(listener: (path: string) => void) {
   return () => { readUpdateListeners.delete(listener); };
 }
 
+export function patchReadCache<T>(path: string, updater: (current: T) => T): void {
+  if (!dataCache.has(path)) return;
+  const current = dataCache.get(path) as T;
+  const next = updater(current);
+  dataCache.set(path, next);
+  const now = Date.now();
+  cacheTimes.set(path, now);
+  cacheStoredAt.set(path, now);
+  scheduleCachePersist();
+  for (const listener of [...readUpdateListeners]) listener(path);
+}
+
 function applyWriteResult(path: string, json: unknown) {
   const match = /^\/api\/groups\/(\d+)\/expenses$/.exec(path);
   const expense = (json as { expense?: { id?: number } } | null)?.expense;
@@ -538,6 +550,8 @@ export function useApiData<T>(
   });
   const requestSeq = useRef(0);
   const active = useRef<{ path: string; queued: boolean } | null>(null);
+  const lastDebounceFireAt = useRef<number | null>(null);
+  const debounceTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const fetchData = useCallback(function fetchData(force: boolean, coalesce = false): void {
     const requestedPath = path;
     if (coalesce && active.current?.path === requestedPath) {
@@ -586,11 +600,37 @@ export function useApiData<T>(
   useEffect(() => {
     if (!enabled) return;
     if (debounceMs <= 0) {
+      if (debounceTimer.current !== null) {
+        clearTimeout(debounceTimer.current);
+        debounceTimer.current = null;
+      }
+      lastDebounceFireAt.current = null;
       reload();
       return;
     }
-    const t = setTimeout(reload, debounceMs);
-    return () => clearTimeout(t);
+    const now = Date.now();
+    const last = lastDebounceFireAt.current;
+    if (last === null || now - last >= debounceMs) {
+      if (debounceTimer.current !== null) {
+        clearTimeout(debounceTimer.current);
+        debounceTimer.current = null;
+      }
+      lastDebounceFireAt.current = now;
+      reload();
+      return;
+    }
+    if (debounceTimer.current !== null) clearTimeout(debounceTimer.current);
+    debounceTimer.current = setTimeout(() => {
+      debounceTimer.current = null;
+      lastDebounceFireAt.current = Date.now();
+      reload();
+    }, Math.max(0, debounceMs - (now - last)));
+    return () => {
+      if (debounceTimer.current !== null) {
+        clearTimeout(debounceTimer.current);
+        debounceTimer.current = null;
+      }
+    };
   }, [reload, debounceMs, enabled]);
   useEffect(() => subscribeReadUpdates((updatedPath) => {
     if (updatedPath !== path) return;

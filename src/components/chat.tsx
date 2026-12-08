@@ -200,21 +200,30 @@ export function ChatPane({
   }, [focusMessageId, messages, hasMoreOlder, loadingOlder]);
 
   const searchTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const searchFiredAt = useRef<number | null>(null);
 
   function runSearch(q: string) {
     setQuery(q);
-    if (searchTimer.current) clearTimeout(searchTimer.current);
-    searchTimer.current = setTimeout(async () => {
-      if (!q.trim()) {
-        setSearching(false);
-        setSearchError(null);
-        reloadInitial();
-        return;
-      }
+    if (searchTimer.current) {
+      clearTimeout(searchTimer.current);
+      searchTimer.current = null;
+    }
+    const term = q.trim();
+    if (!term) {
+      searchSeq.current++;
+      searchFiredAt.current = null;
+      setSearching(false);
+      setSearchError(null);
+      reloadInitial();
+      return;
+    }
+    const now = Date.now();
+    const last = searchFiredAt.current;
+    const execute = async () => {
       setSearching(true);
       const seq = ++searchSeq.current;
       try {
-        const r = await api<{ messages: Message[] }>(`${endpoint}?q=${encodeURIComponent(q.trim())}`);
+        const r = await api<{ messages: Message[] }>(`${endpoint}?q=${encodeURIComponent(term)}`);
         if (seq === searchSeq.current) {
           setSearchError(null);
           setMessages(r.messages);
@@ -222,8 +231,22 @@ export function ChatPane({
       } catch (err) {
         if (seq === searchSeq.current) setSearchError(err instanceof ApiClientError ? err.message : "Could not load data");
       }
-    }, 250);
+    };
+    if (last === null || now - last >= 250) {
+      searchFiredAt.current = now;
+      void execute();
+      return;
+    }
+    searchTimer.current = setTimeout(() => {
+      searchTimer.current = null;
+      searchFiredAt.current = Date.now();
+      void execute();
+    }, Math.max(0, 250 - (now - last)));
   }
+
+  useEffect(() => () => {
+    if (searchTimer.current) clearTimeout(searchTimer.current);
+  }, []);
 
   async function send(e?: React.FormEvent) {
     e?.preventDefault();
