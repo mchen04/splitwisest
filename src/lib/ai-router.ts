@@ -1,6 +1,6 @@
 import { DomainError } from "./errors";
 
-export const ROUTER_DEFAULT_URL = "https://michael-router.vercel.app";
+export const ROUTER_DEFAULT_URL = "https://michael-router.michaelluochen1.workers.dev";
 export const ROUTER_MODEL = "automatic";
 export const ROUTER_DEFAULT_TIMEOUT_MS = 45_000;
 
