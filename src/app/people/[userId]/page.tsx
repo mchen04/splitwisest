@@ -112,20 +112,26 @@ export default function PersonPage({ params }: { params: Promise<{ userId: strin
       danger: true,
     }))) return;
     try {
-      await api("/api/friends", { method: "DELETE", body: { friendId: profile.person.id } });
-      patchReadCache<{ profile: PersonProfile }>(`/api/people/${userId}`, (current) => ({
-        ...current,
-        profile: {
-          ...current.profile,
-          relationship: current.profile.sharedGroups.length > 0 ? "shared-group" : "none",
-          request: null,
-          canChat: false,
-          canSettleDirectly: false,
-          canRemoveFriend: false,
-          canRequestFriend: current.profile.sharedGroups.length > 0,
-          canNudge: current.profile.sharedGroups.length > 0,
-        },
-      }));
+      const result = await api<{ ok: true; relationship: "shared-group" | "none" }>("/api/friends", {
+        method: "DELETE",
+        body: { friendId: profile.person.id },
+      });
+      if (result.relationship === "shared-group") {
+        patchReadCache<{ profile: PersonProfile }>(`/api/people/${userId}`, (current) => ({
+          ...current,
+          profile: {
+            ...current.profile,
+            relationship: "shared-group",
+            request: null,
+            canChat: false,
+            canSettleDirectly: false,
+            canRemoveFriend: false,
+            canRequestFriend: true,
+            canNudge: true,
+            recentPayments: current.profile.recentPayments.filter((payment) => payment.groupId !== null),
+          },
+        }));
+      }
       reloadFresh();
     } catch (err) {
       setActionNote(err instanceof ApiClientError ? err.message : "Could not remove friend");

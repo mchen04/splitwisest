@@ -71,5 +71,5 @@ export const POST = handler(async (req: NextRequest, { params }: Ctx) => {
     invalid = error;
   }
   const recurring = await createRecurringExpenseForViewer(token, groupId, body, invalid);
-  return NextResponse.json({ recurring });
+  return NextResponse.json({ id: recurring.id, recurring });
 });

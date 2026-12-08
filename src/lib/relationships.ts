@@ -1,7 +1,15 @@
 import { sql } from "./db";
 import { forbidden } from "./api";
 import { activityData } from "./activity";
-import { friendGroupObligationsSnapshot, friendGroupRowsQuery, groupObligationsSnapshot } from "./balances";
+import {
+  buildFriendObligations,
+  directSettlementsQuery,
+  friendGroupObligationsSnapshot,
+  friendGroupRowsQuery,
+  groupObligationsSnapshot,
+  netObligations,
+} from "./balances";
+import type { FriendObligation } from "./balances";
 import { AuthError, markSessionOwner } from "./auth";
 
 export type RelationshipState = "self" | "friend" | "shared-group" | "pending" | "none";
@@ -192,6 +200,7 @@ export async function removeFriendshipWithActivity(
   hasSharedGroupBalance: boolean;
   hasBalance: boolean;
   changed: boolean;
+  relationship: "shared-group" | "none";
 }> {
   const groupData = await friendGroupObligationsSnapshot(user.id, friendId);
   const obligations = groupData.byFriend.get(friendId) ?? [];
@@ -202,6 +211,7 @@ export async function removeFriendshipWithActivity(
       hasSharedGroupBalance: true,
       hasBalance: true,
       changed: false,
+      relationship: "shared-group",
     };
   }
 
@@ -283,7 +293,8 @@ export async function removeFriendshipWithActivity(
     SELECT
       (SELECT count(*) FROM deleted)::int AS deleted,
       (SELECT count(*) FROM direct_balance)::int AS direct_balance_count,
-      (SELECT ok FROM snapshot_ok) AS snapshot_ok`,
+      (SELECT ok FROM snapshot_ok) AS snapshot_ok,
+      (SELECT count(*) FROM current_groups)::int AS shared_group_count`,
   ]);
   const hasDirectBalance = Number(rows[0]?.direct_balance_count ?? 0) > 0;
   if (!Boolean(rows[0]?.snapshot_ok) && retryOnChange) {
@@ -295,6 +306,7 @@ export async function removeFriendshipWithActivity(
     hasSharedGroupBalance: false,
     hasBalance: hasDirectBalance,
     changed: !Boolean(rows[0]?.snapshot_ok),
+    relationship: Number(rows[0]?.shared_group_count ?? 0) > 0 ? "shared-group" : "none",
   };
 }
 
@@ -522,6 +534,7 @@ export async function removeFriendshipWithSnapshot(
   hasSharedGroupBalance: boolean;
   hasBalance: boolean;
   changed: boolean;
+  relationship: "shared-group" | "none";
 }> {
   const [a, b] = orderedPair(user.id, friendId);
   const snapshots = JSON.stringify(
@@ -601,7 +614,8 @@ export async function removeFriendshipWithSnapshot(
     SELECT
       (SELECT count(*) FROM deleted)::int AS deleted,
       (SELECT count(*) FROM direct_balance)::int AS direct_balance_count,
-      (SELECT ok FROM snapshot_ok) AS snapshot_ok`,
+      (SELECT ok FROM snapshot_ok) AS snapshot_ok,
+      (SELECT count(*) FROM current_groups)::int AS shared_group_count`,
   ]);
   const hasDirectBalance = Number(rows[0]?.direct_balance_count ?? 0) > 0;
   if (!Boolean(rows[0]?.snapshot_ok) && retryOnChange) {
@@ -613,6 +627,7 @@ export async function removeFriendshipWithSnapshot(
     hasSharedGroupBalance: false,
     hasBalance: hasDirectBalance,
     changed: !Boolean(rows[0]?.snapshot_ok),
+    relationship: Number(rows[0]?.shared_group_count ?? 0) > 0 ? "shared-group" : "none",
   };
 }
 
@@ -732,6 +747,7 @@ export async function removeFriendshipForViewer(
   hasSharedGroupBalance: boolean;
   hasBalance: boolean;
   changed: boolean;
+  relationship: "shared-group" | "none";
 }> {
   const viewer = sql`(SELECT s.user_id FROM sessions s JOIN users u ON u.id = s.user_id
     WHERE s.token = ${token} AND s.expires_at > now() AND u.deleted_at IS NULL)`;
@@ -754,6 +770,7 @@ export async function removeFriendshipForViewer(
       hasSharedGroupBalance: true,
       hasBalance: true,
       changed: false,
+      relationship: "shared-group",
     };
   }
   const result = await removeFriendshipWithSnapshot(userInfo, friendId, groupData);
@@ -808,10 +825,53 @@ export async function declineFriendRequestForViewer(
   return { user: { id: Number(user.id), displayName: String(user.display_name) }, removed: rows.length > 0 };
 }
 
+export interface FriendSummary {
+  id: number;
+  displayName: string;
+  username: string;
+  obligations: FriendObligation[];
+  netByCurrency: Record<string, number>;
+  canRemoveFriend: boolean;
+  unreadMessages: number;
+}
+
+async function loadFriendSummary(viewerId: number, friendId: number): Promise<FriendSummary | null> {
+  const [friends, groupRows, directRows] = await sql.transaction((tx) => [
+    tx`
+    SELECT u.id, u.display_name, u.username,
+      (SELECT COALESCE(MAX(m.id), 0) FROM messages m
+        WHERE m.channel = 'dm'
+          AND m.sender_id <> ${viewerId}
+          AND m.dm_a = LEAST(u.id, ${viewerId})
+          AND m.dm_b = GREATEST(u.id, ${viewerId})) AS last_message_id,
+      COALESCE((SELECT rs.last_id FROM read_state rs
+        WHERE rs.user_id = ${viewerId} AND rs.scope = 'msg:dm:' || u.id), 0) AS read_message_id
+    FROM users u WHERE u.id = ${friendId}`,
+    friendGroupRowsQuery(viewerId, friendId, tx),
+    directSettlementsQuery(viewerId, friendId, tx),
+  ], { readOnly: true });
+  const row = friends[0];
+  if (!row) return null;
+  const obligations = buildFriendObligations(groupRows, directRows, viewerId, friendId).get(friendId) ?? [];
+  return {
+    id: Number(row.id),
+    displayName: String(row.display_name),
+    username: String(row.username),
+    obligations,
+    netByCurrency: netObligations(obligations),
+    canRemoveFriend: obligations.length === 0,
+    unreadMessages: Number(row.last_message_id) > Number(row.read_message_id) ? 1 : 0,
+  };
+}
+
 export async function acceptFriendRequestForViewer(
   token: string,
   requestId: number,
-): Promise<{ user: { id: number; displayName: string }; result: "accepted" | "missing" | "already-friends" }> {
+): Promise<{
+  user: { id: number; displayName: string };
+  result: "accepted" | "missing" | "already-friends";
+  friend: FriendSummary | null;
+}> {
   const viewer = sql`(SELECT s.user_id FROM sessions s JOIN users u ON u.id = s.user_id
     WHERE s.token = ${token} AND s.expires_at > now() AND u.deleted_at IS NULL)`;
   const actionText = "accepted a friend request";
@@ -864,7 +924,8 @@ export async function acceptFriendRequestForViewer(
     )
     SELECT (SELECT count(*) FROM accepted_request)::int AS accepted,
       (SELECT count(*) FROM existing_friendship)::int AS already_friends,
-      (SELECT count(*) FROM inserted)::int AS inserted`,
+      (SELECT count(*) FROM inserted)::int AS inserted,
+      (SELECT from_id FROM accepted_request) AS friend_id`,
   ]);
   const user = users[0];
   if (!user) throw new AuthError();
@@ -873,7 +934,11 @@ export async function acceptFriendRequestForViewer(
   const alreadyFriends = Number(rows[0]?.already_friends ?? 0);
   const inserted = Number(rows[0]?.inserted ?? 0);
   const result = accepted === 0 ? "missing" : alreadyFriends > 0 ? "already-friends" : inserted > 0 ? "accepted" : "already-friends";
-  return { user: { id: Number(user.id), displayName: String(user.display_name) }, result };
+  const friendId = rows[0]?.friend_id === null || rows[0]?.friend_id === undefined ? null : Number(rows[0].friend_id);
+  const friend = result === "accepted" && friendId !== null
+    ? await loadFriendSummary(Number(user.id), friendId)
+    : null;
+  return { user: { id: Number(user.id), displayName: String(user.display_name) }, result, friend };
 }
 
 export async function requestOrAcceptFriendshipByCode(

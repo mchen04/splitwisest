@@ -38,6 +38,7 @@ interface Friend {
   obligations: FriendObligation[];
   netByCurrency: Record<string, number>;
   canRemoveFriend: boolean;
+  unreadMessages?: number;
 }
 
 interface FriendRequest {
@@ -143,23 +144,18 @@ function BalancesFeed() {
 
   async function respondRequest(request: FriendRequest, action: "accept" | "decline" | "cancel") {
     try {
-      await api("/api/friends/requests", { body: { requestId: request.id, action } });
+      const result = await api<{ ok: true; friend?: Friend }>("/api/friends/requests", { body: { requestId: request.id, action } });
       if (action === "accept") {
-        patchReadCache<FriendsFeed>("/api/friends", (current) => ({
-          ...current,
-          incomingRequests: current.incomingRequests.filter((item) => item.id !== request.id),
-          friends: current.friends.some((friend) => friend.id === request.userId) ? current.friends : [
-            ...current.friends,
-            {
-              id: request.userId,
-              displayName: request.displayName,
-              username: request.username,
-              obligations: [],
-              netByCurrency: {},
-              canRemoveFriend: true,
-            },
-          ],
-        }));
+        if (result.friend) {
+          const friend = result.friend;
+          patchReadCache<FriendsFeed>("/api/friends", (current) => ({
+            ...current,
+            incomingRequests: current.incomingRequests.filter((item) => item.id !== request.id),
+            friends: current.friends.some((item) => item.id === friend.id)
+              ? current.friends
+              : [...current.friends, friend],
+          }));
+        }
         toast(`You and ${request.displayName} are now friends`);
         reloadFresh();
         return;

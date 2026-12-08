@@ -202,16 +202,19 @@ describe("folded expense edit", () => {
 });
 
 describe("folded recurring expense creation", () => {
-  const group = { id: "1", currency: "USD", category_allowed: true, is_member: true };
+  const group = { id: "1", currency: "USD", category_name: null, category_allowed: true, is_member: true };
 
   it("loads the session, group, members and unit in one read before the write", async () => {
-    results.push([[viewer], [group], [{ user_id: "7" }, { user_id: "8" }], []]);
+    results.push([[viewer], [group], [
+      { user_id: "7", display_name: "Alice" },
+      { user_id: "8", display_name: "Bob" },
+    ], []]);
     results.push([[], [{ id: "41", updated_at_token: updatedAt }]]);
 
     const response = await create();
 
     expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ recurring: {
+    expect(await response.json()).toEqual({ id: 41, recurring: {
       id: 41,
       title: "Rent",
       amountCents: 50000,
@@ -221,6 +224,7 @@ describe("folded recurring expense creation", () => {
       payerId: 7,
       payerName: "Alice",
       categoryId: null,
+      categoryName: null,
       participantIds: [7, 8],
       notes: "",
       cadence: "monthly",

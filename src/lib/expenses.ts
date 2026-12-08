@@ -1060,6 +1060,7 @@ export type CreatedRecurring = {
   payerId: number;
   payerName: string;
   categoryId: number | null;
+  categoryName: string | null;
   participantIds: number[];
   notes: string;
   cadence: "weekly" | "monthly";
@@ -1155,10 +1156,14 @@ export async function createRecurringExpenseForViewer(
   const [users, groups, members, units] = await sql.transaction((tx) => [
     tx`SELECT u.id, u.username, u.display_name, u.invite_code
       FROM (${viewer}) v JOIN users u ON u.id = v.user_id`,
-    tx`SELECT g.id, g.currency, (${categoryId === null} OR ${categoryAllowed}) AS category_allowed,
+    tx`SELECT g.id, g.currency,
+      (SELECT name FROM categories WHERE id = ${categoryId}) AS category_name,
+      (${categoryId === null} OR ${categoryAllowed}) AS category_allowed,
       EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = g.id AND gm.user_id = ${viewer}) AS is_member
       FROM groups g WHERE g.id = ${groupId}`,
-    tx`SELECT gm.user_id FROM group_members gm WHERE gm.group_id = ${groupId}`,
+    tx`SELECT gm.user_id, u.display_name
+      FROM group_members gm JOIN users u ON u.id = gm.user_id
+      WHERE gm.group_id = ${groupId}`,
     tx`SELECT id, name FROM group_units WHERE id = ${unitId} AND group_id = ${groupId}`,
   ]);
   const user = users[0];
@@ -1186,6 +1191,7 @@ export async function createRecurringExpenseForViewer(
     currency,
     body
   );
+  const memberNames = new Map(members.map((member) => [Number(member.user_id), String(member.display_name)]));
   return {
     id: inserted.id,
     title: body.title,
@@ -1194,8 +1200,9 @@ export async function createRecurringExpenseForViewer(
     unitId: body.unitId ?? null,
     unitName: unit ? String(unit.name) : null,
     payerId: body.payerId,
-    payerName: String(user.display_name),
+    payerName: memberNames.get(body.payerId) ?? "",
     categoryId: body.categoryId ?? null,
+    categoryName: (group.category_name as string | null) ?? null,
     participantIds: body.participantIds,
     notes: body.notes,
     cadence: body.cadence,

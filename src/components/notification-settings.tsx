@@ -148,7 +148,18 @@ export function NotificationSettingsCard() {
     finally { setBusy(false); }
   }
   function preference(patch: Partial<NotificationPreferences>) {
-    void act(() => api("/api/notification-settings", { method: "PATCH", body: patch }), "Preferences saved.");
+    if (busy) return;
+    void (async () => {
+      setBusy(true); setError(null); setNotice("");
+      try {
+        setData(await api<NotificationSettings>("/api/notification-settings", { method: "PATCH", body: patch }));
+        setNotice("Preferences saved.");
+      } catch (e) {
+        setError(e instanceof Error ? e.message : "Could not save notifications. Try again.");
+      } finally {
+        setBusy(false);
+      }
+    })();
   }
   function test(delaySeconds: 0 | 15) {
     void act(async () => {
