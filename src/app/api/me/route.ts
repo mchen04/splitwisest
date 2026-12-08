@@ -3,7 +3,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { sql } from "@/lib/db";
 import { handler, badRequest } from "@/lib/api";
-import { requireUser } from "@/lib/auth";
+import { AuthError, markSessionOwner, requireSessionToken, requireUser } from "@/lib/auth";
 
 export const GET = privateHandler(async (req?: NextRequest) => {
   const user = await requireUser();
@@ -27,20 +27,47 @@ function isUniqueViolation(err: unknown): boolean {
 
 // Update the caller's display name and username (username uniqueness enforced).
 export const PATCH = handler(async (req: NextRequest) => {
-  const user = await requireUser();
-  const { displayName, username } = PatchBody.parse(await req.json());
-  const taken = await sql`
-    SELECT 1 FROM users WHERE lower(username) = lower(${username}) AND id <> ${user.id}`;
-  if (taken.length > 0) badRequest("That username is taken");
+  const token = await requireSessionToken();
+  const parsed = PatchBody.safeParse(await req.json().catch(() => null));
+  const displayName = parsed.success ? parsed.data.displayName : "";
+  const username = parsed.success ? parsed.data.username : "";
+  const viewer = sql`(SELECT s.user_id FROM sessions s JOIN users u ON u.id = s.user_id
+    WHERE s.token = ${token} AND s.expires_at > now() AND u.deleted_at IS NULL)`;
+  let result: Record<string, unknown>[];
   try {
-    await sql`
-      UPDATE users SET display_name = ${displayName}, username = ${username.toLowerCase()}
-      WHERE id = ${user.id}`;
+    const [users, rows] = await sql.transaction((tx) => [
+      tx`SELECT u.id, u.username, u.display_name, u.invite_code
+        FROM (${viewer}) v JOIN users u ON u.id = v.user_id`,
+      tx`
+        WITH taken AS (
+          SELECT EXISTS (
+            SELECT 1 FROM users WHERE lower(username) = lower(${username}) AND id <> (${viewer})
+          ) AS is_taken
+        ),
+        upd AS (
+          UPDATE users SET display_name = ${displayName}, username = ${username.toLowerCase()}
+          WHERE id = (${viewer}) AND ${parsed.success} AND NOT (SELECT is_taken FROM taken)
+          RETURNING id
+        )
+        SELECT (SELECT is_taken FROM taken) AS taken, (SELECT count(*) FROM upd)::int AS updated`,
+    ]);
+    const user = users[0];
+    if (!user) throw new AuthError();
+    await markSessionOwner(Number(user.id));
+    if (!parsed.success) throw parsed.error;
+    if (rows[0]?.taken) badRequest("That username is taken");
+    result = [user as Record<string, unknown>];
   } catch (err) {
     if (isUniqueViolation(err)) badRequest("That username is taken");
     throw err;
   }
+  const user = result[0];
   return NextResponse.json({
-    user: { ...user, displayName, username: username.toLowerCase() },
+    user: {
+      id: Number(user.id),
+      username: username.toLowerCase(),
+      displayName,
+      inviteCode: user.invite_code,
+    },
   });
 });

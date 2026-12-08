@@ -11,6 +11,8 @@ import { formatDenomination } from "./units";
 import { activityData } from "./activity";
 import { Change, diffExpense, ExpenseSnapshot } from "./activity-diff";
 import { VersionToken, versionToken } from "./versions";
+import { AuthError, markSessionOwner } from "./auth";
+import { convertExpenseShares } from "./ai-debt-explanation";
 
 export const ExpenseBody = z.object({
   title: z.string().trim().min(1, "Title is required").max(120),
@@ -302,6 +304,173 @@ export async function createExpenseWithActivity(
   });
   if (id === null) badRequest("Payer and participants must be group members");
   return id;
+}
+
+export async function createExpenseForViewer(
+  token: string,
+  rawGroupId: string,
+  input: ExpenseInput | null,
+  invalid?: unknown
+): Promise<{ id: number; expense: Record<string, unknown> }> {
+  const parsedGroupId = Number(rawGroupId);
+  const groupId = Number.isInteger(parsedGroupId) ? parsedGroupId : -1;
+  const viewer = sql`(SELECT s.user_id FROM sessions s JOIN users u ON u.id = s.user_id
+    WHERE s.token = ${token} AND s.expires_at > now() AND u.deleted_at IS NULL)`;
+  const categoryId = input?.categoryId ?? null;
+  const unitId = input?.unitId ?? null;
+  const categoryAllowed = sql`EXISTS (
+    SELECT 1 FROM categories c
+    WHERE c.id = ${categoryId} AND (c.owner_id IS NULL OR c.owner_id = ${viewer}))`;
+  const [users, groups, members, units] = await sql.transaction((tx) => [
+    tx`SELECT u.id, u.username, u.display_name, u.invite_code
+      FROM (${viewer}) v JOIN users u ON u.id = v.user_id`,
+    tx`SELECT g.id, g.currency,
+      (SELECT name FROM categories WHERE id = ${categoryId}) AS category_name,
+      EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = g.id AND gm.user_id = ${viewer}) AS is_member
+      FROM groups g WHERE g.id = ${groupId}`,
+    tx`SELECT gm.user_id, u.display_name, (${categoryId === null} OR ${categoryAllowed}) AS category_allowed
+      FROM group_members gm JOIN users u ON u.id = gm.user_id
+      WHERE gm.group_id = ${groupId}`,
+    tx`SELECT id, name FROM group_units WHERE id = ${unitId} AND group_id = ${groupId}`,
+  ]);
+  const user = users[0];
+  if (!user) throw new AuthError();
+  await markSessionOwner(Number(user.id));
+  const group = groups[0];
+  if (!group) notFound();
+  if (!group.is_member) forbidden("You are not a member of this group");
+  if (!input) {
+    if (invalid) throw invalid;
+    badRequest("Invalid expense");
+  }
+  const unit = unitId === null ? null : units[0];
+  if (unitId !== null && !unit) badRequest("Unknown unit for this group");
+  const groupCurrency = String(group.currency);
+  const effectiveInput = unit ? { ...input, currency: groupCurrency } : input;
+  const memberIds = new Set(members.map((member) => Number(member.user_id)));
+  if (!memberIds.has(effectiveInput.payerId)) badRequest("Payer must be a group member");
+  const participantIds = effectiveInput.participants.map((participant) => participant.userId);
+  for (const participantId of participantIds) {
+    if (!memberIds.has(participantId)) badRequest("All participants must be group members");
+  }
+  if (new Set(participantIds).size !== participantIds.length) badRequest("Duplicate participants");
+  if (categoryId !== null && !members[0]?.category_allowed) badRequest("Unknown category");
+  const shares = validateExpenseShares(memberIds, effectiveInput);
+  const { cents: convertedCents, rate } = unit
+    ? { cents: input.amountCents, rate: 1 }
+    : await convert(input.amountCents, input.currency, groupCurrency);
+  const unitName = unit ? String(unit.name) : null;
+  const amountText = formatDenomination(input.amountCents, unit
+    ? { kind: "unit", unitId: Number(unit.id), name: String(unit.name) }
+    : { kind: "money", currency: input.currency });
+  const actionText = `added "${input.title}" (${amountText})`;
+  const summary = `${String(user.display_name)} ${actionText}`;
+  const data = activityData({}, actionText);
+  const [, rows] = await sql.transaction((tx) => [
+    tx`SELECT pg_advisory_xact_lock(${groupId}::int)`,
+    tx`
+    WITH share_rows AS (
+      SELECT x.user_id, x.share_cents, x.raw_input
+      FROM jsonb_to_recordset(${sharesJson(shares, effectiveInput)}::jsonb)
+        AS x(user_id bigint, share_cents bigint, raw_input numeric)
+    ),
+    members_ok AS (
+      SELECT 1
+      WHERE EXISTS (
+        SELECT 1 FROM group_members
+        WHERE group_id = ${groupId} AND user_id = ${effectiveInput.payerId}
+      )
+      AND EXISTS (
+        SELECT 1 FROM group_members
+        WHERE group_id = ${groupId} AND user_id = ${viewer}
+      )
+      AND (
+        ${categoryId}::bigint IS NULL OR EXISTS (
+          SELECT 1 FROM categories
+          WHERE id = ${categoryId} AND (owner_id IS NULL OR owner_id = ${viewer})
+        )
+      )
+      AND (
+        ${unitId}::bigint IS NULL OR EXISTS (
+          SELECT 1 FROM group_units
+          WHERE id = ${unitId} AND group_id = ${groupId}
+        )
+      )
+      AND NOT EXISTS (
+        SELECT 1
+        FROM share_rows sr
+        WHERE NOT EXISTS (
+          SELECT 1 FROM group_members gm
+          WHERE gm.group_id = ${groupId} AND gm.user_id = sr.user_id
+        )
+      )
+    ),
+    e AS (
+      INSERT INTO expenses (group_id, title, amount_cents, currency, converted_cents, fx_rate,
+        expense_date, payer_id, category_id, notes, split_method, itemized_tax_cents,
+        itemized_tip_cents, unit_id, created_by)
+      SELECT ${groupId}, ${effectiveInput.title}, ${effectiveInput.amountCents}, ${effectiveInput.currency}, ${convertedCents},
+        ${rate}, ${effectiveInput.date}, ${effectiveInput.payerId}, ${categoryId}, ${effectiveInput.notes},
+        ${effectiveInput.splitMethod}, ${itemizedTaxCents(effectiveInput)}, ${itemizedTipCents(effectiveInput)},
+        ${unitId}, ${Number(user.id)}
+      FROM members_ok
+      RETURNING id,
+        to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS updated_at_token
+    ),
+    s AS (
+      INSERT INTO expense_shares (expense_id, user_id, share_cents, raw_input)
+      SELECT e.id, x.user_id, x.share_cents, x.raw_input
+      FROM e, share_rows x
+      RETURNING 1
+    ),
+    it AS (
+      INSERT INTO expense_items (expense_id, name, amount_cents, participant_ids)
+      SELECT e.id, x.name, x.amount_cents,
+        ARRAY(SELECT jsonb_array_elements_text(x.participant_ids)::bigint)
+      FROM e, jsonb_to_recordset(${itemsJson(effectiveInput)}::jsonb)
+        AS x(name text, amount_cents bigint, participant_ids jsonb)
+      RETURNING 1
+    ),
+    a AS (
+      INSERT INTO activity (group_id, actor_id, type, summary, data)
+      SELECT ${groupId}, ${Number(user.id)}, 'expense.added', ${summary},
+        jsonb_set(${data}::jsonb, '{expenseId}', to_jsonb(e.id))
+      FROM e
+      RETURNING 1
+    )
+    SELECT e.id, e.updated_at_token FROM e`,
+  ]);
+  if (!rows[0]) badRequest("Payer and participants must be group members");
+  const convertedShares = convertExpenseShares({
+    amountCents: effectiveInput.amountCents,
+    convertedCents,
+    currency: effectiveInput.currency,
+    shares: [...shares.entries()].map(([userId, shareCents]) => ({ userId, shareCents })),
+  });
+  const memberNames = new Map(members.map((member) => [Number(member.user_id), String(member.display_name)]));
+  return {
+    id: Number(rows[0].id),
+    expense: {
+      id: Number(rows[0].id),
+      title: effectiveInput.title,
+      amountCents: effectiveInput.amountCents,
+      currency: effectiveInput.currency,
+      convertedCents,
+      date: effectiveInput.date,
+      payerId: effectiveInput.payerId,
+      payerName: memberNames.get(effectiveInput.payerId) ?? "",
+      categoryName: (group.category_name as string | null) ?? null,
+      unitId,
+      unitName,
+      updatedAt: versionToken(rows[0].updated_at_token),
+      attachmentCount: 0,
+      shares: [...shares.entries()].map(([userId, shareCents]) => ({
+        userId,
+        shareCents,
+        convertedShareCents: convertedShares.get(userId)?.cents ?? shareCents,
+      })),
+    },
+  };
 }
 
 /** Reads the expense as it stands, with the display names the activity feed needs. */

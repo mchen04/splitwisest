@@ -2,8 +2,8 @@ import { privateHandler, privateJson } from "@/app/api/_lib/private-json";
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { handler, forbidden, notFound } from "@/lib/api";
-import { requireUser } from "@/lib/auth";
-import { directMessagesQuery, finishMessagesPage, insertDirectMessage } from "@/lib/messages";
+import { markSessionOwner, requireSessionToken, requireUser } from "@/lib/auth";
+import { directMessagesQuery, finishMessagesPage, insertDirectMessageForToken } from "@/lib/messages";
 import { readSession } from "@/app/api/_lib/read-session";
 import { sql } from "@/lib/db";
 
@@ -34,11 +34,13 @@ export const GET = privateHandler(async (req: NextRequest, { params }: Ctx) => {
 const Body = z.object({ body: z.string().trim().min(1, "Message is empty").max(4000) });
 
 export const POST = handler(async (req: NextRequest, { params }: Ctx) => {
-  const user = await requireUser();
-  const friendId = Number((await params).friendId);
-  if (!Number.isInteger(friendId)) notFound();
-  const { body } = Body.parse(await req.json());
-  const id = await insertDirectMessage(user.id, friendId, body);
-  if (id === null) forbidden("You are not friends with this user");
-  return NextResponse.json({ id });
+  const token = await requireSessionToken();
+  const rawFriendId = (await params).friendId;
+  const parsed = Body.safeParse(await req.json().catch(() => null));
+  const result = await insertDirectMessageForToken(token, rawFriendId, parsed.success ? parsed.data.body : null);
+  await markSessionOwner(result.viewer.id);
+  if (result.friendId === null) notFound();
+  if (!parsed.success) throw parsed.error;
+  if (!result.message) forbidden("You are not friends with this user");
+  return NextResponse.json({ id: result.message.id, message: result.message });
 });

@@ -231,12 +231,16 @@ export function ChatPane({
     if (!body || sending) return;
     setSending(true);
     setSendError(null);
+    let confirmed: Message | null = null;
     try {
       const pending = unconfirmed.current;
       const alreadySent = pending?.endpoint === endpoint && pending.body === body &&
         (await api<{ messages: Message[] }>(`${endpoint}?since=${pending.afterId}`)).messages
           .some((m) => m.senderId === meId && m.body === body);
-      if (!alreadySent) await api(endpoint, { body: { body } });
+      if (!alreadySent) {
+        const response = await api<{ id: number; message?: Message }>(endpoint, { body: { body } });
+        confirmed = response.message ?? null;
+      }
       unconfirmed.current = null;
       setDraft("");
     } catch (err) {
@@ -250,7 +254,17 @@ export function ChatPane({
     } finally {
       setSending(false);
     }
-    await loadNew().catch(() => {});
+    if (confirmed) {
+      const message = confirmed;
+      setMessages((current) => {
+        if (!current) return [message];
+        return current.some((item) => item.id === message.id) ? current : [...current, message];
+      });
+      lastId.current = Math.max(lastId.current, message.id);
+      if (readScope && lastId.current > 0) markConversationRead(readScope, lastId.current, markedRead.current);
+    } else {
+      await loadNew().catch(() => {});
+    }
   }
   const sendFailure = sendError?.endpoint === endpoint ? sendError : null;
 

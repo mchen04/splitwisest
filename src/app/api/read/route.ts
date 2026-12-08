@@ -1,8 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { sql } from "@/lib/db";
-import { badRequest, forbidden, handler } from "@/lib/api";
-import { requireUser } from "@/lib/auth";
+import { forbidden, handler } from "@/lib/api";
+import { AuthError, markSessionOwner, requireSessionToken } from "@/lib/auth";
 
 // Mark a scope read up to `lastId`. Scopes: 'activity', 'msg:group:<id>',
 // 'msg:dm:<friendId>'. The marker only ever moves forward.
@@ -12,67 +12,54 @@ const Body = z.object({
 });
 
 export const POST = handler(async (req: NextRequest) => {
-  const user = await requireUser();
-  const { scope, lastId } = Body.parse(await req.json());
-  const cursor = await visibleReadCursor(user.id, scope, lastId);
-  await sql.transaction((tx) => [tx`
-    INSERT INTO read_state (user_id, scope, last_id, updated_at)
-    VALUES (${user.id}, ${scope}, ${cursor.lastId}, now())
-    ON CONFLICT (user_id, scope) DO UPDATE
-      SET last_id = LEAST(GREATEST(read_state.last_id, ${cursor.lastId}), ${cursor.maxId}), updated_at = now()`,
+  const token = await requireSessionToken();
+  const parsed = Body.safeParse(await req.json().catch(() => null));
+  const scope = parsed.success ? parsed.data.scope : "activity";
+  const lastId = parsed.success ? parsed.data.lastId : 0;
+  const valid = parsed.success;
+  const match = /^msg:(group|dm):(\d+)$/.exec(scope);
+  const kind = match?.[1] ?? null;
+  const targetId = match ? Number(match[2]) : 0;
+  const viewer = sql`(SELECT s.user_id FROM sessions s JOIN users u ON u.id = s.user_id
+    WHERE s.token = ${token} AND s.expires_at > now() AND u.deleted_at IS NULL)`;
+  const allowed = kind === "group"
+    ? sql`EXISTS (SELECT 1 FROM group_members WHERE group_id = ${targetId} AND user_id = ${viewer})`
+    : kind === "dm"
+      ? sql`EXISTS (SELECT 1 FROM friendships
+          WHERE user_a = LEAST(${viewer}, ${targetId}::bigint)
+            AND user_b = GREATEST(${viewer}, ${targetId}::bigint))`
+      : sql`TRUE`;
+  const maxId = kind === "group"
+    ? sql`COALESCE((SELECT MAX(m.id) FROM messages m
+        WHERE m.channel = 'group' AND m.group_id = ${targetId}), 0)`
+    : kind === "dm"
+      ? sql`COALESCE((SELECT MAX(m.id) FROM messages m
+          WHERE m.channel = 'dm'
+            AND m.dm_a = LEAST(${viewer}, ${targetId}::bigint)
+            AND m.dm_b = GREATEST(${viewer}, ${targetId}::bigint)), 0)`
+      : sql`COALESCE((SELECT MAX(a.id) FROM activity a
+          WHERE a.group_id IN (SELECT group_id FROM group_members WHERE user_id = ${viewer})
+             OR (a.group_id IS NULL AND a.actor_id = ${viewer})
+             OR (a.group_id IS NULL AND a.data->'visibleUserIds' ? (${viewer})::text)), 0)`;
+  const [users, cursors] = await sql.transaction((tx) => [
+    tx`SELECT u.id, u.username, u.display_name, u.invite_code
+      FROM (${viewer}) v JOIN users u ON u.id = v.user_id`,
+    tx`SELECT ${allowed} AS allowed, ${maxId} AS max_id`,
+    tx`INSERT INTO read_state (user_id, scope, last_id, updated_at)
+      SELECT ${viewer}, ${scope}, LEAST(${lastId}, ${maxId}), now()
+      WHERE ${valid} AND ${allowed} AND ${viewer} IS NOT NULL
+      ON CONFLICT (user_id, scope) DO UPDATE
+        SET last_id = LEAST(GREATEST(read_state.last_id, EXCLUDED.last_id), ${maxId}), updated_at = now()`,
     tx`UPDATE notifications SET read_at = COALESCE(read_at, now())
-      WHERE user_id = ${user.id} AND category = 'messages'
-        AND ((${scope} LIKE 'msg:group:%' AND group_id = ${scope.startsWith('msg:group:') ? Number(scope.split(':')[2]) : null})
-          OR (${scope} LIKE 'msg:dm:%' AND peer_id = ${scope.startsWith('msg:dm:') ? Number(scope.split(':')[2]) : null}))
-        AND split_part(event_key, ':', 2)::bigint <= ${cursor.lastId}`,
+      WHERE user_id = ${viewer} AND category = 'messages' AND ${valid} AND ${allowed}
+        AND ${viewer} IS NOT NULL
+        AND ((${kind === "group"} AND group_id = ${targetId})
+          OR (${kind === "dm"} AND peer_id = ${targetId}))
+        AND split_part(event_key, ':', 2)::bigint <= LEAST(${lastId}, ${maxId})`,
   ]);
+  if (!users[0]) throw new AuthError();
+  await markSessionOwner(Number(users[0].id));
+  if (!parsed.success) throw parsed.error;
+  if (!cursors[0]?.allowed) forbidden("Not allowed");
   return NextResponse.json({ ok: true });
 });
-
-async function visibleReadCursor(
-  userId: number,
-  scope: string,
-  requestedLastId: number
-): Promise<{ lastId: number; maxId: number }> {
-  if (scope === "activity") {
-    const rows = await sql`
-      SELECT COALESCE(MAX(a.id), 0) AS max_id
-      FROM activity a
-      WHERE a.group_id IN (SELECT group_id FROM group_members WHERE user_id = ${userId})
-         OR (a.group_id IS NULL AND a.actor_id = ${userId})
-         OR (a.group_id IS NULL AND a.data->'visibleUserIds' ? ${String(userId)})`;
-    const maxId = Number(rows[0].max_id);
-    return { lastId: Math.min(requestedLastId, maxId), maxId };
-  }
-
-  const match = /^msg:(group|dm):(\d+)$/.exec(scope);
-  if (!match) badRequest("Invalid scope");
-  const [, kind, rawTargetId] = match;
-  const targetId = Number(rawTargetId);
-
-  if (kind === "group") {
-    const rows = await sql`
-      SELECT
-        EXISTS(SELECT 1 FROM group_members WHERE group_id = ${targetId} AND user_id = ${userId}) AS allowed,
-        COALESCE((
-          SELECT MAX(m.id) FROM messages m
-          WHERE m.channel = 'group' AND m.group_id = ${targetId}
-        ), 0) AS max_id`;
-    if (!rows[0].allowed) forbidden("Not allowed");
-    const maxId = Number(rows[0].max_id);
-    return { lastId: Math.min(requestedLastId, maxId), maxId };
-  }
-
-  const userA = Math.min(userId, targetId);
-  const userB = Math.max(userId, targetId);
-  const rows = await sql`
-    SELECT
-      EXISTS(SELECT 1 FROM friendships WHERE user_a = ${userA} AND user_b = ${userB}) AS allowed,
-      COALESCE((
-        SELECT MAX(m.id) FROM messages m
-        WHERE m.channel = 'dm' AND m.dm_a = ${userA} AND m.dm_b = ${userB}
-      ), 0) AS max_id`;
-  if (!rows[0].allowed) forbidden("Not allowed");
-  const maxId = Number(rows[0].max_id);
-  return { lastId: Math.min(requestedLastId, maxId), maxId };
-}

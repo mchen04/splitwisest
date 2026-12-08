@@ -41,3 +41,4 @@ Read the selected recipe before running it.
 - [Custom units](units.md) covers group units, auto-reconcile, unit repayments, and money isolation.
 - [Custom units](units.md) also covers the stale read-cache upgrade, injection, isolation, and negative control.
 - [AI expense chat](ai-expense-chat.md) covers the group-flagged private AI expense assistant, receipt uploads, editable preview, idempotent confirm, cent-exact debt explanations with admissible links, durable budget-triggered compaction, and flag rollback.
+- [AI-readable surfaces](ai-readable-surfaces.md) maps every user-readable route and table exposed to the private assistant's read-only search and record tools, plus href contracts and exclusions.

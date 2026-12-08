@@ -95,6 +95,19 @@ pnpm migrate:apply scripts/migrations/20261129_group_balance_fast_path.sql
 
 To roll back, apply the `group_balance_rows` definition from `20261114_group_units.sql` again.
 
+`20261208_group_balance_cache.sql` replaces `group_balance_rows` with a primary-key lookup over `group_member_balance_cache`.
+Statement-level triggers on expenses, expense shares, settlements, group obligations, their allocations, group members, user display names, and group currencies keep the cache equal to `group_balance_rows_compute`, the former canonical scan.
+The migration backfills every existing group in the same transaction.
+Apply it to an existing database:
+
+```sh
+pnpm migrate:apply scripts/migrations/20261208_group_balance_cache.sql
+```
+
+The guard snapshots `group_member_balance_cache` and `schema_migrations`; the cache table is new, so no existing rows change.
+The base migration creates the same table, functions, and triggers for new databases.
+To roll back, apply `20261205_group_balance_single_scan.sql` again; balance reads return to the canonical scan while the cache table and triggers remain.
+
 The Splitsies rename changes the name in system-written activity and notification text.
 Apply it to an existing database after the rename deploys:
 

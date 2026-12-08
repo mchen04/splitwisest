@@ -12,6 +12,7 @@ vi.mock("../ai-debt-explanation", async (importOriginal) => {
 import {
   buildGroupBalanceExplanation,
   buildRelatedBalanceEntries,
+  groupExplanationFromRows,
   loadDirectBalanceExplanation,
   loadGroupBalanceExplanation,
   trimSettledHistory,
@@ -459,5 +460,44 @@ describe("settled history trimming", () => {
     ]);
     expect(trimmed.active).toHaveLength(2);
     expect(trimmed.earlier).toHaveLength(0);
+  });
+});
+
+describe("batched balance explanation rows", () => {
+  it("reconciles the same bilateral entries from one batched read", () => {
+    const result = groupExplanationFromRows(1, 2, 7, [
+      [{ name: "Eaters", currency: "USD", viewer_member: true, friend_member: true }],
+      [
+        { user_id: "1", display_name: "Ada", net_cents: "-1800" },
+        { user_id: "2", display_name: "Maya", net_cents: "1800" },
+      ],
+      [
+        {
+          id: "5", title: "Tasty Pot", amount_cents: "4800", converted_cents: "4800",
+          currency: "USD", expense_date: "2026-12-01", payer_id: "2", split_method: "equal",
+          user_id: "1", share_cents: "2400", total_count: "1",
+        },
+        {
+          id: "5", title: "Tasty Pot", amount_cents: "4800", converted_cents: "4800",
+          currency: "USD", expense_date: "2026-12-01", payer_id: "2", split_method: "equal",
+          user_id: "2", share_cents: "2400", total_count: "1",
+        },
+      ],
+      [{ id: "8", payer_id: "1", recipient_id: "2", converted_cents: "600", settled_date: "2026-12-02" }],
+      [],
+      [],
+      [],
+      [{ id: "1", display_name: "Ada" }, { id: "2", display_name: "Maya" }],
+    ]);
+
+    expect(result.entries.map((entry) => entry.signedCents)).toEqual([-2400, 600]);
+    expect(result.entries[0]).toMatchObject({
+      kind: "expense",
+      title: "Tasty Pot",
+      detail: "Maya paid $48.00",
+      href: "/groups/7?expense=5",
+    });
+    expect(result.canonicalSignedCents).toBe(-1800);
+    expect(result.entries.reduce((sum, entry) => sum + entry.signedCents, 0)).toBe(-1800);
   });
 });

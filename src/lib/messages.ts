@@ -1,6 +1,6 @@
 import { sql } from "./db";
-import { orderedPair } from "./relationships";
 import { likeEscape, intParam } from "./api";
+import { AuthError } from "./auth";
 
 export function mapMessages(rows: Record<string, unknown>[]) {
   return [...rows]
@@ -117,35 +117,106 @@ export async function loadDirectMessages(dmA: number, dmB: number, params: URLSe
   return finishMessagesPage(await query, paged);
 }
 
-export async function insertGroupMessage(groupId: number, senderId: number, body: string): Promise<number | null> {
-  const [, rows] = await sql.transaction((tx) => [
-    tx`SELECT pg_advisory_xact_lock(${groupId}::int)`,
-    tx`
-    INSERT INTO messages (channel, group_id, sender_id, body)
-    SELECT 'group', g.id, ${senderId}, ${body}
-    FROM groups g
-    WHERE g.id = ${groupId}
-      AND EXISTS (
-        SELECT 1 FROM group_members
-        WHERE group_id = ${groupId} AND user_id = ${senderId}
-      )
-    RETURNING id`,
-  ]);
-  return rows[0] ? Number(rows[0].id) : null;
+type ViewerSession = {
+  id: number | string;
+  username: string;
+  display_name: string;
+  invite_code: string;
+};
+
+function viewerSession(row: ViewerSession) {
+  return {
+    id: Number(row.id),
+    username: row.username,
+    displayName: row.display_name,
+    inviteCode: row.invite_code,
+  };
 }
 
-export async function insertDirectMessage(userId: number, friendId: number, body: string): Promise<number | null> {
-  const [a, b] = orderedPair(userId, friendId);
-  const [, rows] = await sql.transaction((tx) => [
-    tx`SELECT pg_advisory_xact_lock(${a}::int, ${b}::int)`,
+const sessionViewer = (token: string) => sql`
+  SELECT s.user_id AS id FROM sessions s JOIN users su ON su.id = s.user_id
+  WHERE s.token = ${token} AND s.expires_at > now() AND su.deleted_at IS NULL`;
+
+export async function insertGroupMessageForToken(token: string, rawGroupId: string, body: string | null) {
+  const parsed = Number(rawGroupId);
+  const groupId = Number.isInteger(parsed) ? parsed : -1;
+  const [viewers, inserted] = await sql.transaction((tx) => [
     tx`
-    INSERT INTO messages (channel, dm_a, dm_b, sender_id, body)
-    SELECT 'dm', ${a}, ${b}, ${userId}, ${body}
-    WHERE EXISTS (
-      SELECT 1 FROM friendships
-      WHERE user_a = ${a} AND user_b = ${b}
-    )
-    RETURNING id`,
+      SELECT u.id, u.username, u.display_name, u.invite_code, g.id AS group_id,
+        EXISTS (
+          SELECT 1 FROM group_members gm
+          WHERE gm.group_id = g.id AND gm.user_id = u.id
+        ) AS is_member
+      FROM (${sessionViewer(token)}) v
+      JOIN users u ON u.id = v.id
+      LEFT JOIN groups g ON g.id = ${groupId}`,
+    tx`
+      INSERT INTO messages (channel, group_id, sender_id, body)
+      SELECT 'group', g.id, u.id, ${body}
+      FROM groups g
+      CROSS JOIN (${sessionViewer(token)}) v
+      JOIN users u ON u.id = v.id
+      WHERE g.id = ${groupId}
+        AND ${body}::text IS NOT NULL
+        AND EXISTS (
+          SELECT 1 FROM group_members gm
+          WHERE gm.group_id = g.id AND gm.user_id = u.id
+        )
+      RETURNING id, sender_id, created_at`,
   ]);
-  return rows[0] ? Number(rows[0].id) : null;
+  const viewer = viewers[0] as (ViewerSession & { group_id: number | string | null; is_member: boolean }) | undefined;
+  if (!viewer) throw new AuthError();
+  return {
+    viewer: viewerSession(viewer),
+    groupId: viewer.group_id === null ? null : Number(viewer.group_id),
+    isMember: Boolean(viewer.is_member),
+    message: inserted[0]
+      ? {
+          id: Number(inserted[0].id),
+          senderId: Number(inserted[0].sender_id),
+          senderName: viewer.display_name,
+          body: body as string,
+          createdAt: inserted[0].created_at as string,
+        }
+      : null,
+  };
+}
+
+export async function insertDirectMessageForToken(token: string, rawFriendId: string, body: string | null) {
+  const parsed = Number(rawFriendId);
+  const friendId = Number.isInteger(parsed) ? parsed : -1;
+  const [viewers, inserted] = await sql.transaction((tx) => [
+    tx`
+      SELECT u.id, u.username, u.display_name, u.invite_code
+      FROM (${sessionViewer(token)}) v
+      JOIN users u ON u.id = v.id`,
+    tx`
+      INSERT INTO messages (channel, dm_a, dm_b, sender_id, body)
+      SELECT 'dm', LEAST(u.id, ${friendId}::bigint), GREATEST(u.id, ${friendId}::bigint), u.id, ${body}
+      FROM (${sessionViewer(token)}) v
+      JOIN users u ON u.id = v.id
+      WHERE ${friendId}::bigint > 0
+        AND ${body}::text IS NOT NULL
+        AND EXISTS (
+          SELECT 1 FROM friendships f
+          WHERE f.user_a = LEAST(u.id, ${friendId}::bigint)
+            AND f.user_b = GREATEST(u.id, ${friendId}::bigint)
+        )
+      RETURNING id, sender_id, created_at`,
+  ]);
+  const viewer = viewers[0] as ViewerSession | undefined;
+  if (!viewer) throw new AuthError();
+  return {
+    viewer: viewerSession(viewer),
+    friendId: Number.isInteger(parsed) ? parsed : null,
+    message: inserted[0]
+      ? {
+          id: Number(inserted[0].id),
+          senderId: Number(inserted[0].sender_id),
+          senderName: viewer.display_name,
+          body: body as string,
+          createdAt: inserted[0].created_at as string,
+        }
+      : null,
+  };
 }

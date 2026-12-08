@@ -351,8 +351,19 @@ async function main() {
       END IF;
     END $$`;
 
+  await markMigration("20261205_group_balance_single_scan");
+
   await sql`
-    CREATE OR REPLACE FUNCTION group_balance_rows(target_group_id bigint)
+    CREATE TABLE IF NOT EXISTS group_member_balance_cache (
+      group_id bigint NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+      user_id bigint NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      net_cents bigint NOT NULL DEFAULT 0,
+      PRIMARY KEY (group_id, user_id)
+    )
+  `;
+
+  await sql`
+    CREATE OR REPLACE FUNCTION group_balance_rows_compute(target_group_id bigint)
     RETURNS TABLE(user_id bigint, display_name text, net_cents bigint)
     LANGUAGE sql
     STABLE
@@ -448,8 +459,678 @@ async function main() {
         (rb.net_cents - CASE WHEN rb.drift_rank = 1 THEN (SELECT net_cents FROM drift) ELSE 0 END)::bigint AS net_cents
       FROM ranked_balances rb
       ORDER BY rb.display_name, rb.user_id
-    $$`;
-  await markMigration("20261205_group_balance_single_scan");
+    $$
+  `;
+
+  await sql`
+    CREATE OR REPLACE FUNCTION refresh_group_balance_cache(target_group_id bigint)
+    RETURNS void
+    LANGUAGE plpgsql
+    AS $$
+    BEGIN
+      DELETE FROM group_member_balance_cache WHERE group_id = target_group_id;
+      IF EXISTS (SELECT 1 FROM groups WHERE id = target_group_id) THEN
+        INSERT INTO group_member_balance_cache (group_id, user_id, net_cents)
+        SELECT target_group_id, b.user_id, b.net_cents
+        FROM group_balance_rows_compute(target_group_id) b;
+      END IF;
+    END;
+    $$
+  `;
+
+  await sql`
+    CREATE OR REPLACE FUNCTION group_balance_cache_expenses_insert()
+    RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+    DECLARE
+      affected_group_id bigint;
+    BEGIN
+      FOR affected_group_id IN SELECT DISTINCT group_id FROM new_rows LOOP
+        PERFORM refresh_group_balance_cache(affected_group_id);
+      END LOOP;
+      RETURN NULL;
+    END;
+    $$
+  `;
+
+  await sql`
+    CREATE OR REPLACE FUNCTION group_balance_cache_expenses_update()
+    RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+    DECLARE
+      affected_group_id bigint;
+    BEGIN
+      FOR affected_group_id IN
+        SELECT DISTINCT group_id FROM (
+          SELECT group_id FROM new_rows
+          UNION ALL
+          SELECT group_id FROM old_rows
+        ) affected
+      LOOP
+        PERFORM refresh_group_balance_cache(affected_group_id);
+      END LOOP;
+      RETURN NULL;
+    END;
+    $$
+  `;
+
+  await sql`
+    CREATE OR REPLACE FUNCTION group_balance_cache_expenses_delete()
+    RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+    DECLARE
+      affected_group_id bigint;
+    BEGIN
+      FOR affected_group_id IN SELECT DISTINCT group_id FROM old_rows LOOP
+        PERFORM refresh_group_balance_cache(affected_group_id);
+      END LOOP;
+      RETURN NULL;
+    END;
+    $$
+  `;
+
+  await sql`
+    CREATE OR REPLACE FUNCTION group_balance_cache_expense_shares_insert()
+    RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+    DECLARE
+      affected_group_id bigint;
+    BEGIN
+      FOR affected_group_id IN
+        SELECT DISTINCT e.group_id
+        FROM new_rows nr
+        JOIN expenses e ON e.id = nr.expense_id
+      LOOP
+        PERFORM refresh_group_balance_cache(affected_group_id);
+      END LOOP;
+      RETURN NULL;
+    END;
+    $$
+  `;
+
+  await sql`
+    CREATE OR REPLACE FUNCTION group_balance_cache_expense_shares_update()
+    RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+    DECLARE
+      affected_group_id bigint;
+    BEGIN
+      FOR affected_group_id IN
+        SELECT DISTINCT e.group_id
+        FROM (
+          SELECT expense_id FROM new_rows
+          UNION ALL
+          SELECT expense_id FROM old_rows
+        ) affected
+        JOIN expenses e ON e.id = affected.expense_id
+      LOOP
+        PERFORM refresh_group_balance_cache(affected_group_id);
+      END LOOP;
+      RETURN NULL;
+    END;
+    $$
+  `;
+
+  await sql`
+    CREATE OR REPLACE FUNCTION group_balance_cache_expense_shares_delete()
+    RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+    DECLARE
+      affected_group_id bigint;
+    BEGIN
+      FOR affected_group_id IN
+        SELECT DISTINCT e.group_id
+        FROM old_rows orr
+        JOIN expenses e ON e.id = orr.expense_id
+      LOOP
+        PERFORM refresh_group_balance_cache(affected_group_id);
+      END LOOP;
+      RETURN NULL;
+    END;
+    $$
+  `;
+
+  await sql`
+    CREATE OR REPLACE FUNCTION group_balance_cache_settlements_insert()
+    RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+    DECLARE
+      affected_group_id bigint;
+    BEGIN
+      FOR affected_group_id IN SELECT DISTINCT group_id FROM new_rows WHERE group_id IS NOT NULL LOOP
+        PERFORM refresh_group_balance_cache(affected_group_id);
+      END LOOP;
+      RETURN NULL;
+    END;
+    $$
+  `;
+
+  await sql`
+    CREATE OR REPLACE FUNCTION group_balance_cache_settlements_update()
+    RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+    DECLARE
+      affected_group_id bigint;
+    BEGIN
+      FOR affected_group_id IN
+        SELECT DISTINCT group_id FROM (
+          SELECT group_id FROM new_rows
+          UNION ALL
+          SELECT group_id FROM old_rows
+        ) affected
+        WHERE group_id IS NOT NULL
+      LOOP
+        PERFORM refresh_group_balance_cache(affected_group_id);
+      END LOOP;
+      RETURN NULL;
+    END;
+    $$
+  `;
+
+  await sql`
+    CREATE OR REPLACE FUNCTION group_balance_cache_settlements_delete()
+    RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+    DECLARE
+      affected_group_id bigint;
+    BEGIN
+      FOR affected_group_id IN SELECT DISTINCT group_id FROM old_rows WHERE group_id IS NOT NULL LOOP
+        PERFORM refresh_group_balance_cache(affected_group_id);
+      END LOOP;
+      RETURN NULL;
+    END;
+    $$
+  `;
+
+  await sql`
+    CREATE OR REPLACE FUNCTION group_balance_cache_obligations_insert()
+    RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+    DECLARE
+      affected_group_id bigint;
+    BEGIN
+      FOR affected_group_id IN SELECT DISTINCT group_id FROM new_rows LOOP
+        PERFORM refresh_group_balance_cache(affected_group_id);
+      END LOOP;
+      RETURN NULL;
+    END;
+    $$
+  `;
+
+  await sql`
+    CREATE OR REPLACE FUNCTION group_balance_cache_obligations_update()
+    RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+    DECLARE
+      affected_group_id bigint;
+    BEGIN
+      FOR affected_group_id IN
+        SELECT DISTINCT group_id FROM (
+          SELECT group_id FROM new_rows
+          UNION ALL
+          SELECT group_id FROM old_rows
+        ) affected
+      LOOP
+        PERFORM refresh_group_balance_cache(affected_group_id);
+      END LOOP;
+      RETURN NULL;
+    END;
+    $$
+  `;
+
+  await sql`
+    CREATE OR REPLACE FUNCTION group_balance_cache_obligations_delete()
+    RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+    DECLARE
+      affected_group_id bigint;
+    BEGIN
+      FOR affected_group_id IN SELECT DISTINCT group_id FROM old_rows LOOP
+        PERFORM refresh_group_balance_cache(affected_group_id);
+      END LOOP;
+      RETURN NULL;
+    END;
+    $$
+  `;
+
+  await sql`
+    CREATE OR REPLACE FUNCTION group_balance_cache_allocations_insert()
+    RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+    DECLARE
+      affected_group_id bigint;
+    BEGIN
+      FOR affected_group_id IN
+        SELECT DISTINCT go.group_id
+        FROM new_rows nr
+        JOIN group_obligations go ON go.id = nr.obligation_id
+      LOOP
+        PERFORM refresh_group_balance_cache(affected_group_id);
+      END LOOP;
+      RETURN NULL;
+    END;
+    $$
+  `;
+
+  await sql`
+    CREATE OR REPLACE FUNCTION group_balance_cache_allocations_update()
+    RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+    DECLARE
+      affected_group_id bigint;
+    BEGIN
+      FOR affected_group_id IN
+        SELECT DISTINCT go.group_id
+        FROM (
+          SELECT obligation_id FROM new_rows
+          UNION ALL
+          SELECT obligation_id FROM old_rows
+        ) affected
+        JOIN group_obligations go ON go.id = affected.obligation_id
+      LOOP
+        PERFORM refresh_group_balance_cache(affected_group_id);
+      END LOOP;
+      RETURN NULL;
+    END;
+    $$
+  `;
+
+  await sql`
+    CREATE OR REPLACE FUNCTION group_balance_cache_allocations_delete()
+    RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+    DECLARE
+      affected_group_id bigint;
+    BEGIN
+      FOR affected_group_id IN
+        SELECT DISTINCT go.group_id
+        FROM old_rows orr
+        JOIN group_obligations go ON go.id = orr.obligation_id
+      LOOP
+        PERFORM refresh_group_balance_cache(affected_group_id);
+      END LOOP;
+      RETURN NULL;
+    END;
+    $$
+  `;
+
+  await sql`
+    CREATE OR REPLACE FUNCTION group_balance_cache_members_insert()
+    RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+    DECLARE
+      affected_group_id bigint;
+    BEGIN
+      FOR affected_group_id IN SELECT DISTINCT group_id FROM new_rows LOOP
+        PERFORM refresh_group_balance_cache(affected_group_id);
+      END LOOP;
+      RETURN NULL;
+    END;
+    $$
+  `;
+
+  await sql`
+    CREATE OR REPLACE FUNCTION group_balance_cache_members_update()
+    RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+    DECLARE
+      affected_group_id bigint;
+    BEGIN
+      FOR affected_group_id IN
+        SELECT DISTINCT group_id FROM (
+          SELECT group_id FROM new_rows
+          UNION ALL
+          SELECT group_id FROM old_rows
+        ) affected
+      LOOP
+        PERFORM refresh_group_balance_cache(affected_group_id);
+      END LOOP;
+      RETURN NULL;
+    END;
+    $$
+  `;
+
+  await sql`
+    CREATE OR REPLACE FUNCTION group_balance_cache_members_delete()
+    RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+    DECLARE
+      affected_group_id bigint;
+    BEGIN
+      FOR affected_group_id IN SELECT DISTINCT group_id FROM old_rows LOOP
+        PERFORM refresh_group_balance_cache(affected_group_id);
+      END LOOP;
+      RETURN NULL;
+    END;
+    $$
+  `;
+
+  await sql`
+    CREATE OR REPLACE FUNCTION group_balance_cache_users_update()
+    RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+    DECLARE
+      affected_group_id bigint;
+    BEGIN
+      FOR affected_group_id IN
+        SELECT DISTINCT gm.group_id
+        FROM new_rows nr
+        JOIN old_rows orr ON orr.id = nr.id
+        JOIN group_members gm ON gm.user_id = nr.id
+        WHERE nr.display_name IS DISTINCT FROM orr.display_name
+        ORDER BY gm.group_id
+      LOOP
+        PERFORM refresh_group_balance_cache(affected_group_id);
+      END LOOP;
+      RETURN NULL;
+    END;
+    $$
+  `;
+
+  await sql`
+    CREATE OR REPLACE FUNCTION group_balance_cache_groups_update()
+    RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+    DECLARE
+      affected_group_id bigint;
+    BEGIN
+      FOR affected_group_id IN
+        SELECT DISTINCT nr.id
+        FROM new_rows nr
+        JOIN old_rows orr ON orr.id = nr.id
+        WHERE nr.currency IS DISTINCT FROM orr.currency
+        ORDER BY nr.id
+      LOOP
+        PERFORM refresh_group_balance_cache(affected_group_id);
+      END LOOP;
+      RETURN NULL;
+    END;
+    $$
+  `;
+
+  await sql`
+    DROP TRIGGER IF EXISTS group_balance_cache_expenses_insert ON expenses
+  `;
+
+  await sql`
+    CREATE TRIGGER group_balance_cache_expenses_insert
+    AFTER INSERT ON expenses
+    REFERENCING NEW TABLE AS new_rows
+    FOR EACH STATEMENT
+    EXECUTE FUNCTION group_balance_cache_expenses_insert()
+  `;
+
+  await sql`
+    DROP TRIGGER IF EXISTS group_balance_cache_expenses_update ON expenses
+  `;
+
+  await sql`
+    CREATE TRIGGER group_balance_cache_expenses_update
+    AFTER UPDATE ON expenses
+    REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows
+    FOR EACH STATEMENT
+    EXECUTE FUNCTION group_balance_cache_expenses_update()
+  `;
+
+  await sql`
+    DROP TRIGGER IF EXISTS group_balance_cache_expenses_delete ON expenses
+  `;
+
+  await sql`
+    CREATE TRIGGER group_balance_cache_expenses_delete
+    AFTER DELETE ON expenses
+    REFERENCING OLD TABLE AS old_rows
+    FOR EACH STATEMENT
+    EXECUTE FUNCTION group_balance_cache_expenses_delete()
+  `;
+
+  await sql`
+    DROP TRIGGER IF EXISTS group_balance_cache_expense_shares_insert ON expense_shares
+  `;
+
+  await sql`
+    CREATE TRIGGER group_balance_cache_expense_shares_insert
+    AFTER INSERT ON expense_shares
+    REFERENCING NEW TABLE AS new_rows
+    FOR EACH STATEMENT
+    EXECUTE FUNCTION group_balance_cache_expense_shares_insert()
+  `;
+
+  await sql`
+    DROP TRIGGER IF EXISTS group_balance_cache_expense_shares_update ON expense_shares
+  `;
+
+  await sql`
+    CREATE TRIGGER group_balance_cache_expense_shares_update
+    AFTER UPDATE ON expense_shares
+    REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows
+    FOR EACH STATEMENT
+    EXECUTE FUNCTION group_balance_cache_expense_shares_update()
+  `;
+
+  await sql`
+    DROP TRIGGER IF EXISTS group_balance_cache_expense_shares_delete ON expense_shares
+  `;
+
+  await sql`
+    CREATE TRIGGER group_balance_cache_expense_shares_delete
+    AFTER DELETE ON expense_shares
+    REFERENCING OLD TABLE AS old_rows
+    FOR EACH STATEMENT
+    EXECUTE FUNCTION group_balance_cache_expense_shares_delete()
+  `;
+
+  await sql`
+    DROP TRIGGER IF EXISTS group_balance_cache_settlements_insert ON settlements
+  `;
+
+  await sql`
+    CREATE TRIGGER group_balance_cache_settlements_insert
+    AFTER INSERT ON settlements
+    REFERENCING NEW TABLE AS new_rows
+    FOR EACH STATEMENT
+    EXECUTE FUNCTION group_balance_cache_settlements_insert()
+  `;
+
+  await sql`
+    DROP TRIGGER IF EXISTS group_balance_cache_settlements_update ON settlements
+  `;
+
+  await sql`
+    CREATE TRIGGER group_balance_cache_settlements_update
+    AFTER UPDATE ON settlements
+    REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows
+    FOR EACH STATEMENT
+    EXECUTE FUNCTION group_balance_cache_settlements_update()
+  `;
+
+  await sql`
+    DROP TRIGGER IF EXISTS group_balance_cache_settlements_delete ON settlements
+  `;
+
+  await sql`
+    CREATE TRIGGER group_balance_cache_settlements_delete
+    AFTER DELETE ON settlements
+    REFERENCING OLD TABLE AS old_rows
+    FOR EACH STATEMENT
+    EXECUTE FUNCTION group_balance_cache_settlements_delete()
+  `;
+
+  await sql`
+    DROP TRIGGER IF EXISTS group_balance_cache_obligations_insert ON group_obligations
+  `;
+
+  await sql`
+    CREATE TRIGGER group_balance_cache_obligations_insert
+    AFTER INSERT ON group_obligations
+    REFERENCING NEW TABLE AS new_rows
+    FOR EACH STATEMENT
+    EXECUTE FUNCTION group_balance_cache_obligations_insert()
+  `;
+
+  await sql`
+    DROP TRIGGER IF EXISTS group_balance_cache_obligations_update ON group_obligations
+  `;
+
+  await sql`
+    CREATE TRIGGER group_balance_cache_obligations_update
+    AFTER UPDATE ON group_obligations
+    REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows
+    FOR EACH STATEMENT
+    EXECUTE FUNCTION group_balance_cache_obligations_update()
+  `;
+
+  await sql`
+    DROP TRIGGER IF EXISTS group_balance_cache_obligations_delete ON group_obligations
+  `;
+
+  await sql`
+    CREATE TRIGGER group_balance_cache_obligations_delete
+    AFTER DELETE ON group_obligations
+    REFERENCING OLD TABLE AS old_rows
+    FOR EACH STATEMENT
+    EXECUTE FUNCTION group_balance_cache_obligations_delete()
+  `;
+
+  await sql`
+    DROP TRIGGER IF EXISTS group_balance_cache_allocations_insert ON group_obligation_allocations
+  `;
+
+  await sql`
+    CREATE TRIGGER group_balance_cache_allocations_insert
+    AFTER INSERT ON group_obligation_allocations
+    REFERENCING NEW TABLE AS new_rows
+    FOR EACH STATEMENT
+    EXECUTE FUNCTION group_balance_cache_allocations_insert()
+  `;
+
+  await sql`
+    DROP TRIGGER IF EXISTS group_balance_cache_allocations_update ON group_obligation_allocations
+  `;
+
+  await sql`
+    CREATE TRIGGER group_balance_cache_allocations_update
+    AFTER UPDATE ON group_obligation_allocations
+    REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows
+    FOR EACH STATEMENT
+    EXECUTE FUNCTION group_balance_cache_allocations_update()
+  `;
+
+  await sql`
+    DROP TRIGGER IF EXISTS group_balance_cache_allocations_delete ON group_obligation_allocations
+  `;
+
+  await sql`
+    CREATE TRIGGER group_balance_cache_allocations_delete
+    AFTER DELETE ON group_obligation_allocations
+    REFERENCING OLD TABLE AS old_rows
+    FOR EACH STATEMENT
+    EXECUTE FUNCTION group_balance_cache_allocations_delete()
+  `;
+
+  await sql`
+    DROP TRIGGER IF EXISTS group_balance_cache_members_insert ON group_members
+  `;
+
+  await sql`
+    CREATE TRIGGER group_balance_cache_members_insert
+    AFTER INSERT ON group_members
+    REFERENCING NEW TABLE AS new_rows
+    FOR EACH STATEMENT
+    EXECUTE FUNCTION group_balance_cache_members_insert()
+  `;
+
+  await sql`
+    DROP TRIGGER IF EXISTS group_balance_cache_members_update ON group_members
+  `;
+
+  await sql`
+    CREATE TRIGGER group_balance_cache_members_update
+    AFTER UPDATE ON group_members
+    REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows
+    FOR EACH STATEMENT
+    EXECUTE FUNCTION group_balance_cache_members_update()
+  `;
+
+  await sql`
+    DROP TRIGGER IF EXISTS group_balance_cache_members_delete ON group_members
+  `;
+
+  await sql`
+    CREATE TRIGGER group_balance_cache_members_delete
+    AFTER DELETE ON group_members
+    REFERENCING OLD TABLE AS old_rows
+    FOR EACH STATEMENT
+    EXECUTE FUNCTION group_balance_cache_members_delete()
+  `;
+
+  await sql`
+    DROP TRIGGER IF EXISTS group_balance_cache_users_update ON users
+  `;
+
+  await sql`
+    CREATE TRIGGER group_balance_cache_users_update
+    AFTER UPDATE ON users
+    REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows
+    FOR EACH STATEMENT
+    EXECUTE FUNCTION group_balance_cache_users_update()
+  `;
+
+  await sql`
+    DROP TRIGGER IF EXISTS group_balance_cache_groups_update ON groups
+  `;
+
+  await sql`
+    CREATE TRIGGER group_balance_cache_groups_update
+    AFTER UPDATE ON groups
+    REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows
+    FOR EACH STATEMENT
+    EXECUTE FUNCTION group_balance_cache_groups_update()
+  `;
+
+  await sql`
+    INSERT INTO group_member_balance_cache (group_id, user_id, net_cents)
+    SELECT g.id, b.user_id, b.net_cents
+    FROM groups g
+    CROSS JOIN LATERAL group_balance_rows_compute(g.id) b
+    ON CONFLICT (group_id, user_id) DO UPDATE SET net_cents = EXCLUDED.net_cents
+  `;
+
+  await sql`
+    CREATE OR REPLACE FUNCTION group_balance_rows(target_group_id bigint)
+    RETURNS TABLE(user_id bigint, display_name text, net_cents bigint)
+    LANGUAGE sql
+    STABLE
+    AS $$
+      SELECT c.user_id, u.display_name, c.net_cents
+      FROM group_member_balance_cache c
+      JOIN users u ON u.id = c.user_id
+      WHERE c.group_id = target_group_id
+      ORDER BY u.display_name, c.user_id
+    $$
+  `;
+
+  await markMigration("20261208_group_balance_cache");
 
   await sql`CREATE OR REPLACE FUNCTION group_unit_totals(target_group_id bigint)
     RETURNS TABLE(unit_id bigint, unit_name text, user_id bigint, display_name text,

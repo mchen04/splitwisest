@@ -67,11 +67,14 @@ describe("hot query index migrations", () => {
       expect(await snapshot()).toEqual(before);
     }, 30000);
 
-    it("reads balance shares through the covering index", async () => {
+    it("reads balance shares through the covering index and cached balances through the primary key", async () => {
       const sql = localSql();
-      const rows = await sql`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT * FROM group_balance_rows(21)`;
-      const nodes = planNodes(rows[0]["QUERY PLAN"][0].Plan);
-      expect(nodes.some((node) => node["Node Type"] === "Index Only Scan" && node["Index Name"] === "expense_shares_cover_idx")).toBe(true);
+      const computeRows = await sql`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT * FROM group_balance_rows_compute(21)`;
+      const computeNodes = planNodes(computeRows[0]["QUERY PLAN"][0].Plan);
+      expect(computeNodes.some((node) => node["Node Type"] === "Index Only Scan" && node["Index Name"] === "expense_shares_cover_idx")).toBe(true);
+      const cacheRows = await sql`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT * FROM group_balance_rows(21)`;
+      const cacheNodes = planNodes(cacheRows[0]["QUERY PLAN"][0].Plan);
+      expect(cacheNodes.some((node) => node["Index Name"] === "group_member_balance_cache_pkey")).toBe(true);
     });
 
     it("indexes messages addressed to either participant", async () => {

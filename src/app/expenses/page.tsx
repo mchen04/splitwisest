@@ -63,14 +63,14 @@ export default function ExpensesPage() {
   const { data, error, reload } = useApiData<{ expenses: Expense[]; hasMore: boolean }>(`/api/expenses?${params}`, filters.q.trim() ? 250 : 0);
   const expenses = data?.expenses ?? null;
   const hasMore = data?.hasMore ?? false;
+  const filterCount = [filters.groupId, filters.categoryId, filters.friendId, filters.from, filters.to].filter(Boolean).length;
+  const filtersShown = showFilters || filterCount > 0;
   const { data: groupsData } = useApiData<{ groups: { id: number; name: string }[] }>("/api/groups", 0, { sync: false });
-  const { data: friendsData } = useApiData<{ friends: { id: number; displayName: string }[] }>("/api/friends", 0, { sync: false });
-  const { data: categoriesData } = useApiData<{ categories: { id: number; name: string }[] }>("/api/categories", 0, { sync: false });
+  const { data: friendsData } = useApiData<{ friends: { id: number; displayName: string }[] }>("/api/friends", 0, { sync: false, enabled: filtersShown });
+  const { data: categoriesData } = useApiData<{ categories: { id: number; name: string }[] }>("/api/categories", 0, { sync: false, enabled: filtersShown });
   const groups = groupsData?.groups ?? [];
   const friends = friendsData?.friends ?? [];
   const categories = categoriesData?.categories ?? [];
-  const filterCount = [filters.groupId, filters.categoryId, filters.friendId, filters.from, filters.to].filter(Boolean).length;
-  const filtersShown = showFilters || filterCount > 0;
   const compactEmpty = expenses !== null && expenses.length === 0 && !filtersActive;
   const hideFilters = !!error || (expenses !== null && expenses.length === 0 && !filtersActive);
 
