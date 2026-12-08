@@ -3,7 +3,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { sql } from "@/lib/db";
 import { badRequest, forbidden, handler, notFound } from "@/lib/api";
 import { AuthError, markSessionOwner, requireSessionToken, requireUser } from "@/lib/auth";
-import { parseGroupId, requireGroupMember } from "@/lib/groups";
+import { parseGroupId } from "@/lib/groups";
 import { createGroupObligation } from "@/lib/group-obligations";
 import { GroupObligationCreateBody } from "@/lib/group-obligation-schema";
 import { versionToken } from "@/lib/versions";
@@ -69,10 +69,45 @@ export const GET = privateHandler(async (req: NextRequest, { params }: Ctx) => {
 });
 
 export const POST = handler(async (req: NextRequest, { params }: Ctx) => {
-  const user = await requireUser();
-  const groupId = parseGroupId((await params).id);
-  const group = await requireGroupMember(groupId, user.id);
+  const token = await requireSessionToken();
+  const rawId = (await params).id;
+  const parsedGroupId = Number(rawId);
+  const groupId = Number.isInteger(parsedGroupId) ? parsedGroupId : -1;
+  const bodyPreview = (await req.clone().json().catch(() => null)) as { clientRequestId?: unknown } | null;
+  const clientRequestId = typeof bodyPreview?.clientRequestId === "string"
+    && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(bodyPreview.clientRequestId)
+    ? bodyPreview.clientRequestId
+    : null;
+  const viewer = sql`(SELECT s.user_id FROM sessions s JOIN users u ON u.id = s.user_id
+    WHERE s.token = ${token} AND s.expires_at > now() AND u.deleted_at IS NULL)`;
+  const [users, groups, priorRows, memberRows] = await sql.transaction((tx) => [
+    tx`SELECT u.id, u.username, u.display_name, u.invite_code
+      FROM (${viewer}) v JOIN users u ON u.id = v.user_id`,
+    tx`SELECT g.id, g.name, g.currency, g.invite_code, g.created_by, g.auto_reconcile_units,
+      EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = g.id AND gm.user_id = ${viewer}) AS is_member
+      FROM groups g WHERE g.id = ${groupId}`,
+    tx`SELECT r.obligation_id AS id, r.request_payload,
+      EXISTS (SELECT 1 FROM group_obligations go WHERE go.id = r.obligation_id AND go.group_id = ${groupId}) AS live
+      FROM group_obligation_create_requests r
+      WHERE r.group_id = ${groupId} AND r.created_by = ${viewer}
+        AND r.client_request_id = ${clientRequestId}::uuid`,
+    tx`SELECT user_id FROM group_members WHERE group_id = ${groupId}`,
+  ]);
+  const user = users[0];
+  if (!user) throw new AuthError();
+  await markSessionOwner(Number(user.id));
+  if (!Number.isInteger(parsedGroupId)) notFound();
+  const group = groups[0];
+  if (!group) notFound();
+  if (!group.is_member) forbidden("You are not a member of this group");
   const input = GroupObligationCreateBody.parse(await req.json());
-  const id = await createGroupObligation(groupId, group.currency, user, input);
+  const id = await createGroupObligation(
+    groupId,
+    group.currency as string,
+    { id: Number(user.id), displayName: String(user.display_name) },
+    input,
+    (priorRows[0] as Record<string, unknown> | undefined) ?? null,
+    new Set(memberRows.map((row) => Number(row.user_id))),
+  );
   return NextResponse.json({ id });
 });

@@ -1,4 +1,5 @@
 import { NextRequest } from "next/server";
+import type { NeonQueryFunctionInTransaction } from "@neondatabase/serverless";
 import { badRequest } from "./api";
 import { sql } from "./db";
 
@@ -36,10 +37,25 @@ export async function assertAuthRateLimit(
   accountKey: string,
   viewer?: ReturnType<typeof sql>,
 ) {
+  const [ipRows, accountRows] = await sql.transaction((tx) =>
+    authRateLimitStatements(tx, req, action, accountKey, viewer)
+  );
+  assertAuthRateLimitAttempts(ipRows, accountRows);
+}
+
+export function authRateLimitStatements(
+  tx: NeonQueryFunctionInTransaction<false, false>,
+  req: NextRequest,
+  action: string,
+  accountKey: string | ReturnType<typeof sql>,
+  viewer?: ReturnType<typeof sql>,
+) {
   const ipKey = clientIp(req);
-  const normalizedAccount = accountKey.trim().toLowerCase() || "unknown";
-  const guard = viewer === undefined ? sql`TRUE` : sql`${viewer} IS NOT NULL`;
-  const [ipRows, accountRows] = await sql.transaction((tx) => [
+  const normalizedAccount = typeof accountKey === "string"
+    ? accountKey.trim().toLowerCase() || "unknown"
+    : accountKey;
+  const guard = viewer === undefined ? tx`TRUE` : tx`${viewer} IS NOT NULL`;
+  return [
     tx`
       INSERT INTO auth_rate_limits (scope, key, window_start, attempts)
       SELECT ${`${action}:ip`}::text, ${ipKey}::text, now(), 1
@@ -68,7 +84,13 @@ export async function assertAuthRateLimit(
           ELSE auth_rate_limits.attempts + 1
         END
       RETURNING attempts`,
-  ]);
+  ];
+}
+
+export function assertAuthRateLimitAttempts(
+  ipRows: Record<string, unknown>[],
+  accountRows: Record<string, unknown>[],
+) {
   if (Number(ipRows[0]?.attempts ?? 0) > IP_LIMIT || Number(accountRows[0]?.attempts ?? 0) > ACCOUNT_LIMIT) {
     badRequest("Too many attempts. Try again later.");
   }

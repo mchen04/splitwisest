@@ -1,10 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import { sql } from "@/lib/db";
 import { handler, notFound, forbidden } from "@/lib/api";
-import { requireUser } from "@/lib/auth";
+import { AuthError, requireSessionToken, requireUser } from "@/lib/auth";
 import { readSession } from "@/app/api/_lib/read-session";
 import { attachmentContentDisposition } from "@/lib/attachments";
-import { deleteExpenseAttachment } from "@/lib/attachment-writes";
+import { deleteExpenseAttachmentForViewer } from "@/lib/attachment-writes";
 
 type Ctx = { params: Promise<{ id: string }> };
 
@@ -30,7 +30,6 @@ async function loadWithAccess(rawId: string) {
 
 export const GET = handler(async (_req: NextRequest, { params }: Ctx) => {
   const a = await loadWithAccess((await params).id);
-  // neon returns bytea as \x-prefixed hex string
   const raw = a.data as unknown;
   const buf =
     typeof raw === "string"
@@ -41,18 +40,17 @@ export const GET = handler(async (_req: NextRequest, { params }: Ctx) => {
       "Content-Type": a.mime,
       "Content-Disposition": attachmentContentDisposition(a.filename),
       "Cache-Control": "private, max-age=3600",
-      // Receipts are served inline for in-app preview; stop the browser from
-      // MIME-sniffing a mislabeled upload into executable HTML (stored-XSS guard).
       "X-Content-Type-Options": "nosniff",
     },
   });
 });
 
 export const DELETE = handler(async (_req: NextRequest, { params }: Ctx) => {
-  const user = await requireUser();
+  const token = await requireSessionToken();
   const id = Number((await params).id);
+  const result = await deleteExpenseAttachmentForViewer(token, Number.isInteger(id) ? id : -1);
+  if (result === "unauthenticated") throw new AuthError();
   if (!Number.isInteger(id)) notFound();
-  const result = await deleteExpenseAttachment(id, user.id);
   if (result === "not-found") notFound("Attachment not found");
   if (result === "forbidden") forbidden();
   return NextResponse.json({ ok: true });
