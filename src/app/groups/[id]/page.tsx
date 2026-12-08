@@ -10,7 +10,7 @@ import {
   SlidersHorizontal, MoreHorizontal, CalendarPlus, CircleStop, Sparkles,
 } from "lucide-react";
 import {
-  api, ApiClientError, fmtMoney, fmtDate, fmtTime, useMe, useFilters, useApiData, useSync,
+  api, apiCached, ApiClientError, fmtMoney, fmtDate, fmtTime, useMe, useFilters, useApiData, useSync,
   forgetExpenseDetails, refreshExpenseDetails,
 } from "@/lib/client";
 import { AppShell, useOffline } from "@/components/shell";
@@ -948,7 +948,15 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
             )}
             <div className="flex shrink-0 flex-wrap items-center gap-2">
               {detail?.group.aiExpenseChatEnabled && (
-                <Link prefetch={false} href={`/chat?ai=${groupId}`}>
+                <Link
+                  prefetch={false}
+                  href={`/chat?ai=${groupId}`}
+                  onClick={(e) => {
+                    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+                    void apiCached(`/api/groups/${groupId}/ai-chat`).catch(() => {});
+                    void apiCached("/api/conversations").catch(() => {});
+                  }}
+                >
                   <Button className="shrink-0" variant="secondary">
                     <Sparkles className="h-4 w-4 text-accent" aria-hidden /> AI Assistant
                   </Button>

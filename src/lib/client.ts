@@ -585,6 +585,10 @@ export function useApiData<T>(
   }, [path, enabled]);
   useEffect(() => {
     if (!enabled) return;
+    if (debounceMs <= 0) {
+      reload();
+      return;
+    }
     const t = setTimeout(reload, debounceMs);
     return () => clearTimeout(t);
   }, [reload, debounceMs, enabled]);
