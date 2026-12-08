@@ -1444,25 +1444,28 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
       </Modal>
 
       {/* Modals */}
+      {expenseOpen && (
+        <ExpenseForm
+          groupId={groupId}
+          groupName={detail?.group.name ?? ""}
+          groupCurrency={detail?.group.currency ?? ""}
+          members={detail?.members ?? []}
+          meId={me?.id ?? 0}
+          existing={editing}
+          open={expenseOpen}
+          onClose={() => setExpenseOpenGroup(null)}
+          onSaved={editing ? refreshAll : refreshBalancePreview}
+          onCategoryAdded={reloadCategories}
+          units={detail?.units ?? []}
+          onUnitAdded={loadDetail}
+          returnFocusId="add-expense-trigger"
+          dataLoading={!detail || !me}
+          dataError={!detail ? loadError : null}
+          onRetryData={loadDetail}
+        />
+      )}
       {detail && me && (
         <>
-          {expenseOpen && (
-            <ExpenseForm
-              groupId={groupId}
-              groupName={detail.group.name}
-              groupCurrency={detail.group.currency}
-              members={detail.members}
-              meId={me.id}
-              existing={editing}
-              open={expenseOpen}
-              onClose={() => setExpenseOpenGroup(null)}
-              onSaved={editing ? refreshAll : refreshBalancePreview}
-              onCategoryAdded={reloadCategories}
-              units={detail.units}
-              onUnitAdded={loadDetail}
-              returnFocusId="add-expense-trigger"
-            />
-          )}
           {groupBalanceOpen && (
             <GroupBalanceForm
               groupId={groupId} groupName={detail.group.name} currency={detail.group.currency}
