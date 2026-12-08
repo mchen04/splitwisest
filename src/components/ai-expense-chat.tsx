@@ -2942,7 +2942,7 @@ function Header({ groupName, onBack }: { groupName: string; onBack?: () => void 
         <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-accent-soft text-accent-dark">
           <Sparkles className="h-4 w-4" />
         </span>
-        <p className="min-w-0 flex-1 truncate text-row font-semibold">AI Chat · {groupName}</p>
+        <p className="min-w-0 flex-1 truncate text-row font-semibold">{groupName ? `AI Chat · ${groupName}` : "AI Chat"}</p>
       </div>
       <p className="mt-0.5 text-meta text-ink-faint">Private to you · reads your records · only drafts expenses you confirm</p>
     </div>

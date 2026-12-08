@@ -73,17 +73,21 @@ function ChatPageInner() {
   const [refreshKey, setRefreshKey] = useState(0);
   const [newOpen, setNewOpen] = useState(false);
   const [newQuery, setNewQuery] = useState("");
+  const [pendingSelection, setPendingSelection] = useState<{ key: string; from: string } | null>(null);
 
+  const paramString = params.toString();
   const groupId = Number(params.get("g"));
   const dmId = Number(params.get("dm"));
   const rawAiId = Number(params.get("ai"));
   const aiId = Number.isInteger(rawAiId) && rawAiId > 0 ? rawAiId : null;
   const chatMessageId = parseChatQuery(new URLSearchParams(params.toString())).messageId;
   const aiChat = aiId === null ? null : aiChats?.find((chat) => chat.groupId === aiId) ?? null;
-  const selectedKey =
+  const urlKey =
     aiId !== null ? `ai:${aiId}` :
     Number.isInteger(groupId) && groupId > 0 ? `group:${groupId}` :
     Number.isInteger(dmId) && dmId > 0 ? `dm:${dmId}` : null;
+  const selectedKey =
+    (pendingSelection && pendingSelection.from === paramString ? pendingSelection.key : null) ?? urlKey;
 
   function load() {
     reload();
@@ -104,6 +108,10 @@ function ChatPageInner() {
     // eslint-disable-next-line react-hooks/set-state-in-effect
     setPins(loadPins());
   }, []);
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setPendingSelection(null);
+  }, [paramString]);
   useSync((c, prev) => {
     if (c.messageCursor === prev.messageCursor) return;
     setLocallyRead([]);
@@ -162,11 +170,14 @@ function ChatPageInner() {
 
   function openNewChat(href: string) {
     closeNew();
+    setPendingSelection(null);
     router.push(href, { scroll: false });
   }
 
   function open(c: Conversation) {
-    markLocallyRead(convKey(c));
+    const key = convKey(c);
+    markLocallyRead(key);
+    if (key !== urlKey) setPendingSelection({ key, from: paramString });
     // push (not replace) so hardware/browser back returns to the chat list
     router.push(c.kind === "group" ? `/chat?g=${c.id}` : `/chat?dm=${c.id}`, { scroll: false });
   }
@@ -193,7 +204,10 @@ function ChatPageInner() {
               return (
                 <li key={chat.groupId}>
                   <button
-                    onClick={() => router.push(`/chat?ai=${chat.groupId}`, { scroll: false })}
+                    onClick={() => {
+                      setPendingSelection(null);
+                      router.push(`/chat?ai=${chat.groupId}`, { scroll: false });
+                    }}
                     aria-current={active ? "true" : undefined}
                     className={`flex w-full items-start gap-3 px-3 py-3 text-left transition-colors ${
                       active ? "bg-accent-soft" : "hover:bg-subtle"
@@ -422,17 +436,13 @@ function ChatPageInner() {
   const detailPane = (
     <div className={`min-h-0 flex-1 flex-col ${selectedKey ? "flex" : "hidden lg:flex"}`}>
       {aiId !== null ? (
-        aiChat ? (
+        aiChat || aiChats === null ? (
           <AiExpenseChatPane
             key={`ai:${aiId}`}
             groupId={aiId}
-            groupName={aiChat.groupName}
+            groupName={aiChat?.groupName ?? ""}
             onBack={() => router.replace("/chat", { scroll: false })}
           />
-        ) : aiChats === null ? (
-          <div className="flex flex-1 items-center justify-center">
-            <div className="skeleton h-10 w-48" />
-          </div>
         ) : (
           <div className="flex min-h-0 flex-1 flex-col">
             <AiAssistantHeader />
@@ -511,7 +521,10 @@ function ChatPageInner() {
   return (
     <AppShell
       title="Chat"
-      mobileBack={selectedKey ? { label: "Back to all chats", onClick: () => router.replace("/chat", { scroll: false }) } : undefined}
+      mobileBack={selectedKey ? { label: "Back to all chats", onClick: () => {
+        setPendingSelection(null);
+        router.replace("/chat", { scroll: false });
+      } } : undefined}
     >
       <Card className="mb-4 flex min-h-0 flex-1 flex-col overflow-hidden md:mb-0 lg:flex-row">
         {listPane}
