@@ -693,7 +693,8 @@ export async function updateExpenseByIdWithActivity(
   invalid?: unknown,
 ) {
   const parsed = Number(rawExpenseId);
-  const expenseId = Number.isInteger(parsed) ? parsed : -1;
+  const validId = Number.isInteger(parsed);
+  const expenseId = validId ? parsed : -1;
   const viewer = sql`(SELECT s.user_id FROM sessions s JOIN users u ON u.id = s.user_id
     WHERE s.token = ${token} AND s.expires_at > now() AND u.deleted_at IS NULL)`;
   const [users, , rows] = await sql.transaction((tx) => [
@@ -715,6 +716,7 @@ export async function updateExpenseByIdWithActivity(
   const user = users[0];
   if (!user) throw new AuthError();
   await markSessionOwner(Number(user.id));
+  if (!validId) notFound();
   if (!input) {
     if (invalid) throw invalid;
     badRequest("Invalid expense");

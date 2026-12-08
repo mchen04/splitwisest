@@ -436,3 +436,28 @@ describe("folded expense delete", () => {
     expect(transaction).toHaveBeenCalledTimes(2);
   });
 });
+
+describe("folded expense edit authentication", () => {
+  beforeEach(() => {
+    transaction.mockClear();
+    jar.clear();
+    jar.set("sw_session", "a".repeat(64));
+    results.length = 0;
+  });
+
+  it("keeps 404 for a non-integer expense id before parsing the body", async () => {
+    results.push([[viewer]]);
+    const response = await expenseDetail.PATCH(patch("/api/expenses/not-a-number", {}),
+      { params: Promise.resolve({ id: "not-a-number" }) });
+    expect(response.status).toBe(404);
+    expect(transaction).toHaveBeenCalledOnce();
+  });
+
+  it("keeps 400 for an invalid body after session auth", async () => {
+    results.push([[viewer]]);
+    const response = await expenseDetail.PATCH(patch("/api/expenses/5", {}),
+      { params: Promise.resolve({ id: "5" }) });
+    expect(response.status).toBe(400);
+    expect(transaction).toHaveBeenCalledOnce();
+  });
+});
