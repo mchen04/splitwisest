@@ -736,16 +736,64 @@ export function nonMoneyText(
   return { text: lines.join("\n").replace(/\n{3,}/g, "\n\n").trim(), removed };
 }
 
+const RECEIPT_LEDGER_CLAIM =
+  /\b(?:you owe|owes you|owe you|balance\s+(?:is|was|of)|saved\s+(?:expense|expenses|record|records)|recorded in the ledger|ledger\s+(?:balance|total|record|records)|total spend)\b/i;
+
+export const UNSEEN_LEDGER_NOTE = "The amount was not shown because it was not read from the ledger.";
+
+export function printedReceiptText(
+  text: string,
+  dropMarkerLines = false
+): { text: string; removedLedgerClaim: boolean } {
+  const marker = new RegExp(FACT_MARKER.source, "i");
+  let removedLedgerClaim = false;
+  const lines: string[] = [];
+  for (const rawLine of text.split("\n")) {
+    if (!rawLine.trim()) continue;
+    if (dropMarkerLines && marker.test(rawLine)) continue;
+    const line = stripMarkerTokens(rawLine);
+    const { prefix, segments } = splitTextSegments(line);
+    const kept = segments
+      .map((segment) => segment.trim())
+      .filter((segment) => {
+        if (!segment) return false;
+        if (extractMoneyMentions(segment).length > 0 && RECEIPT_LEDGER_CLAIM.test(segment)) {
+          removedLedgerClaim = true;
+          return false;
+        }
+        return true;
+      });
+    if (kept.length > 0) lines.push(`${prefix}${kept.join(" ")}`.trim());
+  }
+  return { text: lines.join("\n").replace(/\n{3,}/g, "\n\n").trim(), removedLedgerClaim };
+}
+
+export function subjectAnswerFacts(subjects: EvidenceSubject[], viewerId?: number): StoredAnswerFact[] {
+  const unique = dedupeSubjects(subjects);
+  const duplicates = duplicateRecordKeys(unique);
+  return unique.map((subject) => ({
+    subjectId: subject.id,
+    text: fallbackFactText(
+      subject,
+      viewerId,
+      subject.kind === "record" && duplicates.has(recordDuplicateKey(subject))
+    ),
+  }));
+}
+
 export function composeFactAnswer(
   modelText: string,
   subjects: EvidenceSubject[],
   userMessage = "",
   typedAmounts: { amountCents: number; currency: string }[] = [],
   viewerId?: number,
-  preserveUnreadText = false
+  receiptRead = false
 ): { body: string; removedMoney: boolean; explanation: string } {
-  if (preserveUnreadText && subjects.length === 0) {
-    const body = stripMarkerTokens(modelText).trim();
+  if (receiptRead && subjects.length === 0) {
+    const receipt = printedReceiptText(modelText);
+    const body = receipt.removedLedgerClaim
+      ? [receipt.text, UNSEEN_LEDGER_NOTE].filter(Boolean).join("\n\n")
+      : receipt.text;
     return { body, removedMoney: false, explanation: body };
   }
   if (subjects.length === 0 && modelText.includes("?")) {
@@ -770,6 +818,14 @@ export function composeFactAnswer(
     const facts = unique.map((subject) =>
       fallbackFactText(subject, viewerId, subject.kind === "record" && duplicates.has(recordDuplicateKey(subject)))
     );
+    if (receiptRead) {
+      const receipt = printedReceiptText(modelText, true);
+      return {
+        body: [facts.join("\n"), receipt.text].filter(Boolean).join("\n\n"),
+        removedMoney: false,
+        explanation: receipt.text,
+      };
+    }
     if (facts.length === 0) {
       const safe = nonMoneyText(stripMarkerTokens(modelText), typedAmounts);
       return { body: safe.text, removedMoney: safe.removed, explanation: "" };
@@ -783,14 +839,23 @@ export function composeFactAnswer(
   if (subjects.length > 0) {
     const unique = dedupeSubjects(subjects);
     const duplicates = duplicateRecordKeys(unique);
+    const facts = unique.map((subject) =>
+      fallbackFactText(
+        subject,
+        viewerId,
+        subject.kind === "record" && duplicates.has(recordDuplicateKey(subject))
+      )
+    );
+    if (receiptRead) {
+      const receipt = printedReceiptText(modelText, true);
+      return {
+        body: [facts.join("\n"), receipt.text].filter(Boolean).join("\n\n"),
+        removedMoney: false,
+        explanation: receipt.text,
+      };
+    }
     return {
-      body: unique.map((subject) =>
-        fallbackFactText(
-          subject,
-          viewerId,
-          subject.kind === "record" && duplicates.has(recordDuplicateKey(subject))
-        )
-      ).join("\n"),
+      body: facts.join("\n"),
       removedMoney: true,
       explanation: "",
     };

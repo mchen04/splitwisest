@@ -242,6 +242,44 @@ describe("ledger subject access", () => {
     expect(composed.body).not.toContain("The amount was not shown because it was not read from the ledger.");
     expect(composed.removedMoney).toBe(false);
   });
+
+  it("strips an unverified ledger claim from a printed receipt reply", () => {
+    const composed = composeFactAnswer(
+      "Harbor Lights Diner\n- Tacos $12.00\n- Coffee $3.50\nTotal $16.74\nYou owe Bob $50.00.",
+      [],
+      "Read this receipt",
+      [],
+      1,
+      true
+    );
+    expect(composed.body).toContain("Tacos $12.00");
+    expect(composed.body).toContain("Coffee $3.50");
+    expect(composed.body).toContain("Total $16.74");
+    expect(composed.body).not.toContain("You owe Bob $50.00");
+    expect(composed.body).toContain("The amount was not shown because it was not read from the ledger.");
+  });
+
+  it("keeps printed receipt lines beside verified ledger facts and blocks ledger claims", () => {
+    const lunch = recordSubject({
+      recordKind: "expense", recordId: 9, title: "Lunch", date: "2026-12-03",
+      group: { id: 7, name: "Eaters" }, currency: "USD", amountCents: 3500,
+      payer: { id: 2, name: "Bob" }, shares: [], href: "/groups/7?expense=9", receiptHref: null,
+    });
+    const composed = composeFactAnswer(
+      "Receipt:\n- Tacos $12.00\nTotal $16.74\nYou owe Bob $50.00.",
+      [lunch],
+      "Read this receipt and what do I owe Bob?",
+      [],
+      1,
+      true
+    );
+    expect(composed.body).toContain("Lunch, $35.00, paid by Bob");
+    expect(composed.body).toContain("Tacos $12.00");
+    expect(composed.body).toContain("Total $16.74");
+    expect(composed.body).not.toContain("You owe Bob $50.00");
+    expect(composed.explanation).toContain("Tacos $12.00");
+    expect(composed.explanation).not.toContain("Lunch, $35.00");
+  });
 });
 
 describe("figures tied to structured subjects", () => {
