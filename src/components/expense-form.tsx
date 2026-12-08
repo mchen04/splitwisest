@@ -43,6 +43,26 @@ export interface Member {
   displayName: string;
 }
 
+export function canPersistExpenseDraft(meId: number, dataLoading: boolean): boolean {
+  return meId !== 0 && !dataLoading;
+}
+
+export function loadedExpenseFields(
+  fields: ExpenseFields,
+  groupCurrency: string,
+  meId: number,
+  members: Member[],
+): ExpenseFields {
+  return {
+    ...fields,
+    currency: groupCurrency,
+    payerId: meId,
+    selected: members.map((member) => member.id),
+    values: {},
+    items: [],
+  };
+}
+
 interface Category {
   id: number;
   name: string;
@@ -177,6 +197,9 @@ export function ExpenseForm({
   units = [],
   onUnitAdded,
   returnFocusId,
+  dataLoading = false,
+  dataError = null,
+  onRetryData,
 }: {
   groupId: number;
   groupName: string;
@@ -202,10 +225,13 @@ export function ExpenseForm({
   units?: { id: number; name: string }[];
   onUnitAdded?: () => void;
   returnFocusId?: string;
+  dataLoading?: boolean;
+  dataError?: string | null;
+  onRetryData?: () => void;
 }) {
   const [title, setTitle] = useState("");
   const [amount, setAmount] = useState("");
-  const [currency, setCurrency] = useState("USD");
+  const [currency, setCurrency] = useState(() => dataLoading ? "" : "USD");
   const [unitId, setUnitId] = useState<number | null>(null);
   const [localUnits, setLocalUnits] = useState<{ id: number; name: string }[]>([]);
   const [addingUnit, setAddingUnit] = useState(false);
@@ -249,6 +275,7 @@ export function ExpenseForm({
   const [baseline, setBaseline] = useState<{ cycle: number; json: string } | null>(null);
   const cycle = useRef(0);
   const shownGroup = useRef(groupId);
+  const wasDataLoading = useRef(dataLoading);
   const groupChips = useRef<HTMLDivElement>(null);
   const filePreviews = useMemo(
     () => files.map((file) => file.type.startsWith("image/") ? URL.createObjectURL(file) : null),
@@ -286,14 +313,20 @@ export function ExpenseForm({
     setTipRate(f.tipRate);
   }
 
-  const fieldsJson = JSON.stringify({
+  const currentFields: ExpenseFields = {
     title, amount, currency, unitId, date, payerId, categoryId, notes, showDetails, method,
     selected: [...selected], values, items, taxEnabled, taxRate, tipEnabled, tipRate,
-  } satisfies ExpenseFields);
+  };
+  const fieldsJson = JSON.stringify(currentFields);
+  const fieldsRef = useRef(currentFields);
+  useEffect(() => {
+    fieldsRef.current = currentFields;
+  });
   const editId = existing?.id ?? null;
   const editVersion = existing?.updatedAt ?? null;
 
   function ownsStoredDraft() {
+    if (!canPersistExpenseDraft(meId, dataLoading)) return false;
     const stored = readExpenseDraft(meId);
     return Boolean(stored && (editId !== null
       ? stored.mode === "edit" && stored.expenseId === editId
@@ -306,7 +339,7 @@ export function ExpenseForm({
   }
 
   function discardDraft() {
-    if (!baseline) return;
+    if (!baseline || !canPersistExpenseDraft(meId, dataLoading)) return;
     applyFields(JSON.parse(baseline.json));
     setRestored(false);
     clearDraft(meId, EXPENSE_DRAFT_KEY);
@@ -361,7 +394,7 @@ export function ExpenseForm({
       fields = {
         title: "",
         amount: "",
-        currency: groupCurrency,
+        currency: dataLoading ? "" : groupCurrency,
         unitId: null,
         date: todayStr(),
         payerId: meId,
@@ -378,7 +411,7 @@ export function ExpenseForm({
         tipRate: "20",
       };
     }
-    const draft = readExpenseDraft(meId);
+    const draft = canPersistExpenseDraft(meId, dataLoading) ? readExpenseDraft(meId) : null;
     const restore = draft && (existing
       ? draft.mode === "edit" && draft.expenseId === existing.id && draft.updatedAt === existing.updatedAt
       : draft.mode === "new" && draft.groupId === groupId) ? draft.fields : null;
@@ -392,7 +425,37 @@ export function ExpenseForm({
   }, [open, existing?.id]);
 
   useEffect(() => {
-    if (!open || !baseline || baseline.cycle !== cycle.current) return;
+    const wasLoading = wasDataLoading.current;
+    wasDataLoading.current = dataLoading;
+    if (!open || !wasLoading || dataLoading || existing) return;
+    applyFields(loadedExpenseFields(fieldsRef.current, groupCurrency, meId, members));
+    cycle.current++;
+    setBaseline({
+      cycle: cycle.current,
+      json: JSON.stringify({
+        title: "",
+        amount: "",
+        currency: groupCurrency,
+        unitId: null,
+        date: todayStr(),
+        payerId: meId,
+        categoryId: "",
+        notes: "",
+        showDetails: false,
+        method: "equal",
+        selected: members.map((member) => member.id),
+        values: {},
+        items: [],
+        taxEnabled: false,
+        taxRate: CALIFORNIA_TAX_RATE,
+        tipEnabled: false,
+        tipRate: "20",
+      } satisfies ExpenseFields),
+    });
+  }, [open, dataLoading, existing, groupCurrency, meId, members]);
+
+  useEffect(() => {
+    if (!open || !baseline || baseline.cycle !== cycle.current || !canPersistExpenseDraft(meId, dataLoading)) return;
     const stored = readExpenseDraft(meId);
     const owned = Boolean(stored && (editId !== null
       ? stored.mode === "edit" && stored.expenseId === editId
@@ -405,7 +468,7 @@ export function ExpenseForm({
       ? { mode: "edit", groupId, expenseId: editId, updatedAt: editVersion ?? undefined }
       : { mode: "new", groupId };
     writeDraft(meId, EXPENSE_DRAFT_KEY, { ...context, fields: JSON.parse(fieldsJson) } satisfies ExpenseDraft);
-  }, [open, baseline, fieldsJson, groupId, editId, editVersion, meId]);
+  }, [open, baseline, fieldsJson, groupId, editId, editVersion, meId, dataLoading]);
 
   useEffect(() => {
     if (shownGroup.current === groupId) return;
@@ -729,6 +792,7 @@ export function ExpenseForm({
   async function submit(e: React.FormEvent) {
     e.preventDefault();
     setError(null);
+    if (dataLoading || dataError || meId === 0) return;
     if (!title.trim()) {
       setError("Enter a description");
       document.getElementById("expense-title")?.focus();
@@ -886,7 +950,7 @@ export function ExpenseForm({
             <span className="h-2 w-2 shrink-0 rounded-full bg-[var(--group-color)]" aria-hidden />
             <span className="sr-only">Group: </span>
             <span className="min-w-0 truncate text-body font-semibold">
-              {groupName}{unitId === null ? ` · ${groupCurrency}` : ""}
+              {dataLoading ? "Loading…" : `${groupName}${unitId === null ? ` · ${groupCurrency}` : ""}`}
             </span>
           </p>
         )}
@@ -898,6 +962,7 @@ export function ExpenseForm({
               role="radio"
               aria-checked={unitId === null}
               tabIndex={radioTabIndex(unitId === null, 0, true)}
+              disabled={dataLoading}
               onClick={() => setUnitId(null)}
               className={`min-h-[var(--control-h-sm)] rounded-full border px-2.5 py-1 text-body font-medium transition-colors ${
                 unitId === null ? "border-accent bg-accent-soft text-accent-dark" : "border-line text-ink-soft hover:border-line-strong hover:text-ink"
@@ -910,6 +975,7 @@ export function ExpenseForm({
               role="radio"
               aria-checked={unitId !== null}
               tabIndex={radioTabIndex(unitId !== null, 1, true)}
+              disabled={dataLoading}
               onClick={() => {
                 if (unitId !== null) return;
                 if (allUnits.length > 0) setUnitId(allUnits[0].id);
@@ -1003,7 +1069,8 @@ export function ExpenseForm({
           </div>
           {!selectedUnit && <div className="w-24 max-w-full">
             <Field label="Currency">
-              <Select aria-label="Currency" value={currency} onChange={(e) => setCurrency(e.target.value)} className="!min-h-14">
+              <Select aria-label="Currency" value={dataLoading ? "" : currency} onChange={(e) => setCurrency(e.target.value)} disabled={dataLoading} className="!min-h-14">
+                {dataLoading && <option value="">Loading…</option>}
                 {CURRENCIES.map((c) => (
                   <option key={c}>{c}</option>
                 ))}
@@ -1018,8 +1085,10 @@ export function ExpenseForm({
 
         <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,11rem),1fr))] gap-x-3 gap-y-2">
           <Field label="Paid by">
-            <Select aria-label="Paid by" value={payerId} onChange={(e) => setPayerId(Number(e.target.value))} disabled={groupSwitching}>
-              {members.map((m) => (
+            <Select aria-label="Paid by" value={dataLoading ? "" : payerId} onChange={(e) => setPayerId(Number(e.target.value))} disabled={dataLoading || groupSwitching}>
+              {dataLoading ? (
+                <option value="">Loading…</option>
+              ) : members.map((m) => (
                 <option key={m.id} value={m.id}>{m.id === meId ? `${m.displayName} (you)` : m.displayName}</option>
               ))}
             </Select>
@@ -1094,7 +1163,7 @@ export function ExpenseForm({
           )}
         </div>
 
-        <fieldset className={`${sectionCls} ${groupSwitching ? "opacity-50" : ""}`} disabled={groupSwitching} aria-busy={groupSwitching}>
+        <fieldset className={`${sectionCls} ${dataLoading || groupSwitching ? "opacity-50" : ""}`} disabled={dataLoading || groupSwitching} aria-busy={dataLoading || groupSwitching}>
           <legend className="sr-only">Split</legend>
           <div className="flex flex-wrap gap-1.5 sm:flex-nowrap sm:gap-1" role="radiogroup" aria-label="Split method" onKeyDown={radioGroupKeyDown}>
             {(Object.keys(METHOD_LABELS) as Method[]).map((m, index) => (
@@ -1120,7 +1189,9 @@ export function ExpenseForm({
             ))}
           </div>
 
-          {method !== "itemized" ? (
+          {dataLoading && <p role="status" className="text-body text-ink-faint">Loading group members…</p>}
+
+          {!dataLoading && (method !== "itemized" ? (
             method === "percentage" || method === "shares" ? (
               <WeightedSplit
                 members={members}
@@ -1170,9 +1241,9 @@ export function ExpenseForm({
               onTipEnabled={setTipEnabled}
               onTipRate={setTipRate}
             />
-          )}
+          ))}
 
-          {splitStatus && !pinnedSplitMethod && method !== "itemized" && (
+          {!dataLoading && splitStatus && !pinnedSplitMethod && method !== "itemized" && (
             <p
               className={`flex items-center gap-1.5 rounded-lg px-3 py-2 text-body ${splitStatus.ok ? "bg-owed-soft text-owed" : "bg-owe-soft text-owe"}`}
               role="status"
@@ -1274,7 +1345,14 @@ export function ExpenseForm({
         {/* Sticky so Cancel/Submit stay reachable while the long form scrolls
             (on short screens they used to scroll out of the viewport). */}
         <div className="sticky -bottom-4 -mx-4 -mb-4 flex flex-wrap justify-end gap-2 rounded-b-2xl border-t border-line bg-card px-4 py-2.5">
-          {footerStatus && (
+          {dataError ? (
+            <div className="w-full">
+              <ActionError title="Could not load this group." message={dataError} onRetry={() => onRetryData?.()} />
+            </div>
+          ) : dataLoading ? (
+            <p role="status" className="w-full text-body font-medium text-ink-soft">Loading group details…</p>
+          ) : null}
+          {!dataLoading && !dataError && footerStatus && (
             <div
               role="status"
               className={`w-full min-w-0 rounded-lg px-2.5 py-1.5 text-body ${footerStatus.ok ? (splitSummary?.startsWith("You owe ") ? "border border-line bg-subtle" : "bg-owed-soft") : "bg-owe-soft"}`}
@@ -1305,16 +1383,16 @@ export function ExpenseForm({
               )}
             </div>
           )}
-          {showDescriptionHint && (
+          {!dataLoading && !dataError && showDescriptionHint && (
             <p role="status" className="w-full text-body font-medium text-ink-soft">Enter a description</p>
           )}
-          {!footerStatus && !showDescriptionHint && effectiveAmountCents <= 0 && (
+          {!dataLoading && !dataError && !footerStatus && !showDescriptionHint && effectiveAmountCents <= 0 && (
             <p role="status" className="w-full text-body font-medium text-ink-soft">Enter an amount to continue</p>
           )}
           <Button type="button" variant="secondary" onClick={closeForm}>
             Cancel
           </Button>
-          <Button type="submit" busy={busy} disabled={groupSwitching || effectiveAmountCents <= 0 || (splitStatus ? !splitStatus.ok : false)}
+          <Button type="submit" busy={busy} disabled={dataLoading || Boolean(dataError) || groupSwitching || effectiveAmountCents <= 0 || (splitStatus ? !splitStatus.ok : false)}
             className="min-w-0 flex-1 sm:flex-none">
             {busy ? "Saving…" : existing ? "Save changes" : "Add expense"}
           </Button>
