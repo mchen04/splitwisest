@@ -115,6 +115,7 @@ export interface AiLedgerCheck {
   coverageNote?: string;
   answer?: ComposedAnswerRecord;
   draftAmount?: { amountCents: number; currency: string };
+  receiptRead?: boolean;
   unchecked?: boolean;
   unverified?: string[];
   unverifiedReasons?: Record<string, "draft" | "ambiguous" | "commentary">;
@@ -390,6 +391,7 @@ function storedCheck(value: unknown): AiLedgerCheck | null {
       ...(breakdown.coverageNote !== undefined ? { coverageNote: breakdown.coverageNote } : {}),
       ...(breakdown.answer !== undefined ? { answer: breakdown.answer } : {}),
       ...(breakdown.draftAmount !== undefined ? { draftAmount: breakdown.draftAmount } : {}),
+      ...(breakdown.receiptRead === true ? { receiptRead: true } : {}),
     };
   }
   if (raw.status !== "checked" && raw.status !== "partial" && raw.status !== "mismatch" && raw.status !== "none") return null;
@@ -1030,7 +1032,14 @@ export async function mapConversationMessages(
         : body.slice(0, 4_000);
     } else if (message.check?.explanation !== undefined) {
       const typedAmounts = message.check.draftAmount ? [message.check.draftAmount] : [];
-      const composed = composeFactAnswer(message.check.explanation ?? "", message.check.subjects ?? [], "", typedAmounts, viewerId).body;
+      const composed = composeFactAnswer(
+        message.check.explanation ?? "",
+        message.check.subjects ?? [],
+        "",
+        typedAmounts,
+        viewerId,
+        message.check.receiptRead === true
+      ).body;
       const coverage = message.check.coverageNote ?? "";
       message.body = coverage
         ? `${composed.slice(0, Math.max(0, 4_000 - coverage.length))}${coverage}`

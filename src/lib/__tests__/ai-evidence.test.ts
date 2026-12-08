@@ -225,6 +225,23 @@ describe("ledger subject access", () => {
     const composed = composeFactAnswer("The total is $12.00.", []);
     expect(composed.body).toBe("The amount was not shown because it was not read from the ledger.");
   });
+
+  it("keeps readable receipt prices when the turn read no ledger records", () => {
+    const composed = composeFactAnswer(
+      "Harbor Lights Diner\nDate: Dec 4\nLine items:\n- Tacos $12.00\n- Coffee $3.50\nSubtotal $15.50\nTax $1.24\nTotal $16.74 [[person:2]]",
+      [],
+      "Read this receipt",
+      [],
+      1,
+      true
+    );
+    expect(composed.body).toContain("Tacos $12.00");
+    expect(composed.body).toContain("Coffee $3.50");
+    expect(composed.body).toContain("Total $16.74");
+    expect(composed.body).not.toContain("[[person:2]]");
+    expect(composed.body).not.toContain("The amount was not shown because it was not read from the ledger.");
+    expect(composed.removedMoney).toBe(false);
+  });
 });
 
 describe("figures tied to structured subjects", () => {

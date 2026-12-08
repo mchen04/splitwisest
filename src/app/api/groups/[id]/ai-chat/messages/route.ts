@@ -331,6 +331,7 @@ export const POST = handler(async (req: NextRequest, { params }: Ctx) => {
         coverageNote?: string;
         answer?: ComposedAnswerRecord;
         draftAmount?: { amountCents: number; currency: string };
+        receiptRead?: boolean;
       } | null;
       promptChars: number;
       historyMessagesSent: number;
@@ -601,13 +602,21 @@ export const POST = handler(async (req: NextRequest, { params }: Ctx) => {
         hiddenCount: structured.hiddenCount + droppedFacts,
       }
       : null;
+    const receiptRead = receipts.length > 0 && storedSubjects.length === 0 && hiddenCount === 0 && !structured;
     const composed = structured
       ? {
         body: renderStoredAnswer(answerRecord!),
         explanation: structured.note,
         removedMoney: false,
       }
-      : composeFactAnswer(answer, storedSubjects, text, typedAmounts, user.id);
+      : composeFactAnswer(
+        answer,
+        storedSubjects,
+        text,
+        typedAmounts,
+        user.id,
+        receiptRead
+      );
     const coverageNote = searchCoverageNote(coverage);
     const totalHidden = structured ? (answerRecord?.hiddenCount ?? 0) : hiddenCount;
     const check = storedSubjects.length > 0 || totalHidden > 0 || answerRecord !== null || typedAmounts.length > 0
@@ -619,6 +628,7 @@ export const POST = handler(async (req: NextRequest, { params }: Ctx) => {
         explanation: composed.explanation,
         ...(answerRecord ? { answer: answerRecord } : {}),
         ...(typedAmounts[0] ? { draftAmount: typedAmounts[0] } : {}),
+        ...(receiptRead ? { receiptRead: true } : {}),
         ...(coverageNote ? { coverageNote } : {}),
       }
       : null;
