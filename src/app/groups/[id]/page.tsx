@@ -109,7 +109,8 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
     activityEnabled: tab === "activity", balancesEnabled: tab === "balances" });
 
   // modals
-  const [expenseOpen, setExpenseOpen] = useState(false);
+  const [expenseOpenGroup, setExpenseOpenGroup] = useState<number | null>(null);
+  const expenseOpen = expenseOpenGroup === groupId;
   const [groupBalanceOpen, setGroupBalanceOpen] = useState(false);
   const [editingGroupBalance, setEditingGroupBalance] = useState<ExistingGroupBalance | null>(null);
   const [extraGroupBalancePage, setExtraGroupBalancePage] = useState<{
@@ -262,7 +263,7 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
     if (target.addExpense) {
       // Deep links may request the add-expense modal.
       setEditing(null);
-      setExpenseOpen(true);
+      setExpenseOpenGroup(groupId);
     }
     if (target.tab) {
       setTab(target.tab);
@@ -303,26 +304,26 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
     if (target.clearQuery) {
       window.history.replaceState(null, "", window.location.pathname);
     }
-  }, [openGroupBalance, openPayment, openRecurringRule]);
+  }, [groupId, openGroupBalance, openPayment, openRecurringRule]);
 
   const openEdit = useCallback(async (expenseId: number) => {
     try {
       const r = await api<{ expense: NonNullable<typeof editing> }>(`/api/expenses/${expenseId}`);
       setEditing(r.expense);
-      setExpenseOpen(true);
+      setExpenseOpenGroup(groupId);
     } catch (e) {
       // A 404 means another member deleted it — refresh the list to drop it.
       // Anything else is unexpected and should surface, not vanish.
       if (e instanceof ApiClientError) refreshAll();
       else throw e;
     }
-  }, [refreshAll]);
+  }, [groupId, refreshAll]);
 
   const openAddExpense = useCallback(() => {
-    if (offline || !detail) return;
+    if (offline) return;
     setEditing(null);
-    setExpenseOpen(true);
-  }, [offline, detail]);
+    setExpenseOpenGroup(groupId);
+  }, [groupId, offline]);
 
   const editDraftChecked = useRef(false);
   useEffect(() => {
@@ -708,7 +709,7 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
                   <Button
                     className="shrink-0"
                     variant={tab === "insights" ? "secondary" : "primary"}
-                    onClick={() => { setEditing(null); setExpenseOpen(true); }}
+                    onClick={() => { setEditing(null); setExpenseOpenGroup(groupId); }}
                     disabled={offline}
                     title={offline ? "You're offline. Reconnect to add an expense." : undefined}
                   >
@@ -883,13 +884,13 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
                         <Button onClick={copyInviteLink} disabled={!detail}>
                           <Copy className="h-4 w-4" /> Copy invite link
                         </Button>
-                        <Button id="add-expense-trigger" variant="secondary" onClick={() => { setEditing(null); setExpenseOpen(true); }}>
+                        <Button id="add-expense-trigger" variant="secondary" onClick={() => { setEditing(null); setExpenseOpenGroup(groupId); }}>
                           <Plus className="h-4 w-4" /> Add expense
                         </Button>
                       </>
                     ) : (
                       <>
-                        <Button id="add-expense-trigger" onClick={() => { setEditing(null); setExpenseOpen(true); }}>
+                        <Button id="add-expense-trigger" onClick={() => { setEditing(null); setExpenseOpenGroup(groupId); }}>
                           <Plus className="h-4 w-4" /> Add expense
                         </Button>
                         <Button variant="secondary" onClick={copyInviteLink} disabled={!detail}>
@@ -1348,7 +1349,7 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
               meId={me.id}
               existing={editing}
               open={expenseOpen}
-              onClose={() => setExpenseOpen(false)}
+              onClose={() => setExpenseOpenGroup(null)}
               onSaved={editing ? refreshAll : refreshBalancePreview}
               onCategoryAdded={reloadCategories}
               units={detail.units}
