@@ -12,7 +12,7 @@ import {
 } from "@/lib/group-obligations";
 import { GROUP_BALANCE_RECORD_CONFLICT } from "@/lib/group-obligation-math";
 import { GroupObligationBody } from "@/lib/group-obligation-schema";
-import { VersionToken } from "@/lib/versions";
+import { VersionToken, versionToken } from "@/lib/versions";
 
 type Ctx = { params: Promise<{ id: string }> };
 
@@ -68,7 +68,16 @@ export const PATCH = handler(async (req: NextRequest, { params }: Ctx) => {
     if (error instanceof ApiError && error.status === 404) badRequest(GROUP_BALANCE_RECORD_CONFLICT);
     throw error;
   }
-  return NextResponse.json({ ok: true });
+  const [updated] = await sql`
+    SELECT title, amount_cents,
+      to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS updated_at_token
+    FROM group_obligations WHERE id = ${id}`;
+  return NextResponse.json({
+    ok: true,
+    title: updated ? updated.title : input.title,
+    amountCents: updated ? Number(updated.amount_cents) : input.amountCents,
+    updatedAt: versionToken(updated?.updated_at_token),
+  });
 });
 
 export const DELETE = handler(async (req: NextRequest, { params }: Ctx) => {

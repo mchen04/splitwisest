@@ -1048,12 +1048,33 @@ export type RecurringExpenseBody = {
   startDate: string;
 };
 
+type InsertedRecurring = { id: number; updatedAt: string };
+
+export type CreatedRecurring = {
+  id: number;
+  title: string;
+  amountCents: number;
+  currency: string;
+  unitId: number | null;
+  unitName: string | null;
+  payerId: number;
+  payerName: string;
+  categoryId: number | null;
+  participantIds: number[];
+  notes: string;
+  cadence: "weekly" | "monthly";
+  nextDate: string;
+  anchorDay: number | null;
+  active: boolean;
+  updatedAt: string;
+};
+
 async function insertRecurringExpenseWithActivity(
   groupId: number,
   user: { id: number; displayName: string },
   currency: string,
   body: RecurringExpenseBody
-): Promise<number> {
+): Promise<InsertedRecurring> {
   const summary = `${user.displayName} set up a ${body.cadence} recurring expense "${body.title}"`;
   const [, rows] = await sql.transaction((tx) => [
     tx`SELECT pg_advisory_xact_lock(${groupId}::int)`,
@@ -1088,7 +1109,7 @@ async function insertRecurringExpenseWithActivity(
         ${body.categoryId ?? null}, ${body.participantIds}, ${body.notes}, ${body.cadence},
         ${body.startDate}, ${Number(body.startDate.slice(8, 10))}, ${body.unitId ?? null}, ${user.id}
       FROM members_ok
-      RETURNING id
+      RETURNING id, updated_at
     ),
     a AS (
       INSERT INTO activity (group_id, actor_id, type, summary, data)
@@ -1096,10 +1117,12 @@ async function insertRecurringExpenseWithActivity(
       FROM upd
       RETURNING 1
     )
-    SELECT id FROM upd`,
+    SELECT id,
+      to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS updated_at_token
+    FROM upd`,
   ]);
   if (!rows[0]) badRequest("Payer and participants must be group members");
-  return Number(rows[0].id);
+  return { id: Number(rows[0].id), updatedAt: versionToken(rows[0].updated_at_token) };
 }
 
 export async function createRecurringExpenseWithActivity(
@@ -1113,7 +1136,7 @@ export async function createRecurringExpenseWithActivity(
   // Keep zero-decimal (JPY/KRW) recurring amounts on a whole unit so every
   // materialized expense and its equal-split shares stay whole units.
   if (!unit) validateCurrencyAmount(body.amountCents, body.currency);
-  return insertRecurringExpenseWithActivity(groupId, user, currency, body);
+  return (await insertRecurringExpenseWithActivity(groupId, user, currency, body)).id;
 }
 
 export async function createRecurringExpenseForViewer(
@@ -1121,7 +1144,7 @@ export async function createRecurringExpenseForViewer(
   groupId: number,
   body: RecurringExpenseBody | null,
   invalid?: unknown
-): Promise<number> {
+): Promise<CreatedRecurring> {
   const viewer = sql`(SELECT s.user_id FROM sessions s JOIN users u ON u.id = s.user_id
     WHERE s.token = ${token} AND s.expires_at > now() AND u.deleted_at IS NULL)`;
   const categoryId = body?.categoryId ?? null;
@@ -1157,12 +1180,30 @@ export async function createRecurringExpenseForViewer(
     Boolean(group.category_allowed)
   );
   if (!unit) validateCurrencyAmount(body.amountCents, body.currency);
-  return insertRecurringExpenseWithActivity(
+  const inserted = await insertRecurringExpenseWithActivity(
     groupId,
     { id: Number(user.id), displayName: String(user.display_name) },
     currency,
     body
   );
+  return {
+    id: inserted.id,
+    title: body.title,
+    amountCents: body.amountCents,
+    currency,
+    unitId: body.unitId ?? null,
+    unitName: unit ? String(unit.name) : null,
+    payerId: body.payerId,
+    payerName: String(user.display_name),
+    categoryId: body.categoryId ?? null,
+    participantIds: body.participantIds,
+    notes: body.notes,
+    cadence: body.cadence,
+    nextDate: body.startDate,
+    anchorDay: Number(body.startDate.slice(8, 10)),
+    active: true,
+    updatedAt: inserted.updatedAt,
+  };
 }
 
 export async function updateRecurringExpenseWithActivity(

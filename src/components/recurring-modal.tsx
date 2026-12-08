@@ -2,10 +2,11 @@
 
 import { useEffect, useState } from "react";
 import { RefreshCcw } from "lucide-react";
-import { api, useFormState, amountInputToCents, localDateStr } from "@/lib/client";
+import { api, patchReadCache, useFormState, amountInputToCents, localDateStr } from "@/lib/client";
 import { Button, Field, Input, Select, Modal, ErrorNote, toast } from "./ui";
 import { Member } from "./expense-form";
 import { formatUnitQuantity } from "@/lib/units";
+import type { Recurring } from "@/app/groups/[id]/use-group-page-data";
 
 export interface ExistingRecurring {
   id: number;
@@ -28,7 +29,7 @@ export interface ExistingRecurring {
 export function RecurringModal({
   open, onClose, onSaved, groupId, members, meId, defaultCurrency, existing, units = [],
 }: {
-  open: boolean; onClose: () => void; onSaved: () => void;
+  open: boolean; onClose: () => void; onSaved: (created?: Recurring) => void;
   groupId: number; members: Member[]; meId: number; defaultCurrency: string;
   units?: { id: number; name: string }[];
   existing?: ExistingRecurring | null;
@@ -70,6 +71,7 @@ export function RecurringModal({
     const participantIds = members.map((m) => m.id);
     const unitCurrency = unitId === null ? undefined : defaultCurrency;
     run(async () => {
+      let created: Recurring | undefined;
       if (existing) {
         await api(`/api/recurring/${existing.id}`, {
           method: "PATCH",
@@ -81,14 +83,20 @@ export function RecurringModal({
           },
         });
       } else {
-        await api(`/api/groups/${groupId}/recurring`, {
+        const result = await api<{ recurring: Recurring }>(`/api/groups/${groupId}/recurring`, {
           body: {
             title: title.trim(), amountCents, currency: unitCurrency ?? defaultCurrency, unitId, payerId,
             participantIds, cadence, startDate, notes: "",
           },
         });
+        const newRule = result.recurring;
+        created = newRule;
+        patchReadCache<{ recurring: Recurring[] }>(`/api/groups/${groupId}/recurring`, (current) => ({
+          ...current,
+          recurring: [...current.recurring.filter((rule) => rule.id !== newRule.id), newRule],
+        }));
       }
-      onSaved(); toast(existing ? "Recurring expense updated" : "Recurring expense added"); onClose();
+      onSaved(created); toast(existing ? "Recurring expense updated" : "Recurring expense added"); onClose();
     }, existing ? "Could not update recurring expense" : "Could not create recurring expense");
   }
 

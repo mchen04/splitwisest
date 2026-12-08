@@ -74,7 +74,7 @@ function BalancesFeed() {
   const params = useSearchParams();
   const targetFriendRequestId = positiveRecordId(params.get("friendRequest"));
   const focusedRequest = useRef<number | null>(null);
-  const { data, error: friendsError, reload } = useApiData<FriendsFeed>("/api/friends");
+  const { data, error: friendsError, reload, reloadFresh } = useApiData<FriendsFeed>("/api/friends");
   const friends = data?.friends ?? null;
   const incomingRequests = data?.incomingRequests ?? [];
   const outgoingRequests = data?.outgoingRequests ?? [];
@@ -145,8 +145,23 @@ function BalancesFeed() {
     try {
       await api("/api/friends/requests", { body: { requestId: request.id, action } });
       if (action === "accept") {
+        patchReadCache<FriendsFeed>("/api/friends", (current) => ({
+          ...current,
+          incomingRequests: current.incomingRequests.filter((item) => item.id !== request.id),
+          friends: current.friends.some((friend) => friend.id === request.userId) ? current.friends : [
+            ...current.friends,
+            {
+              id: request.userId,
+              displayName: request.displayName,
+              username: request.username,
+              obligations: [],
+              netByCurrency: {},
+              canRemoveFriend: true,
+            },
+          ],
+        }));
         toast(`You and ${request.displayName} are now friends`);
-        reload();
+        reloadFresh();
         return;
       }
       patchReadCache<FriendsFeed>("/api/friends", (current) => ({

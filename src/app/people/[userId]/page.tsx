@@ -7,7 +7,7 @@ import { useRouter, useSearchParams } from "next/navigation";
 import {
   ArrowLeft, Bell, ChevronRight, HandCoins, MessageSquare, Receipt, Search, UserMinus, UserPlus, Users, X,
 } from "lucide-react";
-import { api, ApiClientError, fmtDate, fmtMoney, useApiData, useMe } from "@/lib/client";
+import { api, ApiClientError, fmtDate, fmtMoney, patchReadCache, useApiData, useMe } from "@/lib/client";
 import { formatUnitAmount } from "@/lib/units";
 import { obligationKey } from "@/lib/obligation-key";
 import { AppShell, useOffline } from "@/components/shell";
@@ -49,7 +49,7 @@ export default function PersonPage({ params }: { params: Promise<{ userId: strin
   const { userId } = use(params);
   const me = useMe();
   const offline = useOffline();
-  const { data, error: profileError, status: profileStatus, reload } = useApiData<{ profile: PersonProfile }>(`/api/people/${userId}`);
+  const { data, error: profileError, status: profileStatus, reload, reloadFresh } = useApiData<{ profile: PersonProfile }>(`/api/people/${userId}`);
   const [settleSign, setSettleSign] = useState<-1 | 1 | null>(null);
   const [settleKey, setSettleKey] = useState<string | undefined>(undefined);
   const [paymentsOpen, setPaymentsOpen] = useState(false);
@@ -113,7 +113,20 @@ export default function PersonPage({ params }: { params: Promise<{ userId: strin
     }))) return;
     try {
       await api("/api/friends", { method: "DELETE", body: { friendId: profile.person.id } });
-      reload();
+      patchReadCache<{ profile: PersonProfile }>(`/api/people/${userId}`, (current) => ({
+        ...current,
+        profile: {
+          ...current.profile,
+          relationship: current.profile.sharedGroups.length > 0 ? "shared-group" : "none",
+          request: null,
+          canChat: false,
+          canSettleDirectly: false,
+          canRemoveFriend: false,
+          canRequestFriend: current.profile.sharedGroups.length > 0,
+          canNudge: current.profile.sharedGroups.length > 0,
+        },
+      }));
+      reloadFresh();
     } catch (err) {
       setActionNote(err instanceof ApiClientError ? err.message : "Could not remove friend");
     }

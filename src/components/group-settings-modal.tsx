@@ -2,9 +2,10 @@
 
 import { useEffect, useState } from "react";
 import { LogOut, Pencil, Plus, Trash2, UserMinus } from "lucide-react";
-import { api, ApiClientError, useFormState } from "@/lib/client";
+import { api, ApiClientError, patchReadCache, useFormState } from "@/lib/client";
 import { Button, Field, Input, Modal, ErrorNote, Avatar, IconButton, SectionLabel, confirmAction, toast } from "./ui";
 import { Member } from "./expense-form";
+import type { GroupDetail } from "@/app/groups/[id]/use-group-page-data";
 
 // Group admin surface: rename, manage members (remove / leave), and delete.
 export function GroupSettingsModal({
@@ -60,10 +61,20 @@ export function GroupSettingsModal({
     setActionError(null);
     try {
       if (editingUnitId === null) {
-        await api(`/api/groups/${group.id}/units`, { body: { name: unitName.trim() } });
+        const created = await api<{ id: number; name: string }>(`/api/groups/${group.id}/units`, { body: { name: unitName.trim() } });
+        patchReadCache<GroupDetail>(`/api/groups/${group.id}`, (current) => ({
+          ...current,
+          units: current.units.some((unit) => unit.id === created.id)
+            ? current.units.map((unit) => unit.id === created.id ? created : unit)
+            : [...current.units, created],
+        }));
         toast(`Unit ${unitName.trim()} added`);
       } else {
-        await api(`/api/groups/${group.id}/units/${editingUnitId}`, { method: "PATCH", body: { name: unitName.trim() } });
+        const updated = await api<{ id: number; name: string }>(`/api/groups/${group.id}/units/${editingUnitId}`, { method: "PATCH", body: { name: unitName.trim() } });
+        patchReadCache<GroupDetail>(`/api/groups/${group.id}`, (current) => ({
+          ...current,
+          units: current.units.map((unit) => unit.id === updated.id ? updated : unit),
+        }));
         toast(`Unit renamed to ${unitName.trim()}`);
       }
       setUnitName("");
@@ -86,6 +97,10 @@ export function GroupSettingsModal({
     setActionError(null);
     try {
       await api(`/api/groups/${group.id}/units/${unit.id}`, { method: "DELETE" });
+      patchReadCache<GroupDetail>(`/api/groups/${group.id}`, (current) => ({
+        ...current,
+        units: current.units.filter((item) => item.id !== unit.id),
+      }));
       toast(`${unit.name} deleted`);
       onChanged();
     } catch (err) {
@@ -126,6 +141,10 @@ export function GroupSettingsModal({
     setActionError(null);
     try {
       await api(`/api/groups/${group.id}/members/${userId}`, { method: "DELETE" });
+      patchReadCache<GroupDetail>(`/api/groups/${group.id}`, (current) => ({
+        ...current,
+        members: current.members.filter((member) => member.id !== userId),
+      }));
       if (self) onGone();
       else {
         toast(`${displayName} removed from the group`);
