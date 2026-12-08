@@ -502,6 +502,14 @@ export function ExpenseForm({
     return merged;
   }, [units, localUnits]);
   const selectedUnit = unitId === null ? null : allUnits.find((unit) => unit.id === unitId) ?? null;
+  const resolvedCurrency = currency || groupCurrency;
+  const effectivePayerId = payerId || meId;
+  const effectiveSelected = useMemo(
+    () => !dataLoading && !currency && selected.size === 0 && members.length > 0
+      ? new Set(members.map((member) => member.id))
+      : selected,
+    [dataLoading, currency, selected, members],
+  );
   const itemSubtotalCents = useMemo(
     () => items.reduce((s, i) => s + amountToCents(i.amount), 0),
     [items]
@@ -509,22 +517,22 @@ export function ExpenseForm({
   const savedItemSubtotalCents = existing?.items.reduce((sum, item) => sum + item.amountCents, 0) ?? 0;
   const taxCents = useMemo(() => {
     if (!taxEnabled || itemSubtotalCents <= 0) return 0;
-    if ((existing?.itemizedTaxCents ?? 0) > 0 && existing?.currency === currency && itemSubtotalCents === savedItemSubtotalCents &&
+    if ((existing?.itemizedTaxCents ?? 0) > 0 && existing?.currency === resolvedCurrency && itemSubtotalCents === savedItemSubtotalCents &&
       taxRate === adjustmentRate(existing.itemizedTaxCents ?? 0, savedItemSubtotalCents, CALIFORNIA_TAX_RATE)) {
       return existing.itemizedTaxCents ?? 0;
     }
-    const step = selectedUnit ? 1 : currencyStep(currency);
+    const step = selectedUnit ? 1 : currencyStep(resolvedCurrency);
     return Math.round(itemSubtotalCents * (Math.max(parseFloat(taxRate || "0") || 0, 0) / 100) / step) * step;
-  }, [taxEnabled, itemSubtotalCents, taxRate, currency, selectedUnit, existing, savedItemSubtotalCents]);
+  }, [taxEnabled, itemSubtotalCents, taxRate, resolvedCurrency, selectedUnit, existing, savedItemSubtotalCents]);
   const tipCents = useMemo(() => {
     if (!tipEnabled || itemSubtotalCents <= 0) return 0;
-    if ((existing?.itemizedTipCents ?? 0) > 0 && existing?.currency === currency && itemSubtotalCents === savedItemSubtotalCents &&
+    if ((existing?.itemizedTipCents ?? 0) > 0 && existing?.currency === resolvedCurrency && itemSubtotalCents === savedItemSubtotalCents &&
       tipRate === adjustmentRate(existing.itemizedTipCents ?? 0, savedItemSubtotalCents, "20")) {
       return existing.itemizedTipCents ?? 0;
     }
-    const step = selectedUnit ? 1 : currencyStep(currency);
+    const step = selectedUnit ? 1 : currencyStep(resolvedCurrency);
     return Math.round(itemSubtotalCents * (Math.max(parseFloat(tipRate || "0") || 0, 0) / 100) / step) * step;
-  }, [tipEnabled, itemSubtotalCents, tipRate, currency, selectedUnit, existing, savedItemSubtotalCents]);
+  }, [tipEnabled, itemSubtotalCents, tipRate, resolvedCurrency, selectedUnit, existing, savedItemSubtotalCents]);
   const itemizedTotalCents = itemSubtotalCents + taxCents + tipCents;
   const effectiveAmountCents = method === "itemized" && itemSubtotalCents > 0 ? itemizedTotalCents : amountCents;
   const displayedAmount =
@@ -532,12 +540,12 @@ export function ExpenseForm({
       ? (selectedUnit ? formatUnitQuantity(itemizedTotalCents) : (itemizedTotalCents / 100).toFixed(2))
       : amount;
 
-  const participantList = members.filter((m) => selected.has(m.id));
+  const participantList = members.filter((m) => effectiveSelected.has(m.id));
   // Live validation feedback for split inputs
   const splitStatus = useMemo(() => {
     const amountLabel = (cents: number) => selectedUnit
       ? formatUnitAmount(cents, selectedUnit.name)
-      : fmtMoney(cents, currency);
+      : resolvedCurrency ? fmtMoney(cents, resolvedCurrency) : "";
     if (method === "solo" || method === "equal" || effectiveAmountCents === 0) return null;
     if (method === "exact") {
       const sum = participantList.reduce((s, m) => s + (amountInputToCents(values[m.id] || "0") ?? 0), 0);
@@ -550,7 +558,7 @@ export function ExpenseForm({
       const sum = participantList.reduce((s, m) => s + (parseFloat(values[m.id] || "0") || 0), 0);
       let valid = true;
       try {
-        splitPercentage(amountCents, participantList.map((m) => ({ userId: m.id, value: parseFloat(values[m.id] || "0") || 0 })), selectedUnit ? 1 : currencyStep(currency));
+        splitPercentage(amountCents, participantList.map((m) => ({ userId: m.id, value: parseFloat(values[m.id] || "0") || 0 })), selectedUnit ? 1 : currencyStep(resolvedCurrency));
       } catch { valid = false; }
       return valid
         ? { ok: true, msg: `${Number(sum.toFixed(1))}% of ${amountLabel(amountCents)} assigned` }
@@ -572,34 +580,34 @@ export function ExpenseForm({
         : { ok: false, msg: `Items, tax, and tip ${diff > 0 ? "under" : "over"} by ${amountLabel(Math.abs(diff))}` };
     }
     return null;
-  }, [method, amountCents, participantList, values, items, itemSubtotalCents, taxCents, tipCents, effectiveAmountCents, currency, selectedUnit]);
+  }, [method, amountCents, participantList, values, items, itemSubtotalCents, taxCents, tipCents, effectiveAmountCents, resolvedCurrency, selectedUnit]);
   const pinnedSplitMethod = method === "exact" || method === "percentage" || method === "shares";
 
   const splitAmountLabel = (cents: number) => selectedUnit
     ? formatUnitAmount(cents, selectedUnit.name)
-    : fmtMoney(cents, currency);
+    : resolvedCurrency ? fmtMoney(cents, resolvedCurrency) : "";
   let splitSummary: string | null = null;
   if (method === "solo") {
-    const person = members.find((member) => selected.has(member.id));
+    const person = members.find((member) => effectiveSelected.has(member.id));
     if (person) {
-      const payee = payerId === meId ? "you" : members.find((member) => member.id === payerId)?.displayName ?? "them";
+      const payee = effectivePayerId === meId ? "you" : members.find((member) => member.id === effectivePayerId)?.displayName ?? "them";
       const amount = splitAmountLabel(effectiveAmountCents);
-      splitSummary = person.id === payerId
+      splitSummary = person.id === effectivePayerId
         ? "No one owes anything for this expense"
         : person.id === meId
           ? `You owe ${payee} ${amount} for this expense`
           : `${person.displayName} owes ${payee} ${amount} for this expense`;
     }
   } else if (method === "equal" && effectiveAmountCents > 0 && participantList.length > 0) {
-    const shares = splitEqual(effectiveAmountCents, participantList.map((member) => member.id), selectedUnit ? 1 : currencyStep(currency));
-    const payee = payerId === meId ? "you" : members.find((member) => member.id === payerId)?.displayName ?? "them";
-    const debtors = participantList.filter((member) => member.id !== payerId);
+    const shares = splitEqual(effectiveAmountCents, participantList.map((member) => member.id), selectedUnit ? 1 : currencyStep(resolvedCurrency));
+    const payee = effectivePayerId === meId ? "you" : members.find((member) => member.id === effectivePayerId)?.displayName ?? "them";
+    const debtors = participantList.filter((member) => member.id !== effectivePayerId);
     if (debtors.length === 1) {
       const debtor = debtors[0];
       const amount = splitAmountLabel(shares.get(debtor.id) ?? 0);
       splitSummary = debtor.id === meId ? `You owe ${payee} ${amount} for this expense` : `${debtor.displayName} owes ${payee} ${amount} for this expense`;
     } else if (debtors.length > 1) {
-      splitSummary = `${debtors.length} people owe ${payee} ${splitAmountLabel(effectiveAmountCents - (shares.get(payerId) ?? 0))} for this expense`;
+      splitSummary = `${debtors.length} people owe ${payee} ${splitAmountLabel(effectiveAmountCents - (shares.get(effectivePayerId) ?? 0))} for this expense`;
     }
   } else if ((method === "exact" || method === "percentage" || method === "shares") && effectiveAmountCents > 0 && participantList.length > 0) {
     try {
@@ -614,10 +622,10 @@ export function ExpenseForm({
               ? parseFloat(values[member.id] || "0") || 0
               : shareInputValue(values[member.id]),
         })),
-        selectedUnit ? 1 : currencyStep(currency)
+        selectedUnit ? 1 : currencyStep(resolvedCurrency)
       );
-      const payee = payerId === meId ? "you" : members.find((member) => member.id === payerId)?.displayName ?? "them";
-      const debtors = participantList.filter((member) => member.id !== payerId);
+      const payee = effectivePayerId === meId ? "you" : members.find((member) => member.id === effectivePayerId)?.displayName ?? "them";
+      const debtors = participantList.filter((member) => member.id !== effectivePayerId);
       if (debtors.length === 1) {
         const debtor = debtors[0];
         const amount = splitAmountLabel(shares.get(debtor.id) ?? 0);
@@ -635,10 +643,10 @@ export function ExpenseForm({
         effectiveAmountCents,
         items.map((item) => ({ amountCents: amountToCents(item.amount), participantIds: item.participantIds })),
         { taxCents, tipCents },
-        selectedUnit ? 1 : currencyStep(currency)
+        selectedUnit ? 1 : currencyStep(resolvedCurrency)
       );
-      const payee = payerId === meId ? "you" : members.find((member) => member.id === payerId)?.displayName ?? "them";
-      const debtors = [...shares.entries()].filter(([id, cents]) => id !== payerId && cents > 0);
+      const payee = effectivePayerId === meId ? "you" : members.find((member) => member.id === effectivePayerId)?.displayName ?? "them";
+      const debtors = [...shares.entries()].filter(([id, cents]) => id !== effectivePayerId && cents > 0);
       if (debtors.length === 1) {
         const [debtorId, cents] = debtors[0];
         const debtorName = members.find((member) => member.id === debtorId)?.displayName ?? "Someone";
@@ -656,16 +664,16 @@ export function ExpenseForm({
 
   const viewerNetPreview = useMemo(() => {
     if (existing || selectedUnit !== null || effectiveAmountCents <= 0) return null;
-    if (!groupDetail || groupDetail.group.id !== groupId || currency !== groupDetail.group.currency) return null;
+    if (!groupDetail || groupDetail.group.id !== groupId || resolvedCurrency !== groupDetail.group.currency) return null;
     const current = groupDetail.balances.find((row) => row.userId === meId)?.netCents;
     if (current === undefined) return null;
     let viewerShare = 0;
     try {
       if (method === "solo") {
-        const person = members.find((member) => selected.has(member.id));
+        const person = members.find((member) => effectiveSelected.has(member.id));
         viewerShare = person?.id === meId ? effectiveAmountCents : 0;
       } else if (method === "equal" && participantList.length > 0) {
-        viewerShare = splitEqual(effectiveAmountCents, participantList.map((member) => member.id), currencyStep(currency)).get(meId) ?? 0;
+        viewerShare = splitEqual(effectiveAmountCents, participantList.map((member) => member.id), currencyStep(resolvedCurrency)).get(meId) ?? 0;
       } else if ((method === "exact" || method === "percentage" || method === "shares") && participantList.length > 0) {
         viewerShare = computeShares(
           method,
@@ -678,14 +686,14 @@ export function ExpenseForm({
                 ? parseFloat(values[member.id] || "0") || 0
                 : shareInputValue(values[member.id]),
           })),
-          currencyStep(currency)
+          currencyStep(resolvedCurrency)
         ).get(meId) ?? 0;
       } else if (method === "itemized" && items.length > 0 && !unassignedItemMessage(items)) {
         viewerShare = computeItemizedShares(
           effectiveAmountCents,
           items.map((item) => ({ amountCents: amountToCents(item.amount), participantIds: item.participantIds })),
           { taxCents, tipCents },
-          currencyStep(currency)
+          currencyStep(resolvedCurrency)
         ).get(meId) ?? 0;
       } else {
         return null;
@@ -693,17 +701,17 @@ export function ExpenseForm({
     } catch {
       return null;
     }
-    const delta = (payerId === meId ? effectiveAmountCents : 0) - viewerShare;
+    const delta = (effectivePayerId === meId ? effectiveAmountCents : 0) - viewerShare;
     return { before: current, after: current + delta };
-  }, [existing, selectedUnit, effectiveAmountCents, groupDetail, groupId, currency, meId, method, members, selected,
-    participantList, amountCents, values, items, taxCents, tipCents, payerId]);
+  }, [existing, selectedUnit, effectiveAmountCents, groupDetail, groupId, resolvedCurrency, meId, method, members, effectiveSelected,
+    participantList, amountCents, values, items, taxCents, tipCents, effectivePayerId]);
   const footerStatus = splitStatus ?? (
     (method === "solo" || method === "equal") && effectiveAmountCents > 0
       ? { ok: true, msg: `${splitAmountLabel(effectiveAmountCents)} total` }
       : null
   );
   const signedBalance = (cents: number) =>
-    `${cents > 0 ? "+" : cents < 0 ? "−" : ""}${fmtMoney(Math.abs(cents), currency)}`;
+    `${cents > 0 ? "+" : cents < 0 ? "−" : ""}${resolvedCurrency ? fmtMoney(Math.abs(cents), resolvedCurrency) : ""}`;
   const firstUnassignedItem = method === "itemized" ? items.findIndex((item) => item.participantIds.length === 0) : -1;
 
   function focusFirstUnassignedItem() {
@@ -819,10 +827,10 @@ export function ExpenseForm({
     const body = {
       title: title.trim(),
       amountCents: effectiveAmountCents,
-      currency: selectedUnit ? groupCurrency : currency,
+      currency: selectedUnit ? groupCurrency : resolvedCurrency,
       unitId,
       date,
-      payerId,
+      payerId: effectivePayerId,
       categoryId: categoryId === "" ? null : categoryId,
       notes,
       splitMethod: method === "solo" ? "equal" : method,
@@ -1069,7 +1077,7 @@ export function ExpenseForm({
           </div>
           {!selectedUnit && <div className="w-24 max-w-full">
             <Field label="Currency">
-              <Select aria-label="Currency" value={dataLoading ? "" : currency} onChange={(e) => setCurrency(e.target.value)} disabled={dataLoading} className="!min-h-14">
+              <Select aria-label="Currency" value={dataLoading ? "" : resolvedCurrency} onChange={(e) => setCurrency(e.target.value)} disabled={dataLoading} className="!min-h-14">
                 {dataLoading && <option value="">Loading…</option>}
                 {CURRENCIES.map((c) => (
                   <option key={c}>{c}</option>
@@ -1085,7 +1093,7 @@ export function ExpenseForm({
 
         <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,11rem),1fr))] gap-x-3 gap-y-2">
           <Field label="Paid by">
-            <Select aria-label="Paid by" value={dataLoading ? "" : payerId} onChange={(e) => setPayerId(Number(e.target.value))} disabled={dataLoading || groupSwitching}>
+            <Select aria-label="Paid by" value={dataLoading ? "" : effectivePayerId} onChange={(e) => setPayerId(Number(e.target.value))} disabled={dataLoading || groupSwitching}>
               {dataLoading ? (
                 <option value="">Loading…</option>
               ) : members.map((m) => (
@@ -1191,15 +1199,15 @@ export function ExpenseForm({
 
           {dataLoading && <p role="status" className="text-body text-ink-faint">Loading group members…</p>}
 
-          {!dataLoading && (method !== "itemized" ? (
+          {!dataLoading && Boolean(resolvedCurrency) && (method !== "itemized" ? (
             method === "percentage" || method === "shares" ? (
               <WeightedSplit
                 members={members}
-                selected={selected}
+                selected={effectiveSelected}
                 method={method}
                 values={values}
                 amountCents={amountCents}
-                currency={currency}
+                currency={resolvedCurrency}
                 unitName={selectedUnit?.name ?? null}
                 meId={meId}
                 onToggle={toggleMember}
@@ -1208,11 +1216,11 @@ export function ExpenseForm({
             ) : (
               <ParticipantSplit
                 members={members}
-                selected={selected}
+                selected={effectiveSelected}
                 method={method}
                 values={values}
                 amountCents={amountCents}
-                currency={currency}
+                currency={resolvedCurrency}
                 unitName={selectedUnit?.name ?? null}
                 meId={meId}
                 participantCount={participantList.length}
@@ -1225,7 +1233,7 @@ export function ExpenseForm({
               members={members}
               items={items}
               setItems={setItems}
-              currency={currency}
+              currency={resolvedCurrency}
               unitName={selectedUnit?.name ?? null}
               meId={meId}
               subtotalCents={itemSubtotalCents}
@@ -1243,7 +1251,7 @@ export function ExpenseForm({
             />
           ))}
 
-          {!dataLoading && splitStatus && !pinnedSplitMethod && method !== "itemized" && (
+          {!dataLoading && Boolean(resolvedCurrency) && splitStatus && !pinnedSplitMethod && method !== "itemized" && (
             <p
               className={`flex items-center gap-1.5 rounded-lg px-3 py-2 text-body ${splitStatus.ok ? "bg-owed-soft text-owed" : "bg-owe-soft text-owe"}`}
               role="status"
@@ -1392,7 +1400,7 @@ export function ExpenseForm({
           <Button type="button" variant="secondary" onClick={closeForm}>
             Cancel
           </Button>
-          <Button type="submit" busy={busy} disabled={dataLoading || Boolean(dataError) || groupSwitching || effectiveAmountCents <= 0 || (splitStatus ? !splitStatus.ok : false)}
+          <Button type="submit" busy={busy} disabled={dataLoading || Boolean(dataError) || groupSwitching || !resolvedCurrency || effectiveAmountCents <= 0 || (splitStatus ? !splitStatus.ok : false)}
             className="min-w-0 flex-1 sm:flex-none">
             {busy ? "Saving…" : existing ? "Save changes" : "Add expense"}
           </Button>

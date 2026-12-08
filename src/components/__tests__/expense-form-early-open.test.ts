@@ -1,9 +1,30 @@
-import { createElement } from "react";
+// @vitest-environment jsdom
+
+import { act, createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { createRoot } from "react-dom/client";
+import { describe, expect, it, vi } from "vitest";
 import { amountInputToCents } from "@/lib/client";
 import { ExpenseForm, canPersistExpenseDraft, loadedExpenseFields } from "../expense-form";
 import type { ExpenseFields } from "../expense-draft";
+
+(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+vi.mock("@/lib/client", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/client")>();
+  return {
+    ...actual,
+    useApiData: () => ({
+      data: null,
+      error: null,
+      status: null,
+      settled: true,
+      reload: () => {},
+      reloadFresh: () => {},
+      reloadFreshCoalesced: () => {},
+    }),
+  };
+});
 
 type FormProps = Parameters<typeof ExpenseForm>[0];
 
@@ -122,5 +143,79 @@ describe("expense form opens before group data arrives", () => {
     expect(html).toContain("Group not found");
     expect(html).not.toContain("Loading group details…");
     expect(submitButton(html)).toContain("disabled");
+  });
+
+  it("survives the dataLoading true to false transition with a typed amount", async () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const members = [
+      { id: 1, displayName: "Me" },
+      { id: 2, displayName: "Sam" },
+    ];
+    const loadingProps: FormProps = {
+      groupId: 3,
+      groupName: "",
+      groupCurrency: "",
+      members: [],
+      meId: 0,
+      open: true,
+      onClose: () => {},
+      onSaved: () => {},
+      dataLoading: true,
+      dataError: null,
+      onRetryData: () => {},
+    };
+    const loadedProps: FormProps = {
+      ...loadingProps,
+      groupName: "Trip",
+      groupCurrency: "JPY",
+      members,
+      meId: 1,
+      dataLoading: false,
+    };
+    let thrown: unknown = null;
+
+    try {
+      await act(async () => {
+        root.render(createElement(ExpenseForm, loadingProps));
+      });
+
+      const amountInput = container.querySelector<HTMLInputElement>("#expense-amount");
+      expect(amountInput).not.toBeNull();
+
+      await act(async () => {
+        const setValue = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set;
+        setValue?.call(amountInput, "12.34");
+        amountInput?.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      expect(container.querySelector<HTMLInputElement>("#expense-amount")?.value).toBe("12.34");
+
+      await act(async () => {
+        root.render(createElement(ExpenseForm, loadedProps));
+      });
+
+      const currencySelect = container.querySelector<HTMLSelectElement>('select[aria-label="Currency"]');
+      const payerSelect = container.querySelector<HTMLSelectElement>('select[aria-label="Paid by"]');
+      const participants = [...container.querySelectorAll<HTMLInputElement>('input[type="checkbox"][aria-label]')];
+      const saveButton = container.querySelector<HTMLButtonElement>('button[type="submit"]');
+
+      expect(container.querySelector<HTMLInputElement>("#expense-amount")?.value).toBe("12.34");
+      expect(currencySelect?.value).toBe("JPY");
+      expect(payerSelect?.value).toBe("1");
+      expect(participants.map((input) => input.getAttribute("aria-label"))).toEqual(["Me", "Sam"]);
+      expect(participants.every((input) => input.checked)).toBe(true);
+      expect(saveButton?.disabled).toBe(false);
+      expect(saveButton?.textContent).toContain("Add expense");
+    } catch (error) {
+      thrown = error;
+    } finally {
+      await act(async () => {
+        root.unmount();
+      });
+      container.remove();
+    }
+
+    expect(thrown).toBeNull();
   });
 });
