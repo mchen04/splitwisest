@@ -5,7 +5,7 @@ import { Wallet } from "lucide-react";
 export function AuthFrame({ children }: { children: React.ReactNode }) {
   return (
     <div className="flex min-h-dvh items-center justify-center bg-paper px-5 py-10 sm:py-16">
-      <div className="rise-in w-full max-w-sm sm:max-w-md">
+      <div className="w-full max-w-sm sm:max-w-md">
         <div className="mb-6 flex flex-col items-center gap-3">
           <span className="flex h-12 w-12 items-center justify-center rounded-2xl bg-accent text-on-accent shadow-card">
             <Wallet className="h-6 w-6" aria-hidden />

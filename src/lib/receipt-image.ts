@@ -47,7 +47,7 @@ function browserDeps(): ReceiptImageDeps {
     draw: (canvas, decoded, width, height) => {
       const context = canvas.getContext("2d");
       if (!context) throw new Error("canvas");
-      context.fillStyle = "#ffffff";
+      context.fillStyle = "white";
       context.fillRect(0, 0, width, height);
       context.drawImage(decoded.image, 0, 0, width, height);
     },
