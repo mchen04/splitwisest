@@ -4,7 +4,7 @@ const { sql } = vi.hoisted(() => ({ sql: vi.fn() }));
 
 vi.mock("../db", () => ({ sql }));
 
-import { validateExpenseActors, validateExpenseShares } from "../expenses";
+import { assertExpenseActors, validateExpenseActors, validateExpenseShares } from "../expenses";
 
 const input = {
   title: "Lunch",
@@ -24,6 +24,16 @@ beforeEach(() => {
 });
 
 describe("expense actor validation", () => {
+  it("validates preloaded members without another database request", () => {
+    const memberIds = new Set([1, 2, 3]);
+    expect(assertExpenseActors(memberIds, input, true)).toBe(memberIds);
+    expect(sql).not.toHaveBeenCalled();
+  });
+
+  it("rejects a preloaded category the viewer cannot use", () => {
+    expect(() => assertExpenseActors(new Set([1, 2, 3]), input, false)).toThrow("Unknown category");
+  });
+
   it("validates members and the category in one database request", async () => {
     expect(await validateExpenseActors(5, 1, input)).toEqual(new Set([1, 2, 3]));
     expect(sql).toHaveBeenCalledTimes(1);

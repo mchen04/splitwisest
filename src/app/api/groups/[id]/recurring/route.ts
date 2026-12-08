@@ -4,10 +4,10 @@ import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { sql } from "@/lib/db";
 import { handler } from "@/lib/api";
-import { requireUser } from "@/lib/auth";
+import { requireSessionToken } from "@/lib/auth";
 import { CURRENCIES } from "@/lib/fx";
-import { parseGroupId, requireGroupMember } from "@/lib/groups";
-import { createRecurringExpenseWithActivity } from "@/lib/expenses";
+import { parseGroupId } from "@/lib/groups";
+import { createRecurringExpenseForViewer } from "@/lib/expenses";
 import { versionToken } from "@/lib/versions";
 
 type Ctx = { params: Promise<{ id: string }> };
@@ -59,10 +59,17 @@ const Body = z.object({
 });
 
 export const POST = handler(async (req: NextRequest, { params }: Ctx) => {
-  const user = await requireUser();
+  const token = await requireSessionToken();
   const groupId = parseGroupId((await params).id);
-  await requireGroupMember(groupId, user.id);
-  const body = Body.parse(await req.json());
-  const id = await createRecurringExpenseWithActivity(groupId, user, body);
+  let invalid: unknown;
+  let body: z.infer<typeof Body> | null = null;
+  try {
+    const parsed = Body.safeParse(await req.json());
+    if (parsed.success) body = parsed.data;
+    else invalid = parsed.error;
+  } catch (error) {
+    invalid = error;
+  }
+  const id = await createRecurringExpenseForViewer(token, groupId, body, invalid);
   return NextResponse.json({ id });
 });

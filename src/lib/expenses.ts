@@ -49,20 +49,18 @@ async function groupCurrencyFor(groupId: number): Promise<string> {
   return rows[0].currency as string;
 }
 
-export async function validateExpenseActors(
-  groupId: number,
-  userId: number,
-  input: { payerId: number; categoryId?: number | null; participants?: { userId: number }[]; participantIds?: number[] }
-): Promise<Set<number>> {
-  const members = input.categoryId ? await sql`
-    SELECT gm.user_id, EXISTS (
-      SELECT 1 FROM categories
-      WHERE id = ${input.categoryId} AND (owner_id IS NULL OR owner_id = ${userId})
-    ) AS category_allowed
-    FROM group_members gm WHERE gm.group_id = ${groupId}` : null;
-  const memberIds = members
-    ? new Set(members.map((member) => Number(member.user_id)))
-    : await loadGroupMemberIds(groupId);
+export type ExpenseActorsInput = {
+  payerId: number;
+  categoryId?: number | null;
+  participants?: { userId: number }[];
+  participantIds?: number[];
+};
+
+export function assertExpenseActors(
+  memberIds: Set<number>,
+  input: ExpenseActorsInput,
+  categoryAllowed = false
+): Set<number> {
   if (!memberIds.has(input.payerId)) badRequest("Payer must be a group member");
   const participantIds = input.participants?.map((p) => p.userId) ?? input.participantIds ?? [];
   for (const userId of participantIds) {
@@ -70,9 +68,29 @@ export async function validateExpenseActors(
   }
   const uniq = new Set(participantIds);
   if (uniq.size !== participantIds.length) badRequest("Duplicate participants");
-
-  if (input.categoryId && !members?.[0]?.category_allowed) badRequest("Unknown category");
+  if (input.categoryId && !categoryAllowed) badRequest("Unknown category");
   return memberIds;
+}
+
+export async function validateExpenseActors(
+  groupId: number,
+  userId: number,
+  input: ExpenseActorsInput
+): Promise<Set<number>> {
+  if (!input.categoryId) {
+    return assertExpenseActors(await loadGroupMemberIds(groupId), input);
+  }
+  const members = await sql`
+    SELECT gm.user_id, EXISTS (
+      SELECT 1 FROM categories
+      WHERE id = ${input.categoryId} AND (owner_id IS NULL OR owner_id = ${userId})
+    ) AS category_allowed
+    FROM group_members gm WHERE gm.group_id = ${groupId}`;
+  return assertExpenseActors(
+    new Set(members.map((member) => Number(member.user_id))),
+    input,
+    Boolean(members[0]?.category_allowed)
+  );
 }
 
 export function validateExpenseShares(memberIds: Set<number>, input: ExpenseInput) {
@@ -514,7 +532,33 @@ async function loadExpenseSnapshot(expenseId: number): Promise<ExpenseSnapshot |
   };
 }
 
-/** Builds the post-edit snapshot from the submitted input, resolving display names. */
+function nextExpenseSnapshotFromNames(
+  input: ExpenseInput,
+  shares: Map<number, number>,
+  unitName: string | null,
+  nameById: Map<number, string>,
+  categoryName: string | null,
+): ExpenseSnapshot {
+  const rawByUser = new Map(input.participants.map((p) => [p.userId, p.value ?? null]));
+  return {
+    title: input.title,
+    amountCents: input.amountCents,
+    currency: input.currency,
+    unitName,
+    date: input.date,
+    payerName: nameById.get(input.payerId) ?? "",
+    categoryName,
+    notes: input.notes,
+    splitMethod: input.splitMethod,
+    shares: [...shares.entries()].map(([userId, cents]) => ({
+      userId,
+      name: nameById.get(userId) ?? "",
+      shareCents: cents,
+      rawInput: rawByUser.get(userId) ?? null,
+    })),
+  };
+}
+
 async function nextExpenseSnapshot(
   input: ExpenseInput,
   shares: Map<number, number>,
@@ -530,25 +574,23 @@ async function nextExpenseSnapshot(
     ) AS category_name`;
   const people = (context.people ?? []) as { id: number; display_name: string }[];
   const nameById = new Map(people.map((p) => [Number(p.id), p.display_name as string]));
-  const rawByUser = new Map(input.participants.map((p) => [p.userId, p.value ?? null]));
-  return {
-    title: input.title,
-    amountCents: input.amountCents,
-    currency: input.currency,
+  return nextExpenseSnapshotFromNames(
+    input,
+    shares,
     unitName,
-    date: input.date,
-    payerName: nameById.get(input.payerId) ?? "",
-    categoryName: (context.category_name as string | null) ?? null,
-    notes: input.notes,
-    splitMethod: input.splitMethod,
-    shares: [...shares.entries()].map(([userId, cents]) => ({
-      userId,
-      name: nameById.get(userId) ?? "",
-      shareCents: cents,
-      rawInput: rawByUser.get(userId) ?? null,
-    })),
-  };
+    nameById,
+    (context.category_name as string | null) ?? null
+  );
 }
+
+export type ExpenseEditPrefetch = {
+  unit: { id: number; name: string } | null;
+  memberIds: Set<number>;
+  memberNames: Map<number, string>;
+  categoryAllowed: boolean;
+  categoryName: string | null;
+  before: ExpenseSnapshot | null;
+};
 
 export async function updateExpenseWithActivity(
   expenseId: number,
@@ -556,12 +598,18 @@ export async function updateExpenseWithActivity(
   groupCurrency: string,
   user: { id: number; displayName: string },
   input: ExpenseInput,
-  prev: { amountCents: number; currency: string; convertedCents: number; fxRate: number }
+  prev: { amountCents: number; currency: string; convertedCents: number; fxRate: number },
+  prefetch?: ExpenseEditPrefetch
 ) {
-  const unit = input.unitId != null ? await requireGroupUnit(groupId, input.unitId) : null;
+  const unit = prefetch
+    ? prefetch.unit
+    : input.unitId != null ? await requireGroupUnit(groupId, input.unitId) : null;
   const effectiveInput = unit ? { ...input, currency: groupCurrency } : input;
-  let shares = validateExpenseShares(await validateExpenseActors(groupId, user.id, effectiveInput), effectiveInput);
-  const before = await loadExpenseSnapshot(expenseId);
+  const memberIds = prefetch
+    ? assertExpenseActors(prefetch.memberIds, effectiveInput, prefetch.categoryAllowed)
+    : await validateExpenseActors(groupId, user.id, effectiveInput);
+  let shares = validateExpenseShares(memberIds, effectiveInput);
+  const before = prefetch ? prefetch.before : await loadExpenseSnapshot(expenseId);
   if (effectiveInput.splitMethod !== "itemized" && before?.amountCents === effectiveInput.amountCents &&
     before.currency === effectiveInput.currency && before.splitMethod === effectiveInput.splitMethod &&
     before.shares.length === effectiveInput.participants.length && before.shares.every((share) =>
@@ -576,7 +624,9 @@ export async function updateExpenseWithActivity(
     convertedCents = c.cents;
     rate = c.rate;
   }
-  const after = await nextExpenseSnapshot(effectiveInput, shares, unit?.name ?? null);
+  const after = prefetch
+    ? nextExpenseSnapshotFromNames(effectiveInput, shares, unit?.name ?? null, prefetch.memberNames, prefetch.categoryName)
+    : await nextExpenseSnapshot(effectiveInput, shares, unit?.name ?? null);
   const changes: Change[] = before ? diffExpense(before, after) : [];
   const amountText = formatDenomination(effectiveInput.amountCents, unit
     ? { kind: "unit", unitId: unit.id, name: unit.name }
@@ -697,21 +747,48 @@ export async function updateExpenseByIdWithActivity(
   const expenseId = validId ? parsed : -1;
   const viewer = sql`(SELECT s.user_id FROM sessions s JOIN users u ON u.id = s.user_id
     WHERE s.token = ${token} AND s.expires_at > now() AND u.deleted_at IS NULL)`;
-  const [users, , rows] = await sql.transaction((tx) => [
+  const categoryId = input?.categoryId ?? null;
+  const requestedUnitId = input?.unitId ?? null;
+  const unitFromExpense = input?.unitId === undefined;
+  const categoryAllowed = sql`EXISTS (
+    SELECT 1 FROM categories c
+    WHERE c.id = ${categoryId} AND (c.owner_id IS NULL OR c.owner_id = ${viewer}))`;
+  const [users, , rows, members, units, categories] = await sql.transaction((tx) => [
     tx`SELECT u.id, u.username, u.display_name, u.invite_code
       FROM (${viewer}) v JOIN users u ON u.id = v.user_id`,
     tx`SELECT pg_advisory_xact_lock(e.group_id::int) FROM expenses e WHERE e.id = ${expenseId}`,
     tx`
     SELECT e.group_id, g.currency AS group_currency, e.amount_cents, e.currency, e.unit_id,
-      e.converted_cents, e.fx_rate,
+      e.converted_cents, e.fx_rate, e.title, e.notes, e.split_method,
+      to_char(e.expense_date, 'YYYY-MM-DD') AS date,
       to_char(e.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS updated_at,
+      pu.display_name AS payer_name, c.name AS category_name, gu.name AS unit_name,
+      COALESCE(
+        jsonb_agg(
+          jsonb_build_object('userId', es.user_id, 'name', su.display_name,
+            'shareCents', es.share_cents, 'rawInput', es.raw_input)
+        ) FILTER (WHERE es.user_id IS NOT NULL), '[]'::jsonb) AS shares,
       EXISTS (
         SELECT 1 FROM group_members
         WHERE group_id = e.group_id AND user_id = ${viewer}
       ) AS is_member
     FROM expenses e
     JOIN groups g ON g.id = e.group_id
-    WHERE e.id = ${expenseId}`,
+    JOIN users pu ON pu.id = e.payer_id
+    LEFT JOIN categories c ON c.id = e.category_id
+    LEFT JOIN group_units gu ON gu.id = e.unit_id
+    LEFT JOIN expense_shares es ON es.expense_id = e.id
+    LEFT JOIN users su ON su.id = es.user_id
+    WHERE e.id = ${expenseId}
+    GROUP BY e.id, g.currency, pu.display_name, c.name, gu.name`,
+    tx`SELECT gm.user_id, u.display_name, (${categoryId === null} OR ${categoryAllowed}) AS category_allowed
+      FROM group_members gm JOIN users u ON u.id = gm.user_id
+      WHERE gm.group_id = (SELECT group_id FROM expenses WHERE id = ${expenseId})`,
+    tx`SELECT id, name FROM group_units
+      WHERE group_id = (SELECT group_id FROM expenses WHERE id = ${expenseId})
+        AND id = CASE WHEN ${unitFromExpense} THEN (SELECT unit_id FROM expenses WHERE id = ${expenseId})
+          ELSE ${requestedUnitId}::bigint END`,
+    tx`SELECT name FROM categories WHERE id = ${categoryId}`,
   ]);
   const user = users[0];
   if (!user) throw new AuthError();
@@ -731,12 +808,42 @@ export async function updateExpenseByIdWithActivity(
   const unitId = input.unitId === undefined
     ? (e.unit_id === null ? null : Number(e.unit_id))
     : input.unitId;
+  const unit = unitId === null ? null : (units[0]
+    ? { id: Number(units[0].id), name: String(units[0].name) }
+    : null);
+  if (unitId !== null && !unit) badRequest("Unknown unit for this group");
+  const memberNames = new Map(members.map((member) => [Number(member.user_id), String(member.display_name)]));
+  const before: ExpenseSnapshot = {
+    title: String(e.title),
+    amountCents: Number(e.amount_cents),
+    currency: String(e.currency),
+    unitName: (e.unit_name as string | null) ?? null,
+    date: String(e.date),
+    payerName: String(e.payer_name),
+    categoryName: (e.category_name as string | null) ?? null,
+    notes: (e.notes as string | null) ?? "",
+    splitMethod: String(e.split_method),
+    shares: (e.shares as { userId: number; name: string; shareCents: number; rawInput: string | number | null }[])
+      .map((share) => ({
+        userId: Number(share.userId),
+        name: share.name,
+        shareCents: Number(share.shareCents),
+        rawInput: share.rawInput === null ? null : Number(share.rawInput),
+      })),
+  };
   await updateExpenseWithActivity(expenseId, Number(e.group_id), e.group_currency as string,
     { id: Number(user.id), displayName: String(user.display_name) }, { ...input, unitId }, {
     amountCents: Number(e.amount_cents),
     currency: e.currency as string,
     convertedCents: Number(e.converted_cents),
     fxRate: Number(e.fx_rate),
+  }, {
+    unit,
+    memberIds: new Set(memberNames.keys()),
+    memberNames,
+    categoryAllowed: Boolean(members[0]?.category_allowed),
+    categoryName: (categories[0]?.name as string | null) ?? null,
+    before,
   });
 }
 
@@ -928,28 +1035,25 @@ export async function insertExpenseComment(
   return rows[0] ? { id: Number(rows[0].id), createdAt: rows[0].created_at as string } : null;
 }
 
-export async function createRecurringExpenseWithActivity(
+export type RecurringExpenseBody = {
+  title: string;
+  amountCents: number;
+  currency: string;
+  unitId?: number | null;
+  payerId: number;
+  categoryId?: number | null;
+  participantIds: number[];
+  notes: string;
+  cadence: "weekly" | "monthly";
+  startDate: string;
+};
+
+async function insertRecurringExpenseWithActivity(
   groupId: number,
   user: { id: number; displayName: string },
-  body: {
-    title: string;
-    amountCents: number;
-    currency: string;
-    unitId?: number | null;
-    payerId: number;
-    categoryId?: number | null;
-    participantIds: number[];
-    notes: string;
-    cadence: "weekly" | "monthly";
-    startDate: string;
-  }
+  currency: string,
+  body: RecurringExpenseBody
 ): Promise<number> {
-  const unit = body.unitId != null ? await requireGroupUnit(groupId, body.unitId) : null;
-  const currency = unit ? await groupCurrencyFor(groupId) : body.currency;
-  await validateExpenseActors(groupId, user.id, body);
-  // Keep zero-decimal (JPY/KRW) recurring amounts on a whole unit so every
-  // materialized expense and its equal-split shares stay whole units.
-  if (!unit) validateCurrencyAmount(body.amountCents, body.currency);
   const summary = `${user.displayName} set up a ${body.cadence} recurring expense "${body.title}"`;
   const [, rows] = await sql.transaction((tx) => [
     tx`SELECT pg_advisory_xact_lock(${groupId}::int)`,
@@ -996,6 +1100,69 @@ export async function createRecurringExpenseWithActivity(
   ]);
   if (!rows[0]) badRequest("Payer and participants must be group members");
   return Number(rows[0].id);
+}
+
+export async function createRecurringExpenseWithActivity(
+  groupId: number,
+  user: { id: number; displayName: string },
+  body: RecurringExpenseBody
+): Promise<number> {
+  const unit = body.unitId != null ? await requireGroupUnit(groupId, body.unitId) : null;
+  const currency = unit ? await groupCurrencyFor(groupId) : body.currency;
+  await validateExpenseActors(groupId, user.id, body);
+  // Keep zero-decimal (JPY/KRW) recurring amounts on a whole unit so every
+  // materialized expense and its equal-split shares stay whole units.
+  if (!unit) validateCurrencyAmount(body.amountCents, body.currency);
+  return insertRecurringExpenseWithActivity(groupId, user, currency, body);
+}
+
+export async function createRecurringExpenseForViewer(
+  token: string,
+  groupId: number,
+  body: RecurringExpenseBody | null,
+  invalid?: unknown
+): Promise<number> {
+  const viewer = sql`(SELECT s.user_id FROM sessions s JOIN users u ON u.id = s.user_id
+    WHERE s.token = ${token} AND s.expires_at > now() AND u.deleted_at IS NULL)`;
+  const categoryId = body?.categoryId ?? null;
+  const unitId = body?.unitId ?? null;
+  const categoryAllowed = sql`EXISTS (
+    SELECT 1 FROM categories c
+    WHERE c.id = ${categoryId} AND (c.owner_id IS NULL OR c.owner_id = ${viewer}))`;
+  const [users, groups, members, units] = await sql.transaction((tx) => [
+    tx`SELECT u.id, u.username, u.display_name, u.invite_code
+      FROM (${viewer}) v JOIN users u ON u.id = v.user_id`,
+    tx`SELECT g.id, g.currency, (${categoryId === null} OR ${categoryAllowed}) AS category_allowed,
+      EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = g.id AND gm.user_id = ${viewer}) AS is_member
+      FROM groups g WHERE g.id = ${groupId}`,
+    tx`SELECT gm.user_id FROM group_members gm WHERE gm.group_id = ${groupId}`,
+    tx`SELECT id, name FROM group_units WHERE id = ${unitId} AND group_id = ${groupId}`,
+  ]);
+  const user = users[0];
+  if (!user) throw new AuthError();
+  await markSessionOwner(Number(user.id));
+  const group = groups[0];
+  if (!group) notFound();
+  if (!group.is_member) forbidden("You are not a member of this group");
+  if (!body) {
+    if (invalid) throw invalid;
+    badRequest("Invalid recurring expense");
+  }
+  const unit = unitId === null ? null : units[0];
+  if (unitId !== null && !unit) badRequest("Unknown unit for this group");
+  const currency = unit ? String(group.currency) : body.currency;
+  assertExpenseActors(
+    new Set(members.map((member) => Number(member.user_id))),
+    body,
+    Boolean(group.category_allowed)
+  );
+  if (!unit) validateCurrencyAmount(body.amountCents, body.currency);
+  return insertRecurringExpenseWithActivity(
+    groupId,
+    { id: Number(user.id), displayName: String(user.display_name) },
+    currency,
+    body
+  );
 }
 
 export async function updateRecurringExpenseWithActivity(
