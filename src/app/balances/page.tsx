@@ -5,7 +5,7 @@ import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Copy, MessageSquare, UserPlus, UserMinus, HandCoins, Scale, Receipt, Bell, X, Search, UserRound, Users } from "lucide-react";
-import { api, ApiClientError, fmtMoney, fmtTime, useApiData, useFormState, useMe } from "@/lib/client";
+import { api, ApiClientError, fmtMoney, fmtTime, patchReadCache, useApiData, useFormState, useMe } from "@/lib/client";
 import { AppShell, useOffline } from "@/components/shell";
 import {
   Card, CardHeader, EmptyState, Button, Avatar, Modal, Field, Input, Menu, MenuItem, IconButton,
@@ -58,6 +58,13 @@ interface Nudge {
   createdAt: string;
 }
 
+interface FriendsFeed {
+  friends: Friend[];
+  incomingRequests: FriendRequest[];
+  outgoingRequests: FriendRequest[];
+  myInviteCode: string;
+}
+
 export default function BalancesPage() {
   return <Suspense><BalancesFeed /></Suspense>;
 }
@@ -67,12 +74,7 @@ function BalancesFeed() {
   const params = useSearchParams();
   const targetFriendRequestId = positiveRecordId(params.get("friendRequest"));
   const focusedRequest = useRef<number | null>(null);
-  const { data, error: friendsError, reload } = useApiData<{
-    friends: Friend[];
-    incomingRequests: FriendRequest[];
-    outgoingRequests: FriendRequest[];
-    myInviteCode: string;
-  }>("/api/friends");
+  const { data, error: friendsError, reload } = useApiData<FriendsFeed>("/api/friends");
   const friends = data?.friends ?? null;
   const incomingRequests = data?.incomingRequests ?? [];
   const outgoingRequests = data?.outgoingRequests ?? [];
@@ -116,7 +118,10 @@ function BalancesFeed() {
   async function dismissReminder(id: number) {
     try {
       await api(`/api/nudges/${id}`, { method: "DELETE" });
-      reloadNudges();
+      patchReadCache<{ nudges: Nudge[] }>("/api/nudges", (current) => ({
+        ...current,
+        nudges: current.nudges.filter((nudge) => nudge.id !== id),
+      }));
     } catch {
       // The reminder stays; the next refresh shows it again.
     }
@@ -139,8 +144,16 @@ function BalancesFeed() {
   async function respondRequest(request: FriendRequest, action: "accept" | "decline" | "cancel") {
     try {
       await api("/api/friends/requests", { body: { requestId: request.id, action } });
-      if (action === "accept") toast(`You and ${request.displayName} are now friends`);
-      reload();
+      if (action === "accept") {
+        toast(`You and ${request.displayName} are now friends`);
+        reload();
+        return;
+      }
+      patchReadCache<FriendsFeed>("/api/friends", (current) => ({
+        ...current,
+        incomingRequests: action === "decline" ? current.incomingRequests.filter((item) => item.id !== request.id) : current.incomingRequests,
+        outgoingRequests: action === "cancel" ? current.outgoingRequests.filter((item) => item.id !== request.id) : current.outgoingRequests,
+      }));
     } catch (err) {
       toast(err instanceof ApiClientError ? err.message : "Could not update request", { tone: "error" });
     }
@@ -163,7 +176,10 @@ function BalancesFeed() {
     try {
       await api("/api/friends", { method: "DELETE", body: { friendId: f.id } });
       toast(`${f.displayName} removed from friends`);
-      reload();
+      patchReadCache<FriendsFeed>("/api/friends", (current) => ({
+        ...current,
+        friends: current.friends.filter((friend) => friend.id !== f.id),
+      }));
     } catch (err) {
       toast(err instanceof ApiClientError ? err.message : "Could not remove friend", { tone: "error" });
     }
