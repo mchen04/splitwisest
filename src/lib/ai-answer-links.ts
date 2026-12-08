@@ -787,12 +787,18 @@ export async function sourceRefsAccessible(refs: SourceRef[], viewerId: number):
 
 export async function sourceRefsBatchAccessible(
   entries: (SourceRef[] | null)[],
-  viewerId: number
+  viewerId: number,
+  knownMemberGroupIds?: ReadonlySet<number>
 ): Promise<boolean[]> {
   const infosByEntry = entries.map((entry) => entry === null ? null : sourceRefsToRefInfos(entry));
-  const union = infosByEntry.flatMap((infos) => infos ?? []);
+  const isKnownMemberGroup = (info: RefInfo) =>
+    info.kind === "group" && info.recordId !== null && knownMemberGroupIds?.has(info.recordId) === true;
+  const union = infosByEntry
+    .flatMap((infos) => infos ?? [])
+    .filter((info) => info.kind !== "person" && !isKnownMemberGroup(info));
   const accessible = union.length > 0 ? await accessibleRefs(union, viewerId) : new Set<string>();
-  return infosByEntry.map((infos) => infos !== null && infos.every((info) => info.kind === "person" || accessible.has(info.ref)));
+  return infosByEntry.map((infos) => infos !== null && infos.every((info) =>
+    info.kind === "person" || isKnownMemberGroup(info) || accessible.has(info.ref)));
 }
 
 export async function sourceRefsBatchAccessibleStrict(

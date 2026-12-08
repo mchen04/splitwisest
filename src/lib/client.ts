@@ -95,6 +95,7 @@ function clearReadCache(clearOwnerCookie = false) {
   cacheTimes.clear();
   cacheStoredAt.clear();
   requestGeneration.clear();
+  lastSyncAt = null;
   cacheHydrated = true;
   if (typeof window !== "undefined") {
     try { localStorage.removeItem(READ_CACHE_KEY); } catch {}
@@ -442,7 +443,16 @@ function ensureSyncLoop() {
   for (const event of RESUME_EVENTS) window.addEventListener(event, onSyncResume);
   window.addEventListener("splitwisest:sync", onSyncRefresh);
   document.addEventListener("visibilitychange", onSyncResume);
+  if (syncInFlight || lastSyncAt !== null && Date.now() - lastSyncAt < SYNC_INTERVAL_MS) {
+    if (!syncInFlight) syncRequested = true;
+    scheduleSyncPoll(SYNC_INTERVAL_MS - (lastSyncAt === null ? 0 : Date.now() - lastSyncAt));
+    return;
+  }
   requestSync();
+}
+
+export function resetSyncStateForTests() {
+  lastSyncAt = null;
 }
 
 function subscribeSync(listener: (c: SyncCursors) => void): () => void {

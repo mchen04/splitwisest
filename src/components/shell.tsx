@@ -238,12 +238,6 @@ export function AppShell({ title, children, mobileBack }: {
   const me = useMe();
   const unread = useUnread();
   const { theme, toggle } = useTheme();
-  useEffect(() => {
-    window.addEventListener("pointerdown", preloadShellModules, { passive: true });
-    return () => {
-      window.removeEventListener("pointerdown", preloadShellModules);
-    };
-  }, []);
   const {
     data: groupsData,
     error: groupsError,
@@ -391,6 +385,8 @@ export function AppShell({ title, children, mobileBack }: {
           <button
             type="button"
             onClick={launchExpense}
+            onPointerEnter={preloadShellModules}
+            onFocus={preloadShellModules}
             disabled={offline}
             title={offline ? "You're offline. Reconnect to add an expense." : undefined}
             className="flex min-h-[var(--control-h)] w-full items-center justify-center gap-1.5 rounded-xl bg-accent-soft px-3 py-2 text-body font-semibold text-accent transition-colors hover:bg-accent/15 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent disabled:pointer-events-none disabled:bg-subtle disabled:text-ink-soft disabled:shadow-none"
@@ -503,6 +499,8 @@ export function AppShell({ title, children, mobileBack }: {
         <button
           type="button"
           onClick={launchExpense}
+          onPointerEnter={preloadShellModules}
+          onFocus={preloadShellModules}
           aria-label="Add expense"
           disabled={offline}
           title={offline ? "You're offline. Reconnect to add an expense." : undefined}

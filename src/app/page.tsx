@@ -105,13 +105,6 @@ export default function Dashboard() {
   const [explainRevision, setExplainRevision] = useState(0);
   const { remind, sentTo } = useRemind();
 
-  useEffect(() => {
-    window.addEventListener("pointerdown", preloadHomeModules, { passive: true });
-    return () => {
-      window.removeEventListener("pointerdown", preloadHomeModules);
-    };
-  }, []);
-
   const owedItems: BalanceRowItem[] = [];
   const oweItems: BalanceRowItem[] = [];
   for (const friend of friends ?? []) {
@@ -329,6 +322,8 @@ export default function Dashboard() {
                       type="button"
                       size="sm"
                       variant="secondary"
+                      onPointerEnter={preloadHomeModules}
+                      onFocus={preloadHomeModules}
                       onClick={() => setSettle({
                         friend: line.friend,
                         key: obligationKey(line.obligation),
@@ -549,6 +544,8 @@ function PersonBreakdownPanel({
               type="button"
               size="sm"
               variant="primary"
+              onPointerEnter={preloadHomeModules}
+              onFocus={preloadHomeModules}
               onClick={onSettle}
               disabled={offline}
             >

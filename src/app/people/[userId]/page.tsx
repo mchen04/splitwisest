@@ -48,12 +48,6 @@ function PersonQuery({ onQuery }: { onQuery: (searchParams: URLSearchParams) => 
 export default function PersonPage({ params }: { params: Promise<{ userId: string }> }) {
   const { userId } = use(params);
   const me = useMe();
-  useEffect(() => {
-    window.addEventListener("pointerdown", preloadPersonModules, { passive: true });
-    return () => {
-      window.removeEventListener("pointerdown", preloadPersonModules);
-    };
-  }, []);
   const offline = useOffline();
   const { data, error: profileError, status: profileStatus, reload } = useApiData<{ profile: PersonProfile }>(`/api/people/${userId}`);
   const [settleSign, setSettleSign] = useState<-1 | 1 | null>(null);
@@ -230,11 +224,11 @@ export default function PersonPage({ params }: { params: Promise<{ userId: strin
                           </span>
                           {owe && canSettleThis && !isHeroDebt && (
                             isUnit ? (
-                              <Button size="sm" variant="secondary" aria-label={`Record ${amount} payment to ${profile.person.displayName}`} onClick={() => { setSettleKey(obligationKey(item)); setSettleSign(-1); }} disabled={offline} title={offline ? "You're offline. Reconnect to record a payment." : undefined}>
+                              <Button size="sm" variant="secondary" onPointerEnter={preloadPersonModules} onFocus={preloadPersonModules} aria-label={`Record ${amount} payment to ${profile.person.displayName}`} onClick={() => { setSettleKey(obligationKey(item)); setSettleSign(-1); }} disabled={offline} title={offline ? "You're offline. Reconnect to record a payment." : undefined}>
                                 <HandCoins className="h-4 w-4" /> Record {amount}
                               </Button>
                             ) : (
-                              <button type="button" className="inline-flex min-h-[var(--control-h-sm)] shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-xl bg-accent-soft px-2.5 py-1.5 text-body font-semibold text-accent-dark transition-colors hover:bg-accent hover:text-on-accent focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent disabled:pointer-events-none disabled:opacity-45" aria-label={`Record ${amount} payment to ${profile.person.displayName}`} onClick={() => { setSettleKey(obligationKey(item)); setSettleSign(-1); }} disabled={offline} title={offline ? "You're offline. Reconnect to record a payment." : undefined}>
+                              <button type="button" className="inline-flex min-h-[var(--control-h-sm)] shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-xl bg-accent-soft px-2.5 py-1.5 text-body font-semibold text-accent-dark transition-colors hover:bg-accent hover:text-on-accent focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent disabled:pointer-events-none disabled:opacity-45" onPointerEnter={preloadPersonModules} onFocus={preloadPersonModules} aria-label={`Record ${amount} payment to ${profile.person.displayName}`} onClick={() => { setSettleKey(obligationKey(item)); setSettleSign(-1); }} disabled={offline} title={offline ? "You're offline. Reconnect to record a payment." : undefined}>
                                 <HandCoins className="h-4 w-4" /> Record {amount}
                               </button>
                             )
@@ -387,7 +381,7 @@ function ProfileActions({
     primary = <Button onClick={onNudge} disabled={offline} title={offline ? "You're offline. Reconnect to send a reminder." : undefined}><Bell className="h-4 w-4" /> Remind</Button>; used = "nudge";
   } else if (iOweThem && canSettle && primaryDebt) {
     const amount = debtAmount(primaryDebt);
-    primary = <Button variant={primaryDebt.kind === "unit" ? "secondary" : "primary"} aria-label={`Record ${amount} paid to ${profile.person.displayName}`} onClick={() => onSettle(-1)} disabled={offline} title={offline ? "You're offline. Reconnect to record a payment." : undefined}><HandCoins className="h-4 w-4" /> Record {amount} paid to {profile.person.displayName}</Button>; used = "settle";
+    primary = <Button variant={primaryDebt.kind === "unit" ? "secondary" : "primary"} onPointerEnter={preloadPersonModules} onFocus={preloadPersonModules} aria-label={`Record ${amount} paid to ${profile.person.displayName}`} onClick={() => onSettle(-1)} disabled={offline} title={offline ? "You're offline. Reconnect to record a payment." : undefined}><HandCoins className="h-4 w-4" /> Record {amount} paid to {profile.person.displayName}</Button>; used = "settle";
   } else if (profile.canChat) {
     primary = <Link href={dmHref}><Button><MessageSquare className="h-4 w-4" /> Chat</Button></Link>; used = "chat";
   } else if (profile.canRequestFriend) {
@@ -396,9 +390,9 @@ function ProfileActions({
 
   const items: React.ReactNode[] = [];
   if (profile.canChat && used !== "chat") items.push(<MenuItem key="chat" icon={<MessageSquare className="h-4 w-4" />} onClick={() => router.push(dmHref)}>Chat</MenuItem>);
-  if (canSettle && iOweThem && used !== "settle") items.push(<MenuItem key="settle" icon={<HandCoins className="h-4 w-4" />} onClick={() => onSettle(-1)} disabled={offline}>Record payment</MenuItem>);
-  if (canSettle && theyOweMe) items.push(<MenuItem key="received" icon={<HandCoins className="h-4 w-4" />} onClick={() => onSettle(1)} disabled={offline}>Record payment received</MenuItem>);
-  if (profile.canSettleDirectly) items.push(<MenuItem key="pay" icon={<Receipt className="h-4 w-4" />} onClick={onPayments}>Payment history</MenuItem>);
+  if (canSettle && iOweThem && used !== "settle") items.push(<MenuItem key="settle" icon={<HandCoins className="h-4 w-4" />} onPointerEnter={preloadPersonModules} onFocus={preloadPersonModules} onClick={() => onSettle(-1)} disabled={offline}>Record payment</MenuItem>);
+  if (canSettle && theyOweMe) items.push(<MenuItem key="received" icon={<HandCoins className="h-4 w-4" />} onPointerEnter={preloadPersonModules} onFocus={preloadPersonModules} onClick={() => onSettle(1)} disabled={offline}>Record payment received</MenuItem>);
+  if (profile.canSettleDirectly) items.push(<MenuItem key="pay" icon={<Receipt className="h-4 w-4" />} onPointerEnter={preloadPersonModules} onFocus={preloadPersonModules} onClick={onPayments}>Payment history</MenuItem>);
   if (profile.canNudge && used !== "nudge") items.push(<MenuItem key="nudge" icon={<Bell className="h-4 w-4" />} onClick={onNudge} disabled={offline}>Remind</MenuItem>);
   if (profile.canRequestFriend && used !== "request") items.push(<MenuItem key="req" icon={<UserPlus className="h-4 w-4" />} onClick={onRequest} disabled={offline}>Add friend</MenuItem>);
   if (profile.canRemoveFriend) items.push(<MenuItem key="rm" icon={<UserMinus className="h-4 w-4" />} danger onClick={onRemove} disabled={offline}>Remove friend</MenuItem>);
@@ -498,7 +492,7 @@ function HistoryList({ profile, meId, query, onOpenPayments }: { profile: Person
                 {paymentBody}
               </Link>
             ) : (
-              <button type="button" onClick={onOpenPayments} className={paymentClass}>
+              <button type="button" onClick={onOpenPayments} onPointerEnter={preloadPersonModules} onFocus={preloadPersonModules} className={paymentClass}>
                 {paymentBody}
               </button>
             )}
