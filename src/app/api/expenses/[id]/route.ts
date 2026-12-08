@@ -2,28 +2,15 @@ import { privateHandler, privateJson } from "@/app/api/_lib/private-json";
 import { readSession } from "@/app/api/_lib/read-session";
 import { NextRequest, NextResponse } from "next/server";
 import { sql } from "@/lib/db";
-import { handler, notFound, forbidden } from "@/lib/api";
-import { requireUser } from "@/lib/auth";
-import { isGroupMember } from "@/lib/balances";
+import { handler, notFound } from "@/lib/api";
+import { requireSessionToken, requireUser } from "@/lib/auth";
 import {
-  assertExpenseAccess, deleteExpenseWithActivity, ExpenseBody, updateExpenseByIdWithActivity,
+  assertExpenseAccess, deleteExpenseWithActivity, ExpenseBody, loadExpenseForViewer,
+  updateExpenseByIdWithActivity,
 } from "@/lib/expenses";
 import { versionToken } from "@/lib/versions";
 
 type Ctx = { params: Promise<{ id: string }> };
-
-async function loadExpense(id: number, userId: number) {
-  const rows = await sql`
-    SELECT e.*, gu.name AS unit_name,
-      to_char(e.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS updated_at_token
-    FROM expenses e
-    LEFT JOIN group_units gu ON gu.id = e.unit_id
-    WHERE e.id = ${id}`;
-  if (rows.length === 0) notFound("Expense not found");
-  const e = rows[0];
-  if (!(await isGroupMember(Number(e.group_id), userId))) forbidden();
-  return e;
-}
 
 export const GET = privateHandler(async (req: NextRequest, { params }: Ctx) => {
   const id = Number((await params).id);
@@ -84,19 +71,22 @@ export const GET = privateHandler(async (req: NextRequest, { params }: Ctx) => {
 });
 
 export const PATCH = handler(async (req: NextRequest, { params }: Ctx) => {
-  const user = await requireUser();
-  const id = Number((await params).id);
-  if (!Number.isInteger(id)) notFound();
-  const input = ExpenseBody.parse(await req.json());
-  await updateExpenseByIdWithActivity(id, user, input);
+  const token = await requireSessionToken();
+  const parsed = ExpenseBody.safeParse(await req.json().catch(() => null));
+  await updateExpenseByIdWithActivity(
+    token,
+    (await params).id,
+    parsed.success ? parsed.data : null,
+    parsed.success ? undefined : parsed.error,
+  );
   return NextResponse.json({ ok: true });
 });
 
 export const DELETE = handler(async (req: NextRequest, { params }: Ctx) => {
-  const user = await requireUser();
-  const id = Number((await params).id);
-  if (!Number.isInteger(id)) notFound();
-  const e = await loadExpense(id, user.id);
+  const token = await requireSessionToken();
+  const rawId = (await params).id;
+  const { user, expense: e } = await loadExpenseForViewer(token, rawId);
+  const id = Number(rawId);
   const expectedUpdatedAt = req.nextUrl.searchParams.get("expectedUpdatedAt") ?? undefined;
   await deleteExpenseWithActivity({
     id,
