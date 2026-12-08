@@ -447,8 +447,12 @@ export function Modal({
     // takes focus and the first Tab still lands on the first control.
     const preferred = panelRef.current?.querySelector<HTMLElement>("[data-autofocus]");
     const finePointer = typeof window.matchMedia === "function" && window.matchMedia("(pointer: fine)").matches;
-    if (preferred && finePointer && preferred.getClientRects().length > 0) preferred.focus();
-    else panelRef.current?.focus();
+    if (preferred && finePointer) {
+      preferred.focus({ preventScroll: true });
+      if (document.activeElement !== preferred) panelRef.current?.focus({ preventScroll: true });
+    } else {
+      panelRef.current?.focus({ preventScroll: true });
+    }
     const layer = {};
     modalStack.push(layer);
     const onKey = (e: KeyboardEvent) => {
@@ -471,9 +475,12 @@ export function Modal({
       }
     };
     document.addEventListener("keydown", onKey);
-    document.body.style.overflow = "hidden";
+    const lockFrame = requestAnimationFrame(() => {
+      document.body.style.overflow = "hidden";
+    });
     return () => {
       document.removeEventListener("keydown", onKey);
+      cancelAnimationFrame(lockFrame);
       modalStack.splice(modalStack.indexOf(layer), 1);
       if (modalStack.length === 0) document.body.style.overflow = "";
       const previouslyFocused = returnFocusRef.current;
