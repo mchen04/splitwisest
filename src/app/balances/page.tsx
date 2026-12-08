@@ -88,17 +88,9 @@ function BalancesFeed() {
   const { error, setError, busy, run } = useFormState();
   const { remind, sentTo } = useRemind();
   useEffect(() => {
-    let idle: number | null = null;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    if ("requestIdleCallback" in window) idle = window.requestIdleCallback(preloadBalancesModules, { timeout: 150 });
-    else timer = setTimeout(preloadBalancesModules, 120);
     window.addEventListener("pointerdown", preloadBalancesModules, { passive: true });
-    window.addEventListener("focus", preloadBalancesModules);
     return () => {
-      if (idle !== null) window.cancelIdleCallback(idle);
-      if (timer !== null) clearTimeout(timer);
       window.removeEventListener("pointerdown", preloadBalancesModules);
-      window.removeEventListener("focus", preloadBalancesModules);
     };
   }, []);
   useEffect(() => {

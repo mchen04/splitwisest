@@ -49,17 +49,9 @@ export default function PersonPage({ params }: { params: Promise<{ userId: strin
   const { userId } = use(params);
   const me = useMe();
   useEffect(() => {
-    let idle: number | null = null;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    if ("requestIdleCallback" in window) idle = window.requestIdleCallback(preloadPersonModules, { timeout: 150 });
-    else timer = setTimeout(preloadPersonModules, 120);
     window.addEventListener("pointerdown", preloadPersonModules, { passive: true });
-    window.addEventListener("focus", preloadPersonModules);
     return () => {
-      if (idle !== null) window.cancelIdleCallback(idle);
-      if (timer !== null) clearTimeout(timer);
       window.removeEventListener("pointerdown", preloadPersonModules);
-      window.removeEventListener("focus", preloadPersonModules);
     };
   }, []);
   const offline = useOffline();

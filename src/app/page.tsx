@@ -106,17 +106,9 @@ export default function Dashboard() {
   const { remind, sentTo } = useRemind();
 
   useEffect(() => {
-    let idle: number | null = null;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    if ("requestIdleCallback" in window) idle = window.requestIdleCallback(preloadHomeModules, { timeout: 150 });
-    else timer = setTimeout(preloadHomeModules, 120);
     window.addEventListener("pointerdown", preloadHomeModules, { passive: true });
-    window.addEventListener("focus", preloadHomeModules);
     return () => {
-      if (idle !== null) window.cancelIdleCallback(idle);
-      if (timer !== null) clearTimeout(timer);
       window.removeEventListener("pointerdown", preloadHomeModules);
-      window.removeEventListener("focus", preloadHomeModules);
     };
   }, []);
 
