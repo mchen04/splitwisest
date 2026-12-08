@@ -318,6 +318,12 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
     }
   }, [refreshAll]);
 
+  const openAddExpense = useCallback(() => {
+    if (offline || !detail) return;
+    setEditing(null);
+    setExpenseOpen(true);
+  }, [offline, detail]);
+
   const editDraftChecked = useRef(false);
   useEffect(() => {
     if (editDraftChecked.current || !me || !detail) return;
@@ -628,7 +634,7 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
   );
 
   return (
-    <AppShell title={detail?.group.name ?? "Group"}>
+    <AppShell title={detail?.group.name ?? "Group"} onAddExpense={openAddExpense}>
       {query}
       <div className={tab === "chat"
         ? "flex min-h-0 flex-col max-md:h-[calc(100dvh-10.5rem-var(--safe-area-top)-var(--safe-area-bottom))] max-md:overflow-hidden md:flex-1"

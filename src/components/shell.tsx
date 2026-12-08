@@ -228,10 +228,11 @@ function MobileHeader({ pathname, notifications, me, mobileBack, isSelfProfile =
   );
 }
 
-export function AppShell({ title, children, mobileBack }: {
+export function AppShell({ title, children, mobileBack, onAddExpense }: {
   title?: string;
   children: ReactNode;
   mobileBack?: { label: string; onClick: () => void };
+  onAddExpense?: () => void;
 }) {
   const pathname = usePathname();
   const router = useRouter();
@@ -342,6 +343,10 @@ export function AppShell({ title, children, mobileBack }: {
 
   function launchExpense() {
     if (offline) return;
+    if (onAddExpense) {
+      onAddExpense();
+      return;
+    }
     if (currentGroupId) {
       router.push(`/groups/${currentGroupId}?add=1`);
       return;
@@ -385,8 +390,8 @@ export function AppShell({ title, children, mobileBack }: {
           <button
             type="button"
             onClick={launchExpense}
-            onPointerEnter={preloadShellModules}
-            onFocus={preloadShellModules}
+            onPointerEnter={onAddExpense ? undefined : preloadShellModules}
+            onFocus={onAddExpense ? undefined : preloadShellModules}
             disabled={offline}
             title={offline ? "You're offline. Reconnect to add an expense." : undefined}
             className="flex min-h-[var(--control-h)] w-full items-center justify-center gap-1.5 rounded-xl bg-accent-soft px-3 py-2 text-body font-semibold text-accent transition-colors hover:bg-accent/15 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent disabled:pointer-events-none disabled:bg-subtle disabled:text-ink-soft disabled:shadow-none"
@@ -499,8 +504,8 @@ export function AppShell({ title, children, mobileBack }: {
         <button
           type="button"
           onClick={launchExpense}
-          onPointerEnter={preloadShellModules}
-          onFocus={preloadShellModules}
+          onPointerEnter={onAddExpense ? undefined : preloadShellModules}
+          onFocus={onAddExpense ? undefined : preloadShellModules}
           aria-label="Add expense"
           disabled={offline}
           title={offline ? "You're offline. Reconnect to add an expense." : undefined}
