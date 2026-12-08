@@ -19,9 +19,11 @@ import {
   RowMeta, RowTitle, SectionLabel, toast, confirmAction,
 } from "@/components/ui";
 import { readExpenseDraft } from "@/components/expense-draft";
-import type { ExistingExpense } from "@/components/expense-form";
+import { ExpenseForm, type ExistingExpense } from "@/components/expense-form";
+import { SettleModal } from "@/components/settle-modal";
+import { RecurringModal, type ExistingRecurring } from "@/components/recurring-modal";
+import { GroupSettingsModal } from "@/components/group-settings-modal";
 import type { ExistingGroupBalance } from "@/components/group-balance-form";
-import type { ExistingRecurring } from "@/components/recurring-modal";
 import { ActivityIcon, ActivitySummary } from "@/components/activity-summary";
 import { parseGroupQuery } from "@/components/deep-links";
 import { TARGET_ROW_CLASS, positiveRecordId } from "@/components/ai-chat/record-targets";
@@ -31,21 +33,13 @@ import { formatUnitAmount } from "@/lib/units";
 import { describeGroupHeaderBalance, describeGroupHeaderUnitBalances } from "@/lib/group-header-balance";
 import { groupBalanceAfterRow } from "@/lib/settlement-copy";
 
-const ExpenseForm = dynamic(() => import("@/components/expense-form").then((m) => m.ExpenseForm));
 const GroupBalanceForm = dynamic(() => import("@/components/group-balance-form").then((m) => m.GroupBalanceForm));
-const SettleModal = dynamic(() => import("@/components/settle-modal").then((m) => m.SettleModal));
-const RecurringModal = dynamic(() => import("@/components/recurring-modal").then((m) => m.RecurringModal));
-const GroupSettingsModal = dynamic(() => import("@/components/group-settings-modal").then((m) => m.GroupSettingsModal));
 const ExpenseDetailModal = dynamic(() => import("@/components/expense-detail").then((m) => m.ExpenseDetailModal));
 const ChatPane = dynamic(() => import("@/components/chat").then((m) => m.ChatPane));
 const SpendCharts = dynamic(() => import("@/components/spend-charts").then((m) => m.SpendCharts));
 
 const GROUP_MODULE_PRELOADS = [
-  () => import("@/components/expense-form"),
   () => import("@/components/group-balance-form"),
-  () => import("@/components/settle-modal"),
-  () => import("@/components/recurring-modal"),
-  () => import("@/components/group-settings-modal"),
   () => import("@/components/expense-detail"),
   () => import("@/components/chat"),
 ];
@@ -96,17 +90,9 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
   const router = useRouter();
   const me = useMe();
   useEffect(() => {
-    let idle: number | null = null;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    if ("requestIdleCallback" in window) idle = window.requestIdleCallback(preloadGroupModules, { timeout: 150 });
-    else timer = setTimeout(preloadGroupModules, 120);
     window.addEventListener("pointerdown", preloadGroupModules, { passive: true });
-    window.addEventListener("focus", preloadGroupModules);
     return () => {
-      if (idle !== null) window.cancelIdleCallback(idle);
-      if (timer !== null) clearTimeout(timer);
       window.removeEventListener("pointerdown", preloadGroupModules);
-      window.removeEventListener("focus", preloadGroupModules);
     };
   }, []);
   const offline = useOffline();
