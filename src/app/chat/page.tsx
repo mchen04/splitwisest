@@ -4,7 +4,7 @@ import { Suspense, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { MessageSquare, Pin, PinOff, Plus, Search, Sparkles, Users } from "lucide-react";
-import { useApiData, useMe, useSync } from "@/lib/client";
+import { apiCached, useApiData, useMe, useSync } from "@/lib/client";
 import { AppShell, requestSyncRefresh } from "@/components/shell";
 import { Card, Chip, EmptyState, Avatar, Button, IconButton, Input, Modal } from "@/components/ui";
 import { ChatPane } from "@/components/chat";
@@ -178,6 +178,8 @@ function ChatPageInner() {
     const key = convKey(c);
     markLocallyRead(key);
     if (key !== urlKey) setPendingSelection({ key, from: paramString });
+    const endpoint = c.kind === "group" ? `/api/groups/${c.id}/messages` : `/api/dm/${c.id}/messages`;
+    void apiCached(endpoint).catch(() => {});
     // push (not replace) so hardware/browser back returns to the chat list
     router.push(c.kind === "group" ? `/chat?g=${c.id}` : `/chat?dm=${c.id}`, { scroll: false });
   }
@@ -206,6 +208,7 @@ function ChatPageInner() {
                   <button
                     onClick={() => {
                       setPendingSelection(null);
+                      void apiCached(`/api/groups/${chat.groupId}/ai-chat`).catch(() => {});
                       router.push(`/chat?ai=${chat.groupId}`, { scroll: false });
                     }}
                     aria-current={active ? "true" : undefined}
