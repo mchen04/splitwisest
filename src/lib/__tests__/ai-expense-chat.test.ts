@@ -2006,4 +2006,57 @@ describe("draft amount reload", () => {
     const page = await loadConversationMessages(4, 7, 1, 50);
     expect(page.messages[0].body).toBe("Here is a draft for Coffee at $18.50.");
   });
+
+  it("keeps receipt line items after reload when the receipt turn proposed a draft", async () => {
+    db.sql.mockImplementation((strings: TemplateStringsArray) => {
+      const text = strings.join("?");
+      if (text.includes("SELECT m.id, m.role")) {
+        return Promise.resolve([{
+          id: 10, role: "assistant", body: "stale", status: "complete",
+          created_at: "2026-12-05T00:00:00Z", evidence_links: [], evidence_refs: [], source_refs: [{ ref: "group:7", groupId: 7 }],
+          ledger_check: {
+            version: 2, subjects: [], hiddenCount: 0, unsupported: [],
+            explanation: "Harbor Lights Diner\nLine items:\n- Tacos $12.00\n- Coffee $3.50\nTotal $16.74",
+            draftAmount: { amountCents: 1674, currency: "USD" },
+            receiptRead: true,
+          },
+          app_event: null, attachments: [], proposal_draft_id: null, proposal_state: null,
+          proposal_draft_json: null, proposal_json: null, proposal_expense_id: null,
+          proposal_superseded: null, proposal_saved: null,
+        }]);
+      }
+      if (text.includes("SELECT g.id FROM groups g")) return Promise.resolve([{ id: 7 }]);
+      return Promise.resolve([]);
+    });
+    const page = await loadConversationMessages(4, 7, 1, 50);
+    expect(page.messages[0].body).toContain("Tacos $12.00");
+    expect(page.messages[0].body).toContain("Coffee $3.50");
+    expect(page.messages[0].body).toContain("Total $16.74");
+    expect(page.messages[0].body).not.toContain("The amount was not shown because it was not read from the ledger.");
+  });
+
+  it("still strips unseen money after reload for a text-only draft turn", async () => {
+    db.sql.mockImplementation((strings: TemplateStringsArray) => {
+      const text = strings.join("?");
+      if (text.includes("SELECT m.id, m.role")) {
+        return Promise.resolve([{
+          id: 10, role: "assistant", body: "stale", status: "complete",
+          created_at: "2026-12-05T00:00:00Z", evidence_links: [], evidence_refs: [], source_refs: [{ ref: "group:7", groupId: 7 }],
+          ledger_check: {
+            version: 2, subjects: [], hiddenCount: 0, unsupported: [],
+            explanation: "Here is a draft for Coffee at $18.50. A mystery charge of $95.00 was not read.",
+            draftAmount: { amountCents: 1850, currency: "USD" },
+          },
+          app_event: null, attachments: [], proposal_draft_id: null, proposal_state: null,
+          proposal_draft_json: null, proposal_json: null, proposal_expense_id: null,
+          proposal_superseded: null, proposal_saved: null,
+        }]);
+      }
+      if (text.includes("SELECT g.id FROM groups g")) return Promise.resolve([{ id: 7 }]);
+      return Promise.resolve([]);
+    });
+    const page = await loadConversationMessages(4, 7, 1, 50);
+    expect(page.messages[0].body).toContain("$18.50");
+    expect(page.messages[0].body).not.toContain("$95.00");
+  });
 });

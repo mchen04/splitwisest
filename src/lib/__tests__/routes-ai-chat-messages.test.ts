@@ -1200,6 +1200,96 @@ describe("required turn records at save", () => {
     expect(assistant.body).not.toContain("$12.00");
     expect(assistant.ledgerCheck).toBeNull();
   });
+
+  it("keeps receipt line items and totals when the turn read no ledger records", async () => {
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
+    mocks.runToolLoop.mockResolvedValue({
+      content: "Harbor Lights Diner\nDate: Dec 4\nLine items:\n- Tacos $12.00\n- Coffee $3.50\nSubtotal $15.50\nTax $1.24\nTotal $16.74",
+      meta,
+      toolCalls: [],
+      refs: new Map(),
+      subjects: [],
+      rounds: 1,
+      durationMs: 5,
+    });
+    const response = await POST(requestWithFiles([
+      { name: "receipt.png", type: "image/png", bytes: png },
+    ], "Read this receipt", "11111111-1111-4111-8111-111111111111"), context);
+    expect(response.status).toBe(200);
+    const assistant = mocks.finalizeAssistantReply.mock.calls.at(-1)![0];
+    expect(assistant.body).toContain("Tacos $12.00");
+    expect(assistant.body).toContain("Coffee $3.50");
+    expect(assistant.body).toContain("Total $16.74");
+    expect(assistant.body).not.toContain("The amount was not shown because it was not read from the ledger.");
+    expect(assistant.ledgerCheck).toBeNull();
+  });
+
+  it("keeps receipt line items when the same turn proposes a draft", async () => {
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
+    mocks.runToolLoop.mockResolvedValue({
+      content: "Harbor Lights Diner\nLine items:\n- Tacos $12.00\n- Coffee $3.50\nTotal $16.74",
+      meta,
+      toolCalls: [{ round: 1, name: "propose_expense_draft", args: {}, ok: true, rowCount: 1, refs: [], ms: 1, error: null }],
+      refs: new Map(),
+      subjects: [],
+      proposedDraftId: 9,
+      rounds: 2,
+      durationMs: 5,
+    });
+    mocks.loadActiveDraft.mockResolvedValue({
+      id: 9,
+      fields: { title: "Harbor Lights Diner", amountCents: 1674, currency: "USD", date: "2026-12-04", payerId: 1, participants: [{ userId: 1 }] },
+      sourceRefs: [],
+    });
+    mocks.accessibleRefs.mockResolvedValue(new Set(["group:7"]));
+    const response = await POST(requestWithFiles([
+      { name: "receipt.png", type: "image/png", bytes: png },
+    ], "Read this receipt", "11111111-1111-4111-8111-111111111111"), context);
+    expect(response.status).toBe(200);
+    const assistant = mocks.finalizeAssistantReply.mock.calls.at(-1)![0];
+    expect(assistant.body).toContain("Tacos $12.00");
+    expect(assistant.body).toContain("Coffee $3.50");
+    expect(assistant.body).toContain("Total $16.74");
+    expect(assistant.body).not.toContain("The amount was not shown because it was not read from the ledger.");
+    expect(assistant.ledgerCheck).toMatchObject({
+      subjects: [],
+      draftAmount: { amountCents: 1674, currency: "USD" },
+      receiptRead: true,
+    });
+  });
+
+  it("still enforces ledger facts when a receipt turn reads ledger records", async () => {
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
+    const lunch = {
+      kind: "record" as const, id: "r9", recordKind: "expense", recordId: 9, title: "Lunch",
+      date: "2026-12-04", group: { id: 7, name: "Eaters" }, currency: "USD", amountCents: 3500,
+      payer: { id: 1, name: "Mia" }, shares: [], href: "/groups/7?expense=9", receiptHref: null,
+    };
+    mocks.runToolLoop.mockResolvedValue({
+      content: "Receipt line items:\n- Tacos $12.00\nTotal $16.74",
+      meta,
+      toolCalls: [{ round: 1, name: "get_record", args: {}, ok: true, rowCount: 1, refs: ["expense:9"], ms: 1, error: null }],
+      refs: new Map([["expense:9", {
+        ref: "expense:9", kind: "expense" as const, label: "Lunch", href: "/groups/7?expense=9",
+        recordId: 9, groupId: 7,
+      }]]),
+      subjects: [lunch],
+      rounds: 1,
+      durationMs: 5,
+    });
+    mocks.accessibleRefs.mockResolvedValue(new Set(["expense:9", "person:1", "group:7"]));
+    const response = await POST(requestWithFiles([
+      { name: "receipt.png", type: "image/png", bytes: png },
+    ], "Read this receipt", "11111111-1111-4111-8111-111111111111"), context);
+    expect(response.status).toBe(200);
+    const assistant = mocks.finalizeAssistantReply.mock.calls.at(-1)![0];
+    expect(assistant.body).toContain("Lunch, $35.00, paid by Mia");
+    expect(assistant.body).not.toContain("Tacos $12.00");
+    expect(assistant.ledgerCheck).toMatchObject({
+      subjects: [expect.objectContaining({ recordId: 9 })],
+    });
+    expect(assistant.ledgerCheck.receiptRead).toBeUndefined();
+  });
 });
 
 describe("server-written ledger answers", () => {

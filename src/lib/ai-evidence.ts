@@ -130,6 +130,7 @@ export interface LedgerBreakdown {
   coverageNote?: string;
   answer?: ComposedAnswerRecord;
   draftAmount?: { amountCents: number; currency: string };
+  receiptRead?: boolean;
 }
 
 function hashId(prefix: string, identity: string): string {
@@ -740,8 +741,13 @@ export function composeFactAnswer(
   subjects: EvidenceSubject[],
   userMessage = "",
   typedAmounts: { amountCents: number; currency: string }[] = [],
-  viewerId?: number
+  viewerId?: number,
+  preserveUnreadText = false
 ): { body: string; removedMoney: boolean; explanation: string } {
+  if (preserveUnreadText && subjects.length === 0) {
+    const body = stripMarkerTokens(modelText).trim();
+    return { body, removedMoney: false, explanation: body };
+  }
   if (subjects.length === 0 && modelText.includes("?")) {
     const asked = extractMoneyMentions(modelText);
     const spoken = extractMoneyMentions(userMessage);
@@ -1178,5 +1184,6 @@ export function storedBreakdown(raw: Record<string, unknown>): LedgerBreakdown |
         },
       }
       : {}),
+    ...(raw.receiptRead === true ? { receiptRead: true } : {}),
   };
 }
