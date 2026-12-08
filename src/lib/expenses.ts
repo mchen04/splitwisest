@@ -687,12 +687,19 @@ export async function updateExpenseWithActivity(
 }
 
 export async function updateExpenseByIdWithActivity(
-  expenseId: number,
-  user: { id: number; displayName: string },
-  input: ExpenseInput
+  token: string,
+  rawExpenseId: string,
+  input: ExpenseInput | null,
+  invalid?: unknown,
 ) {
-  if (!input.expectedUpdatedAt) badRequest("Expense changed, refresh and try again");
-  const [, rows] = await sql.transaction((tx) => [
+  const parsed = Number(rawExpenseId);
+  const validId = Number.isInteger(parsed);
+  const expenseId = validId ? parsed : -1;
+  const viewer = sql`(SELECT s.user_id FROM sessions s JOIN users u ON u.id = s.user_id
+    WHERE s.token = ${token} AND s.expires_at > now() AND u.deleted_at IS NULL)`;
+  const [users, , rows] = await sql.transaction((tx) => [
+    tx`SELECT u.id, u.username, u.display_name, u.invite_code
+      FROM (${viewer}) v JOIN users u ON u.id = v.user_id`,
     tx`SELECT pg_advisory_xact_lock(e.group_id::int) FROM expenses e WHERE e.id = ${expenseId}`,
     tx`
     SELECT e.group_id, g.currency AS group_currency, e.amount_cents, e.currency, e.unit_id,
@@ -700,12 +707,21 @@ export async function updateExpenseByIdWithActivity(
       to_char(e.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS updated_at,
       EXISTS (
         SELECT 1 FROM group_members
-        WHERE group_id = e.group_id AND user_id = ${user.id}
+        WHERE group_id = e.group_id AND user_id = ${viewer}
       ) AS is_member
     FROM expenses e
     JOIN groups g ON g.id = e.group_id
     WHERE e.id = ${expenseId}`,
   ]);
+  const user = users[0];
+  if (!user) throw new AuthError();
+  await markSessionOwner(Number(user.id));
+  if (!validId) notFound();
+  if (!input) {
+    if (invalid) throw invalid;
+    badRequest("Invalid expense");
+  }
+  if (!input.expectedUpdatedAt) badRequest("Expense changed, refresh and try again");
   if (rows.length === 0) notFound("Expense not found");
   const e = rows[0];
   if (!e.is_member) forbidden();
@@ -715,7 +731,8 @@ export async function updateExpenseByIdWithActivity(
   const unitId = input.unitId === undefined
     ? (e.unit_id === null ? null : Number(e.unit_id))
     : input.unitId;
-  await updateExpenseWithActivity(expenseId, Number(e.group_id), e.group_currency as string, user, { ...input, unitId }, {
+  await updateExpenseWithActivity(expenseId, Number(e.group_id), e.group_currency as string,
+    { id: Number(user.id), displayName: String(user.display_name) }, { ...input, unitId }, {
     amountCents: Number(e.amount_cents),
     currency: e.currency as string,
     convertedCents: Number(e.converted_cents),
@@ -778,6 +795,31 @@ export async function deleteExpenseWithActivity(
     SELECT (SELECT count(*) FROM del)::int AS deleted`,
   ]);
   if (Number(rows[0]?.deleted ?? 0) === 0) badRequest("Expense changed, refresh and try again");
+}
+
+export async function loadExpenseForViewer(token: string, rawExpenseId: string) {
+  const parsed = Number(rawExpenseId);
+  const expenseId = Number.isInteger(parsed) ? parsed : -1;
+  const viewer = sql`(SELECT s.user_id FROM sessions s JOIN users u ON u.id = s.user_id
+    WHERE s.token = ${token} AND s.expires_at > now() AND u.deleted_at IS NULL)`;
+  const [users, rows] = await sql.transaction((tx) => [
+    tx`SELECT u.id, u.username, u.display_name, u.invite_code
+      FROM (${viewer}) v JOIN users u ON u.id = v.user_id`,
+    tx`SELECT e.*, gu.name AS unit_name,
+      EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = e.group_id AND gm.user_id = ${viewer}) AS is_member
+      FROM expenses e
+      LEFT JOIN group_units gu ON gu.id = e.unit_id
+      WHERE e.id = ${expenseId}`,
+  ]);
+  const user = users[0];
+  if (!user) throw new AuthError();
+  await markSessionOwner(Number(user.id));
+  if (rows.length === 0) notFound("Expense not found");
+  if (!rows[0].is_member) forbidden();
+  return {
+    user: { id: Number(user.id), displayName: String(user.display_name) },
+    expense: rows[0],
+  };
 }
 
 export async function insertExpenseComment(

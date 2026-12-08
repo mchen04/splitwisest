@@ -64,13 +64,11 @@ export function mapNotification(row: Record<string, unknown>, viewerId?: number)
     createdAt: String(row.created_at), readAt: row.read_at ? String(row.read_at) : null };
 }
 
-export async function notificationSettings(userId: number) {
-  const [prefs, devices] = await sql.transaction((tx) => [
-    tx`SELECT push_enabled, categories FROM notification_preferences WHERE user_id = ${userId}`,
-    tx`SELECT s.id, s.label, s.updated_at FROM push_subscriptions s
-      JOIN sessions sess ON sess.token = s.session_token AND sess.expires_at > now()
-      WHERE s.user_id = ${userId} ORDER BY s.updated_at DESC`,
-  ]);
+export function notificationSettingsPayload(
+  userId: number,
+  prefs: { push_enabled?: unknown; categories?: Record<string, boolean> | null }[],
+  devices: Record<string, unknown>[],
+) {
   const categories = Object.fromEntries(Object.keys(NOTIFICATION_CATEGORIES).map((key) =>
     [key, prefs[0]?.categories?.[key] !== false])) as Record<NotificationCategory, boolean>;
   return {
@@ -78,6 +76,16 @@ export async function notificationSettings(userId: number) {
     devices: devices.map((d) => ({ id: Number(d.id), label: String(d.label), updatedAt: String(d.updated_at) })),
     publicKey: pushAllowedFor(userId) ? pushKeys()?.publicKey ?? null : null,
   };
+}
+
+export async function notificationSettings(userId: number) {
+  const [prefs, devices] = await sql.transaction((tx) => [
+    tx`SELECT push_enabled, categories FROM notification_preferences WHERE user_id = ${userId}`,
+    tx`SELECT s.id, s.label, s.updated_at FROM push_subscriptions s
+      JOIN sessions sess ON sess.token = s.session_token AND sess.expires_at > now()
+      WHERE s.user_id = ${userId} ORDER BY s.updated_at DESC`,
+  ]);
+  return notificationSettingsPayload(userId, prefs, devices);
 }
 
 export async function notificationSessionToken(): Promise<string> {

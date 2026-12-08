@@ -30,13 +30,20 @@ export function clientIp(req: NextRequest): string {
   return "unknown";
 }
 
-export async function assertAuthRateLimit(req: NextRequest, action: string, accountKey: string) {
+export async function assertAuthRateLimit(
+  req: NextRequest,
+  action: string,
+  accountKey: string,
+  viewer?: ReturnType<typeof sql>,
+) {
   const ipKey = clientIp(req);
   const normalizedAccount = accountKey.trim().toLowerCase() || "unknown";
+  const guard = viewer === undefined ? sql`TRUE` : sql`${viewer} IS NOT NULL`;
   const [ipRows, accountRows] = await sql.transaction((tx) => [
     tx`
       INSERT INTO auth_rate_limits (scope, key, window_start, attempts)
-      VALUES (${`${action}:ip`}, ${ipKey}, now(), 1)
+      SELECT ${`${action}:ip`}::text, ${ipKey}::text, now(), 1
+      WHERE ${guard}
       ON CONFLICT (scope, key) DO UPDATE SET
         window_start = CASE
           WHEN auth_rate_limits.window_start < now() - ${`${WINDOW_SECONDS} seconds`}::interval THEN now()
@@ -49,7 +56,8 @@ export async function assertAuthRateLimit(req: NextRequest, action: string, acco
       RETURNING attempts`,
     tx`
       INSERT INTO auth_rate_limits (scope, key, window_start, attempts)
-      VALUES (${`${action}:account`}, ${normalizedAccount}, now(), 1)
+      SELECT ${`${action}:account`}::text, ${normalizedAccount}::text, now(), 1
+      WHERE ${guard}
       ON CONFLICT (scope, key) DO UPDATE SET
         window_start = CASE
           WHEN auth_rate_limits.window_start < now() - ${`${WINDOW_SECONDS} seconds`}::interval THEN now()
