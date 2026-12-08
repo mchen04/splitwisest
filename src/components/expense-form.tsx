@@ -63,6 +63,16 @@ export function loadedExpenseFields(
   };
 }
 
+function changedExpenseFields(current: ExpenseFields, initial: ExpenseFields): Partial<ExpenseFields> {
+  const changed: Partial<ExpenseFields> = {};
+  for (const key of Object.keys(initial) as (keyof ExpenseFields)[]) {
+    if (JSON.stringify(current[key]) !== JSON.stringify(initial[key])) {
+      (changed as Record<string, unknown>)[key] = current[key];
+    }
+  }
+  return changed;
+}
+
 interface Category {
   id: number;
   name: string;
@@ -276,6 +286,7 @@ export function ExpenseForm({
   const cycle = useRef(0);
   const shownGroup = useRef(groupId);
   const wasDataLoading = useRef(dataLoading);
+  const initialBlankFields = useRef<ExpenseFields | null>(null);
   const groupChips = useRef<HTMLDivElement>(null);
   const filePreviews = useMemo(
     () => files.map((file) => file.type.startsWith("image/") ? URL.createObjectURL(file) : null),
@@ -411,6 +422,7 @@ export function ExpenseForm({
         tipRate: "20",
       };
     }
+    initialBlankFields.current = !existing && dataLoading ? fields : null;
     const draft = canPersistExpenseDraft(meId, dataLoading) ? readExpenseDraft(meId) : null;
     const restore = draft && (existing
       ? draft.mode === "edit" && draft.expenseId === existing.id && draft.updatedAt === existing.updatedAt
@@ -428,7 +440,15 @@ export function ExpenseForm({
     const wasLoading = wasDataLoading.current;
     wasDataLoading.current = dataLoading;
     if (!open || !wasLoading || dataLoading || existing) return;
-    applyFields(loadedExpenseFields(fieldsRef.current, groupCurrency, meId, members));
+    const initial = initialBlankFields.current;
+    const current = fieldsRef.current;
+    const draft = meId === 0 ? null : readExpenseDraft(meId);
+    const saved = draft && draft.mode === "new" && draft.groupId === groupId ? draft : null;
+    applyFields(saved
+      ? { ...saved.fields, ...(initial ? changedExpenseFields(current, initial) : {}) }
+      : loadedExpenseFields(current, groupCurrency, meId, members));
+    if (saved) setRestored(true);
+    initialBlankFields.current = null;
     cycle.current++;
     setBaseline({
       cycle: cycle.current,
@@ -452,7 +472,7 @@ export function ExpenseForm({
         tipRate: "20",
       } satisfies ExpenseFields),
     });
-  }, [open, dataLoading, existing, groupCurrency, meId, members]);
+  }, [open, dataLoading, existing, groupId, groupCurrency, meId, members]);
 
   useEffect(() => {
     if (!open || !baseline || baseline.cycle !== cycle.current || !canPersistExpenseDraft(meId, dataLoading)) return;
