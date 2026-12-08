@@ -3,10 +3,9 @@ import { readGroup } from "@/app/api/_lib/read-group";
 import { NextRequest, NextResponse } from "next/server";
 import { sql } from "@/lib/db";
 import { handler, intParam, likeEscape, dateParam } from "@/lib/api";
-import { requireUser } from "@/lib/auth";
-import { createExpenseWithActivity, ExpenseBody, materializeRecurring } from "@/lib/expenses";
+import { requireSessionToken } from "@/lib/auth";
+import { createExpenseForViewer, ExpenseBody, materializeRecurring } from "@/lib/expenses";
 import { finishGroupExpensePage, groupExpensePage } from "@/lib/group-expense-page";
-import { parseGroupId, requireGroupMember } from "@/lib/groups";
 import { versionToken } from "@/lib/versions";
 
 type Ctx = { params: Promise<{ id: string }> };
@@ -136,11 +135,14 @@ export const GET = privateHandler(async (req: NextRequest, { params }: Ctx) => {
 });
 
 export const POST = handler(async (req: NextRequest, { params }: Ctx) => {
-  const user = await requireUser();
-  const groupId = parseGroupId((await params).id);
-  const group = await requireGroupMember(groupId, user.id);
-
-  const input = ExpenseBody.parse(await req.json());
-  const expenseId = await createExpenseWithActivity(groupId, group.currency, user, input);
-  return NextResponse.json({ id: expenseId });
+  const token = await requireSessionToken();
+  const rawGroupId = (await params).id;
+  const parsed = ExpenseBody.safeParse(await req.json().catch(() => null));
+  const created = await createExpenseForViewer(
+    token,
+    rawGroupId,
+    parsed.success ? parsed.data : null,
+    parsed.success ? undefined : parsed.error,
+  );
+  return NextResponse.json(created);
 });

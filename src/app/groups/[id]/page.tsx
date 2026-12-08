@@ -106,7 +106,8 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
   const [loadingGroupBalances, setLoadingGroupBalances] = useState(false);
   const { data: groupBalancesData, error: groupBalancesError, settled: groupBalancesSettled,
     reloadFresh: reloadGroupBalancesFresh, reloadFreshCoalesced: pollGroupBalanceList } = useApiData<GroupBalancePage>(
-    `/api/groups/${groupId}/group-balances?limit=50`, 0, { sync: false });
+    `/api/groups/${groupId}/group-balances?limit=50`, 0,
+    { sync: false, enabled: tab === "balances" || groupBalanceOpen || Boolean(editingGroupBalance) });
   // Each tick asks for the group's content fingerprints and refetches only the
   // detail or list whose fingerprint differs from the one it was served with.
   // Responses carry a fingerprint no newer than their data, so a missed, failed,
@@ -132,7 +133,8 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
   }, [groupId, detail, detailSettled, groupBalancesData, groupBalancesSettled, pollBalancePreview, pollGroupBalanceList]);
   useSync((c, prev) => {
     if (groupBalanceOpen) pollBalancePreview();
-    if (c.activityCursor !== prev.activityCursor) pollGroupBalanceList();
+    if (c.activityCursor !== prev.activityCursor &&
+      (tab === "balances" || groupBalanceOpen || editingGroupBalance)) pollGroupBalanceList();
     if (versionCheck.current) return;
     versionCheck.current = true;
     const tickGroup = groupId;
@@ -1325,7 +1327,7 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
               existing={editing}
               open={expenseOpen}
               onClose={() => setExpenseOpen(false)}
-              onSaved={refreshAll}
+              onSaved={editing ? refreshAll : refreshBalancePreview}
               onCategoryAdded={reloadCategories}
               units={detail.units}
               onUnitAdded={loadDetail}

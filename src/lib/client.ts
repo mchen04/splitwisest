@@ -12,7 +12,7 @@ export class ApiClientError extends Error {
 
 export async function api<T = unknown>(
   path: string,
-  opts: { method?: string; body?: unknown; form?: FormData } = {}
+  opts: { method?: string; body?: unknown; form?: FormData; sync?: boolean } = {}
 ): Promise<T> {
   const method = opts.method ?? (opts.body || opts.form ? "POST" : "GET");
   const res = await fetch(path, {
@@ -28,11 +28,16 @@ export async function api<T = unknown>(
   }
   const json = await res.json().catch(() => ({}));
   if (!res.ok) throw new ApiClientError(json.error ?? "Request failed", res.status);
+  if (method !== "GET") applyWriteResult(path, json);
+  const confirmedWrite = (json as { expense?: unknown; message?: unknown } | null);
+  const suppressesSync = opts.sync === false
+    || (!!confirmedWrite?.expense && /^\/api\/groups\/\d+\/expenses$/.test(path))
+    || (!!confirmedWrite?.message && /^\/api\/(groups\/\d+|dm\/\d+)\/messages$/.test(path));
   // The read cache is only a stale-while-revalidate paint layer — apiCached
   // always fetches fresh — so mutations don't need to clear it (doing so made
   // remounting shells flash empty). Auth changes do clear it, so one account's
   // data never paints for another.
-  if (method !== "GET") {
+  if (method !== "GET" && !suppressesSync) {
     // Keep stale values available for paint, but force the next read to reach
     // the server. Authentication changes must remove the previous owner data.
     for (const key of cacheTimes.keys()) cacheTimes.set(key, 0);
@@ -60,6 +65,7 @@ const cacheTimes = new Map<string, number>();
 const cacheStoredAt = new Map<string, number>();
 const inflight = new Map<string, Promise<unknown>>();
 const requestGeneration = new Map<string, number>();
+const readUpdateListeners = new Set<(path: string) => void>();
 let cacheEpoch = 0;
 const READ_CACHE_KEY = "splitwisest.read-cache.v1";
 const CACHE_OWNER_COOKIE = "sw_cache_owner";
@@ -207,6 +213,35 @@ export function forgetReads(paths: string[]) {
   persistReadCache();
 }
 
+function subscribeReadUpdates(listener: (path: string) => void) {
+  readUpdateListeners.add(listener);
+  return () => { readUpdateListeners.delete(listener); };
+}
+
+function applyWriteResult(path: string, json: unknown) {
+  const match = /^\/api\/groups\/(\d+)\/expenses$/.exec(path);
+  const expense = (json as { expense?: { id?: number } } | null)?.expense;
+  if (!match || !expense?.id) return;
+  const prefix = `/api/groups/${match[1]}/expenses?`;
+  for (const [key, value] of dataCache) {
+    if (!key.startsWith(prefix)) continue;
+    const params = new URLSearchParams(key.slice(prefix.length));
+    if ([...params.keys()].some((name) => name !== "limit")) continue;
+    const page = value as { expenses?: { id: number }[]; hasMore?: boolean };
+    dataCache.set(key, {
+      ...page,
+      expenses: [expense, ...(page.expenses ?? []).filter((item) => item.id !== expense.id)],
+    });
+    const now = Date.now();
+    cacheTimes.set(key, now);
+    cacheStoredAt.set(key, now);
+    requestGeneration.set(key, (requestGeneration.get(key) ?? 0) + 1);
+    inflight.delete(key);
+    for (const listener of [...readUpdateListeners]) listener(key);
+  }
+  scheduleCachePersist();
+}
+
 // Expense details are read from these. The record carries the version an edit
 // or delete must send, so a copy from before this client's own edit would show
 // the old values and get that delete refused as a conflicting change.
@@ -296,13 +331,7 @@ export function markRead(scope: string, lastId: number): Promise<void> {
   if (groupScope) {
     window.dispatchEvent(new CustomEvent("splitwisest:group-read", { detail: { groupId: Number(scope.slice("msg:group:".length)) } }));
   }
-  return api("/api/read", { body: { scope, lastId } }).then(() => {
-    if (groupScope) {
-      forgetReads(["/api/groups"]);
-      window.dispatchEvent(new Event("splitwisest:sync"));
-    }
-    requestSync(true);
-  }).catch(() => {});
+  return api("/api/read", { body: { scope, lastId }, sync: false }).then(() => {}).catch(() => {});
 }
 
 // --- Shared sync poller ----------------------------------------------------
@@ -533,6 +562,11 @@ export function useApiData<T>(
     const t = setTimeout(reload, debounceMs);
     return () => clearTimeout(t);
   }, [reload, debounceMs, enabled]);
+  useEffect(() => subscribeReadUpdates((updatedPath) => {
+    if (updatedPath !== path) return;
+    const next = dataCache.get(path) as T | undefined;
+    if (next !== undefined) setState({ path, data: next, error: null, status: 200, settled: true });
+  }), [path]);
   const syncKeys =
     opts.sync === false ? null : Array.isArray(opts.sync) ? opts.sync : opts.sync ? [opts.sync] : null;
   useSync(
