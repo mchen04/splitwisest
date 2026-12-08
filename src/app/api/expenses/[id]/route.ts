@@ -2,10 +2,10 @@ import { privateHandler, privateJson } from "@/app/api/_lib/private-json";
 import { readSession } from "@/app/api/_lib/read-session";
 import { NextRequest, NextResponse } from "next/server";
 import { sql } from "@/lib/db";
-import { handler, notFound } from "@/lib/api";
+import { badRequest, forbidden, handler, notFound } from "@/lib/api";
 import { requireSessionToken, requireUser } from "@/lib/auth";
 import {
-  assertExpenseAccess, deleteExpenseWithActivity, ExpenseBody, loadExpenseForViewer,
+  assertExpenseAccess, deleteExpenseForViewer, ExpenseBody,
   updateExpenseByIdWithActivity,
 } from "@/lib/expenses";
 import { versionToken } from "@/lib/versions";
@@ -85,18 +85,10 @@ export const PATCH = handler(async (req: NextRequest, { params }: Ctx) => {
 export const DELETE = handler(async (req: NextRequest, { params }: Ctx) => {
   const token = await requireSessionToken();
   const rawId = (await params).id;
-  const { user, expense: e } = await loadExpenseForViewer(token, rawId);
-  const id = Number(rawId);
   const expectedUpdatedAt = req.nextUrl.searchParams.get("expectedUpdatedAt") ?? undefined;
-  await deleteExpenseWithActivity({
-    id,
-    groupId: Number(e.group_id),
-    title: e.title,
-    amountCents: Number(e.amount_cents),
-    currency: e.currency,
-    unitId: e.unit_id === null ? null : Number(e.unit_id),
-    unitName: e.unit_name ?? null,
-    expectedUpdatedAt,
-  }, user);
+  const result = await deleteExpenseForViewer(token, rawId, expectedUpdatedAt);
+  if (!result.existed) notFound("Expense not found");
+  if (!result.isMember) forbidden();
+  if (!expectedUpdatedAt || !result.deleted) badRequest("Expense changed, refresh and try again");
   return NextResponse.json({ ok: true });
 });

@@ -4,9 +4,8 @@ import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { sql } from "@/lib/db";
 import { handler, badRequest, forbidden, intParam } from "@/lib/api";
-import { requireUser } from "@/lib/auth";
-import { recordDirectSettlement, settlementFields } from "@/lib/settlements";
-import { canSettleDirectly } from "@/lib/relationships";
+import { requireSessionToken } from "@/lib/auth";
+import { recordDirectSettlementForViewer, settlementFields } from "@/lib/settlements";
 import { versionToken } from "@/lib/versions";
 
 // Payment history involving the caller, optionally narrowed to one friend.
@@ -56,25 +55,23 @@ const Body = z.object({
 });
 
 export const POST = handler(async (req: NextRequest) => {
-  const user = await requireUser();
-  const body = Body.parse(await req.json());
-  if (body.friendId === user.id) badRequest("Cannot settle with yourself");
-  if (!(await canSettleDirectly(user.id, body.friendId))) forbidden("You are not friends with this user");
-
-  const payerId = body.direction === "i-paid" ? user.id : body.friendId;
-  const recipientId = body.direction === "i-paid" ? body.friendId : user.id;
-  const settlement = await recordDirectSettlement(
-    user.id,
-    {
-      payerId,
-      recipientId,
-      amountCents: body.amountCents,
-      currency: body.currency,
-      unitId: body.unitId,
-      date: body.date,
-      note: body.note,
-    },
-    body.settleFullBalance
-  );
+  const token = await requireSessionToken();
+  const parsed = Body.safeParse(await req.json().catch(() => null));
+  if (!parsed.success) {
+    await readSession(() => []);
+    throw parsed.error;
+  }
+  const body = parsed.data;
+  const settlement = await recordDirectSettlementForViewer(token, {
+    friendId: body.friendId,
+    direction: body.direction,
+    amountCents: body.amountCents,
+    currency: body.currency,
+    unitId: body.unitId,
+    date: body.date,
+    note: body.note,
+  }, body.settleFullBalance);
+  if (settlement.self) badRequest("Cannot settle with yourself");
+  if (settlement.forbidden) forbidden("You are not friends with this user");
   return NextResponse.json({ id: settlement.id, updatedAt: settlement.updatedAt });
 });

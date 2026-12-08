@@ -1,19 +1,16 @@
-import { sql } from "./db";
-import { orderedPair } from "./relationships";
+import type { NeonQueryFunctionInTransaction } from "@neondatabase/serverless";
 
-export async function upsertNudge({
-  fromId,
-  toId,
-  groupId,
-  note,
-}: {
-  fromId: number;
-  toId: number;
-  groupId: number | null;
-  note: string;
-}): Promise<number | null> {
+type SqlExpr = number | ReturnType<typeof import("./db").sql>;
+
+export function nudgeStatements(
+  tx: NeonQueryFunctionInTransaction<false, false>,
+  fromId: SqlExpr,
+  toId: number,
+  groupId: number | null,
+  note: string,
+) {
   if (groupId !== null) {
-    const [, rows] = await sql.transaction((tx) => [
+    return [
       tx`SELECT pg_advisory_xact_lock(${groupId}::int)`,
       tx`
       WITH authorized AS (
@@ -48,19 +45,18 @@ export async function upsertNudge({
       SELECT id FROM upd
       UNION ALL
       SELECT id FROM ins`,
-    ]);
-    return rows[0] ? Number(rows[0].id) : null;
+    ];
   }
 
-  const [a, b] = orderedPair(fromId, toId);
-  const [, rows] = await sql.transaction((tx) => [
-    tx`SELECT pg_advisory_xact_lock(${a}::int, ${b}::int)`,
+  return [
+    tx`SELECT pg_advisory_xact_lock(LEAST(${fromId}::bigint, ${toId}::bigint)::int, GREATEST(${fromId}::bigint, ${toId}::bigint)::int)`,
     tx`
     WITH authorized AS (
       SELECT 1
       WHERE EXISTS (
         SELECT 1 FROM friendships
-        WHERE user_a = ${a} AND user_b = ${b}
+        WHERE user_a = LEAST(${fromId}::bigint, ${toId}::bigint)
+          AND user_b = GREATEST(${fromId}::bigint, ${toId}::bigint)
       )
     ),
     existing AS (
@@ -84,6 +80,5 @@ export async function upsertNudge({
     SELECT id FROM upd
     UNION ALL
     SELECT id FROM ins`,
-  ]);
-  return rows[0] ? Number(rows[0].id) : null;
+  ];
 }

@@ -141,3 +141,56 @@ export async function deleteExpenseAttachment(
   if (!rows[0]?.existed) return "not-found";
   return rows[0].deleted ? "deleted" : "forbidden";
 }
+
+export async function deleteExpenseAttachmentForViewer(
+  token: string,
+  attachmentId: number
+): Promise<"deleted" | "forbidden" | "not-found" | "unauthenticated"> {
+  const viewer = sql`(SELECT s.user_id FROM sessions s JOIN users u ON u.id = s.user_id
+    WHERE s.token = ${token} AND s.expires_at > now() AND u.deleted_at IS NULL)`;
+  const [users, , rows] = await sql.transaction((tx) => [
+    tx`SELECT u.id, u.username, u.display_name, u.invite_code
+      FROM (${viewer}) v JOIN users u ON u.id = v.user_id`,
+    tx`
+    SELECT pg_advisory_xact_lock(e.group_id::int)
+    FROM attachments a
+    JOIN expenses e ON e.id = a.expense_id
+    WHERE a.id = ${attachmentId}`,
+    tx`
+    WITH attachment_row AS (
+      SELECT a.id, e.group_id, e.id AS expense_id
+      FROM attachments a
+      JOIN expenses e ON e.id = a.expense_id
+      WHERE a.id = ${attachmentId}
+    ),
+    authorized AS (
+      SELECT id
+      FROM attachment_row
+      WHERE EXISTS (
+        SELECT 1 FROM group_members
+        WHERE group_id = attachment_row.group_id AND user_id = ${viewer}
+      )
+    ),
+    deleted AS (
+      DELETE FROM attachments a
+      USING authorized
+      WHERE a.id = authorized.id
+      RETURNING a.id
+    ), activity_row AS (
+      INSERT INTO activity(group_id, actor_id, type, summary, data)
+      SELECT ar.group_id, ${viewer}, 'expense.receipt_removed', u.display_name || ' removed a receipt',
+        jsonb_build_object('expenseId', ar.expense_id, 'actionText', 'removed a receipt')
+      FROM attachment_row ar, deleted, users u WHERE u.id = ${viewer}
+      RETURNING id
+    )
+    SELECT
+      EXISTS (SELECT 1 FROM attachment_row) AS existed,
+      EXISTS (SELECT 1 FROM authorized) AS authorized,
+      EXISTS (SELECT 1 FROM deleted) AS deleted`,
+  ]);
+  const user = users[0];
+  if (!user) return "unauthenticated";
+  await markSessionOwner(Number(user.id));
+  if (!rows[0]?.existed) return "not-found";
+  return rows[0].deleted ? "deleted" : "forbidden";
+}

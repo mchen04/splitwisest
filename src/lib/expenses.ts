@@ -822,6 +822,87 @@ export async function loadExpenseForViewer(token: string, rawExpenseId: string) 
   };
 }
 
+export async function deleteExpenseForViewer(
+  token: string,
+  rawExpenseId: string,
+  expectedUpdatedAt: string | undefined,
+) {
+  const parsed = Number(rawExpenseId);
+  const expenseId = Number.isInteger(parsed) ? parsed : -1;
+  const viewer = sql`(SELECT s.user_id FROM sessions s JOIN users u ON u.id = s.user_id
+    WHERE s.token = ${token} AND s.expires_at > now() AND u.deleted_at IS NULL)`;
+  const [users, , rows] = await sql.transaction((tx) => [
+    tx`SELECT u.id, u.username, u.display_name, u.invite_code
+      FROM (${viewer}) v JOIN users u ON u.id = v.user_id`,
+    tx`SELECT pg_advisory_xact_lock(group_id::int) FROM expenses WHERE id = ${expenseId}`,
+    tx`
+    WITH expense_row AS (
+      SELECT e.id, e.group_id, e.title, e.amount_cents, e.currency, e.unit_id, gu.name AS unit_name,
+        to_char(e.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS updated_at_token
+      FROM expenses e
+      LEFT JOIN group_units gu ON gu.id = e.unit_id
+      WHERE e.id = ${expenseId}
+    ),
+    member_ok AS (
+      SELECT 1 FROM expense_row er
+      WHERE EXISTS (
+        SELECT 1 FROM group_members gm
+        WHERE gm.group_id = er.group_id AND gm.user_id = ${viewer}
+      )
+      AND NOT EXISTS (
+        SELECT 1
+        FROM (
+          SELECT e.payer_id AS user_id
+          FROM expenses e
+          WHERE e.id = er.id AND e.group_id = er.group_id
+          UNION
+          SELECT es.user_id
+          FROM expense_shares es
+          JOIN expenses e ON e.id = es.expense_id
+          WHERE e.id = er.id AND e.group_id = er.group_id
+        ) existing_participants
+        WHERE NOT EXISTS (
+          SELECT 1 FROM group_members gm
+          WHERE gm.group_id = er.group_id AND gm.user_id = existing_participants.user_id
+        )
+      )
+    ),
+    del AS (
+      DELETE FROM expenses
+      USING member_ok, expense_row
+      WHERE expenses.id = expense_row.id
+        AND to_char(expenses.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') = ${expectedUpdatedAt ?? ""}
+      RETURNING expenses.id
+    ),
+    a AS (
+      INSERT INTO activity (group_id, actor_id, type, summary, data)
+      SELECT er.group_id, ${viewer}, 'expense.deleted',
+        (SELECT display_name FROM users WHERE id = ${viewer}) || ' deleted "' || er.title || '" (' ||
+          CASE WHEN er.unit_id IS NOT NULL AND er.unit_name IS NOT NULL
+            THEN trim(trailing '.' FROM trim(trailing '0' FROM to_char(er.amount_cents::numeric / 100, 'FM999999990.00'))) || ' ' || er.unit_name
+            ELSE er.currency || ' ' || trim(trailing '.' FROM trim(trailing '0' FROM to_char(er.amount_cents::numeric / 100, 'FM999999990.00')))
+          END || ')',
+        ${activityData({}, "deleted the expense")}::jsonb
+      FROM expense_row er, del
+      RETURNING 1
+    )
+    SELECT
+      EXISTS (SELECT 1 FROM expense_row) AS existed,
+      EXISTS (SELECT 1 FROM expense_row er WHERE EXISTS (
+        SELECT 1 FROM group_members gm WHERE gm.group_id = er.group_id AND gm.user_id = ${viewer}
+      )) AS is_member,
+      EXISTS (SELECT 1 FROM del) AS deleted`,
+  ]);
+  const user = users[0];
+  if (!user) throw new AuthError();
+  await markSessionOwner(Number(user.id));
+  return {
+    existed: Boolean(rows[0]?.existed) && Number(rows[0]?.existed) !== 0,
+    isMember: Boolean(rows[0]?.is_member) && Number(rows[0]?.is_member) !== 0,
+    deleted: Number(rows[0]?.deleted ?? 0) > 0,
+  };
+}
+
 export async function insertExpenseComment(
   expenseId: number,
   author: { id: number; displayName: string },

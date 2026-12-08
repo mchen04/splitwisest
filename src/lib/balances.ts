@@ -121,7 +121,7 @@ function friendGroupRows(
   return friendGroupRowsQuery(userId, friendFilter, query);
 }
 
-function groupObligationsSnapshot(
+export function groupObligationsSnapshot(
   groupRows: Record<string, unknown>[],
   userId: number,
   friendFilter: number | null

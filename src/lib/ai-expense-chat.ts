@@ -1,4 +1,5 @@
 import { sql } from "./db";
+import type { NeonQueryFunctionInTransaction } from "@neondatabase/serverless";
 import { badRequest, forbidden, notFound } from "./api";
 import { DomainError, invalidInput } from "./errors";
 import { ExpenseBody, validateExpenseActors, validateExpenseShares, type ExpenseInput } from "./expenses";
@@ -848,14 +849,14 @@ async function recheckDisplayEvidence(messages: AiChatMessage[], viewerId: numbe
   });
 }
 
-export async function loadConversationMessages(
+export function conversationMessagesQuery(
+  query: NeonQueryFunctionInTransaction<false, false>,
   conversationId: number,
-  groupId: number,
   viewerId: number,
-  limit = 50,
+  limit: number,
   beforeId: number | null = null
-): Promise<{ messages: AiChatMessage[]; hasMore: boolean }> {
-  const rows = await sql`
+) {
+  return query`
     SELECT m.id, m.role, m.body, m.status, m.created_at, m.source_refs, m.evidence_refs, m.ledger_check, m.app_event, m.client_request_id, m.claim_expires_at,
       CASE WHEN m.role = 'user' AND m.client_request_id IS NOT NULL THEN
         CASE
@@ -902,6 +903,25 @@ export async function loadConversationMessages(
       AND (${beforeId}::bigint IS NULL OR m.id < ${beforeId})
     ORDER BY m.id DESC
     LIMIT ${limit + 1}`;
+}
+
+export async function loadConversationMessages(
+  conversationId: number,
+  groupId: number,
+  viewerId: number,
+  limit = 50,
+  beforeId: number | null = null
+): Promise<{ messages: AiChatMessage[]; hasMore: boolean }> {
+  const rows = await conversationMessagesQuery(sql, conversationId, viewerId, limit, beforeId);
+  return mapConversationMessages(rows, groupId, viewerId, limit);
+}
+
+export async function mapConversationMessages(
+  rows: Awaited<ReturnType<typeof conversationMessagesQuery>>,
+  groupId: number,
+  viewerId: number,
+  limit: number,
+): Promise<{ messages: AiChatMessage[]; hasMore: boolean }> {
   const hasMore = rows.length > limit;
   const page = hasMore ? rows.slice(0, limit) : rows;
   const sourceRows = new Map(page.map((row) => [Number(row.id), row]));
@@ -1441,18 +1461,34 @@ export async function insertChatAttachment(args: {
   return Number(rows[0].id);
 }
 
-export async function loadActiveDraft(
+export function activeDraftQuery(
+  query: NeonQueryFunctionInTransaction<false, false>,
   conversationId: number,
   userId: number,
-  groupId: number
-): Promise<AiChatDraftResponse | null> {
-  const rows = await sql`
+) {
+  return query`
     SELECT id, group_id, state, draft_json, proposal, source_refs, attempt_token, receipt_message_id, confirm_request_id, confirmed_expense_id, created_at, updated_at,
       md5(draft_json::text) AS revision
     FROM ai_chat_drafts
     WHERE conversation_id = ${conversationId} AND user_id = ${userId} AND state = 'draft'
     ORDER BY id DESC
     LIMIT 1`;
+}
+
+export async function loadActiveDraft(
+  conversationId: number,
+  userId: number,
+  groupId: number
+): Promise<AiChatDraftResponse | null> {
+  const rows = await activeDraftQuery(sql, conversationId, userId);
+  return mapActiveDraft(rows, userId, groupId);
+}
+
+export async function mapActiveDraft(
+  rows: Awaited<ReturnType<typeof activeDraftQuery>>,
+  userId: number,
+  groupId: number,
+): Promise<AiChatDraftResponse | null> {
   if (rows.length === 0) return null;
   const row = rows[0] as AiChatDraftRow;
   const refs = draftSourceRefs(row, groupId);

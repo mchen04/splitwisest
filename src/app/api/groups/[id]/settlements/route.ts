@@ -3,12 +3,11 @@ import { readGroup } from "@/app/api/_lib/read-group";
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { sql } from "@/lib/db";
-import { handler, badRequest } from "@/lib/api";
-import { requireUser } from "@/lib/auth";
-import { recordGroupSettlement, settlementFields } from "@/lib/settlements";
-import { parseGroupId, requireGroupMember } from "@/lib/groups";
+import { handler, badRequest, forbidden, notFound } from "@/lib/api";
+import { AuthError, markSessionOwner, requireSessionToken } from "@/lib/auth";
+import { recordGroupSettlementForViewer, settlementFields } from "@/lib/settlements";
 import { versionToken } from "@/lib/versions";
-import { groupBalances, suggestSettlements } from "@/lib/balances";
+import { suggestSettlements } from "@/lib/balances";
 
 type Ctx = { params: Promise<{ id: string }> };
 
@@ -65,14 +64,36 @@ export const GET = privateHandler(async (req: NextRequest, { params }: Ctx) => {
 });
 
 export const POST = handler(async (req: NextRequest, { params }: Ctx) => {
-  const user = await requireUser();
-  const groupId = parseGroupId((await params).id);
-  const group = await requireGroupMember(groupId, user.id);
+  const token = await requireSessionToken();
+  const rawId = (await params).id;
+  const parsedGroupId = Number(rawId);
+  const groupId = Number.isInteger(parsedGroupId) ? parsedGroupId : -1;
+  const viewer = sql`(SELECT s.user_id FROM sessions s JOIN users u ON u.id = s.user_id
+    WHERE s.token = ${token} AND s.expires_at > now() AND u.deleted_at IS NULL)`;
+  const [users, groups, balanceRows] = await sql.transaction((tx) => [
+    tx`SELECT u.id, u.username, u.display_name, u.invite_code
+      FROM (${viewer}) v JOIN users u ON u.id = v.user_id`,
+    tx`SELECT g.id, g.name, g.currency, g.invite_code, g.created_by, g.auto_reconcile_units,
+      EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = g.id AND gm.user_id = ${viewer}) AS is_member
+      FROM groups g WHERE g.id = ${groupId}`,
+    tx`SELECT user_id, net_cents FROM group_balance_rows(${groupId}) ORDER BY display_name, user_id`,
+  ]);
+  const user = users[0];
+  if (!user) throw new AuthError();
+  await markSessionOwner(Number(user.id));
+  if (!Number.isInteger(parsedGroupId)) notFound();
+  const group = groups[0];
+  if (!group) notFound();
+  if (!group.is_member) forbidden("You are not a member of this group");
   const body = Body.parse(await req.json());
   if (body.payerId === body.recipientId) badRequest("Payer and recipient must be different");
   let expectedBalances: [number, number][] | undefined;
   if (body.settleFullBalance && body.unitId == null) {
-    const balances = await groupBalances(groupId);
+    const balances = balanceRows.map((row) => ({
+      userId: Number(row.user_id),
+      displayName: "",
+      netCents: Number(row.net_cents),
+    }));
     const transfer = suggestSettlements(balances).find(
       (item) => item.from === body.payerId && item.to === body.recipientId
     );
@@ -83,6 +104,9 @@ export const POST = handler(async (req: NextRequest, { params }: Ctx) => {
       .map((item): [number, number] => [item.userId, item.netCents])
       .sort((a, b) => a[0] - b[0]);
   }
-  const settlement = await recordGroupSettlement(groupId, group.currency, user.id, body, expectedBalances);
+  const settlement = await recordGroupSettlementForViewer(token, groupId, group.currency as string, body, expectedBalances);
+  if (!settlement.id) {
+    badRequest(expectedBalances ? "This balance changed. Refresh and try again" : "Both people must be group members");
+  }
   return NextResponse.json({ id: settlement.id, updatedAt: settlement.updatedAt });
 });

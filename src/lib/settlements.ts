@@ -11,6 +11,7 @@ import { VersionToken, versionToken } from "./versions";
 import { validateCurrencyAmount } from "./currencies";
 import { requireGroupUnit } from "./group-units";
 import { formatDenomination, validateUnitRepayment } from "./units";
+import { AuthError, markSessionOwner } from "./auth";
 
 // Validation fields shared by group and direct (friend) settlement bodies.
 export const settlementFields = {
@@ -647,4 +648,427 @@ export async function loadAuthorizedSettlementForMutation(id: number, userId: nu
     : (settlement.createdBy === userId || isParticipant) && await isGroupMember(groupId, userId);
   if (!allowed) forbidden("You can't edit this settlement");
   return settlement;
+}
+
+export async function recordDirectSettlementForViewer(
+  token: string,
+  body: {
+    friendId: number;
+    direction: "i-paid" | "they-paid";
+    amountCents: number;
+    currency: string;
+    unitId?: number | null;
+    date: string;
+    note: string;
+  },
+  settleFullBalance = false,
+): Promise<{ id: number; updatedAt: string; user: { id: number }; self: boolean; forbidden: boolean }> {
+  const unitAllowed = body.unitId == null;
+  let amountError: string | null = null;
+  try {
+    validateCurrencyAmount(body.amountCents, body.currency);
+  } catch (error) {
+    amountError = error instanceof Error ? error.message : "Invalid amount";
+  }
+  const viewer = sql`(SELECT s.user_id FROM sessions s JOIN users u ON u.id = s.user_id
+    WHERE s.token = ${token} AND s.expires_at > now() AND u.deleted_at IS NULL)`;
+  const payer = sql`(CASE WHEN ${body.direction} = 'i-paid' THEN ${viewer} ELSE ${body.friendId} END)`;
+  const recipient = sql`(CASE WHEN ${body.direction} = 'i-paid' THEN ${body.friendId} ELSE ${viewer} END)`;
+  const amountText = fmtMoney(body.amountCents, body.currency);
+  const [users, , rows] = await sql.transaction((tx) => [
+    tx`SELECT u.id, u.username, u.display_name, u.invite_code
+      FROM (${viewer}) v JOIN users u ON u.id = v.user_id`,
+    tx`SELECT pg_advisory_xact_lock(LEAST(${viewer}::bigint, ${body.friendId}::bigint)::int, GREATEST(${viewer}::bigint, ${body.friendId}::bigint)::int)`,
+    tx`
+    WITH balance_ok AS (
+      SELECT ${settleFullBalance}::boolean = false OR EXISTS (
+        SELECT 1
+        FROM settlements
+        WHERE group_id IS NULL
+          AND ((payer_id = ${payer} AND recipient_id = ${recipient})
+            OR (payer_id = ${recipient} AND recipient_id = ${payer}))
+          AND currency = ${body.currency}
+        GROUP BY currency
+        HAVING SUM(
+          CASE WHEN payer_id = ${viewer} THEN converted_cents ELSE -converted_cents END
+        ) = ${body.direction === "i-paid" ? -body.amountCents : body.amountCents}
+      ) AS ok
+    ),
+    friendship_ok AS (
+      SELECT 1
+      FROM friendships
+      WHERE user_a = LEAST(${payer}::bigint, ${recipient}::bigint)
+        AND user_b = GREATEST(${payer}::bigint, ${recipient}::bigint)
+        AND ${viewer} <> ${body.friendId}
+        AND ${unitAllowed && !amountError}::boolean
+        AND (SELECT ok FROM balance_ok)
+    ),
+    s AS (
+      INSERT INTO settlements (group_id, payer_id, recipient_id, amount_cents, currency, converted_cents, settled_date, note, created_by)
+      SELECT NULL, ${payer}, ${recipient}, ${body.amountCents}, ${body.currency},
+        ${body.amountCents}, ${body.date}, ${body.note}, ${viewer}
+      FROM friendship_ok
+      RETURNING id, to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS updated_at
+    ),
+    a AS (
+      INSERT INTO activity (group_id, actor_id, type, summary, data)
+      SELECT null, ${viewer}, 'settlement.recorded',
+        COALESCE((SELECT display_name FROM users WHERE id = ${payer}), 'Someone') || ' paid ' ||
+          COALESCE((SELECT display_name FROM users WHERE id = ${recipient}), 'Someone') || ' ' || ${amountText} || ' (recorded offline)',
+        jsonb_build_object(
+          'visibleUserIds', to_jsonb(ARRAY[${payer}::text, ${recipient}::text]),
+          'settlementId', s.id,
+          'payerId', ${payer}::bigint,
+          'recipientId', ${recipient}::bigint,
+          'actionText', COALESCE((SELECT display_name FROM users WHERE id = ${payer}), 'Someone') || ' paid ' ||
+            COALESCE((SELECT display_name FROM users WHERE id = ${recipient}), 'Someone') || ' ' || ${amountText} || ' (recorded offline)'
+        )
+      FROM s
+      RETURNING 1
+    )
+    SELECT id, updated_at FROM s`,
+  ]);
+  const user = users[0];
+  if (!user) throw new AuthError();
+  await markSessionOwner(Number(user.id));
+  if (!unitAllowed) badRequest("Direct payments stay in money");
+  if (amountError) badRequest(amountError);
+  const self = Number(user.id) === body.friendId;
+  if (self) {
+    return { id: 0, updatedAt: "", user: { id: Number(user.id) }, self: true, forbidden: false };
+  }
+  if (!rows[0]) {
+    if (settleFullBalance) badRequest("This balance changed. Refresh and try again");
+    return { id: 0, updatedAt: "", user: { id: Number(user.id) }, self: false, forbidden: true };
+  }
+  return {
+    id: Number(rows[0].id),
+    updatedAt: versionToken(rows[0].updated_at),
+    user: { id: Number(user.id) },
+    self: false,
+    forbidden: false,
+  };
+}
+
+export async function loadSettlementForViewer(token: string, id: number) {
+  const viewer = sql`(SELECT s.user_id FROM sessions s JOIN users u ON u.id = s.user_id
+    WHERE s.token = ${token} AND s.expires_at > now() AND u.deleted_at IS NULL)`;
+  const [users, rows] = await sql.transaction((tx) => [
+    tx`SELECT u.id, u.username, u.display_name, u.invite_code
+      FROM (${viewer}) v JOIN users u ON u.id = v.user_id`,
+    tx`
+    SELECT s.id, s.group_id, s.payer_id, s.recipient_id, s.created_by, s.amount_cents, s.currency,
+      s.converted_cents, s.unit_id, gu.name AS unit_name,
+      to_char(s.settled_date, 'YYYY-MM-DD') AS settled_date, s.note,
+      to_char(s.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS updated_at,
+      (SELECT currency FROM groups WHERE id = s.group_id) AS group_currency,
+      CASE WHEN s.group_id IS NULL THEN
+        (s.payer_id = ${viewer} OR s.recipient_id = ${viewer})
+      ELSE
+        (s.created_by = ${viewer} OR s.payer_id = ${viewer} OR s.recipient_id = ${viewer})
+        AND EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = s.group_id AND gm.user_id = ${viewer})
+      END AS allowed
+    FROM settlements s
+    LEFT JOIN group_units gu ON gu.id = s.unit_id
+    WHERE s.id = ${Number.isInteger(id) ? id : -1}`,
+  ]);
+  const user = users[0];
+  if (!user) throw new AuthError();
+  await markSessionOwner(Number(user.id));
+  const raw = rows[0];
+  const settlement = raw ? {
+    id: Number(raw.id),
+    groupId: raw.group_id === null ? null : Number(raw.group_id),
+    payerId: Number(raw.payer_id),
+    recipientId: Number(raw.recipient_id),
+    createdBy: Number(raw.created_by),
+    amountCents: Number(raw.amount_cents),
+    currency: raw.currency as string,
+    unitId: raw.unit_id === null ? null : Number(raw.unit_id),
+    unitName: (raw.unit_name as string | null) ?? null,
+    convertedCents: Number(raw.converted_cents),
+    date: raw.settled_date as string,
+    note: (raw.note as string | null) ?? "",
+    updatedAt: versionToken(raw.updated_at),
+  } as AuthorizedSettlement : null;
+  return {
+    user: { id: Number(user.id), displayName: String(user.display_name) },
+    settlement,
+    groupCurrency: (raw?.group_currency as string | null) ?? null,
+    allowed: Boolean(raw?.allowed),
+  };
+}
+
+export async function updateSettlementForViewer(
+  user: { id: number; displayName: string },
+  settlement: AuthorizedSettlement,
+  body: { amountCents: number; currency: string; unitId?: number | null; date: string; note: string; expectedUpdatedAt: string },
+  convertedCents: number,
+) {
+  const unitId = body.unitId === undefined ? settlement.unitId : body.unitId;
+  if (settlement.groupId === null && unitId != null) badRequest("Direct payments stay in money");
+  if (unitId == null) validateCurrencyAmount(body.amountCents, body.currency);
+  const userA = Math.min(settlement.payerId, settlement.recipientId);
+  const userB = Math.max(settlement.payerId, settlement.recipientId);
+  const [, rows] = await sql.transaction((tx) => [
+    settlement.groupId === null
+      ? tx`SELECT pg_advisory_xact_lock(${userA}::int, ${userB}::int)`
+      : tx`SELECT pg_advisory_xact_lock(${settlement.groupId}::int)`,
+    tx`
+    WITH unit_row AS (
+      SELECT name FROM group_units
+      WHERE ${unitId}::bigint IS NOT NULL AND id = ${unitId} AND group_id = ${settlement.groupId}
+    ),
+    unit_gate AS (
+      SELECT 1
+      WHERE ${unitId}::bigint IS NULL
+        OR ${settlement.groupId}::bigint IS NULL
+        OR EXISTS (SELECT 1 FROM groups WHERE id = ${settlement.groupId} AND auto_reconcile_units)
+        OR (EXISTS (SELECT 1 FROM unit_row) AND unit_directed_obligation(${settlement.groupId}, ${unitId}, ${settlement.payerId}, ${settlement.recipientId}, ${settlement.id}) >= ${body.amountCents})
+    ),
+    existing_members_ok AS (
+      SELECT 1
+      WHERE EXISTS (SELECT 1 FROM unit_gate)
+        AND (
+          (${settlement.groupId}::bigint IS NULL AND EXISTS (
+            SELECT 1 FROM friendships WHERE user_a = ${userA} AND user_b = ${userB}
+          ))
+          OR (
+            EXISTS (SELECT 1 FROM group_members WHERE group_id = ${settlement.groupId} AND user_id = ${user.id})
+            AND (
+              (EXISTS (SELECT 1 FROM group_members WHERE group_id = ${settlement.groupId} AND user_id = ${settlement.payerId})
+                AND EXISTS (SELECT 1 FROM group_members WHERE group_id = ${settlement.groupId} AND user_id = ${settlement.recipientId}))
+              OR (
+                ${settlement.unitId}::bigint IS NOT NULL AND ${unitId}::bigint = ${settlement.unitId}
+                AND NOT EXISTS (SELECT 1 FROM groups WHERE id = ${settlement.groupId} AND auto_reconcile_units)
+                AND (
+                  (${user.id} = ${settlement.payerId} AND NOT EXISTS (SELECT 1 FROM group_members WHERE group_id = ${settlement.groupId} AND user_id = ${settlement.recipientId}))
+                  OR (${user.id} = ${settlement.recipientId} AND NOT EXISTS (SELECT 1 FROM group_members WHERE group_id = ${settlement.groupId} AND user_id = ${settlement.payerId}))
+                )
+              )
+            )
+          )
+        )
+    ),
+    upd AS (
+      UPDATE settlements SET amount_cents = ${body.amountCents},
+        currency = CASE WHEN ${unitId}::bigint IS NOT NULL THEN (SELECT currency FROM groups WHERE id = ${settlement.groupId}) ELSE ${body.currency} END,
+        converted_cents = ${unitId != null ? body.amountCents : convertedCents}, unit_id = ${unitId},
+        settled_date = ${body.date}, note = ${body.note}, updated_at = now()
+      FROM existing_members_ok
+      WHERE id = ${settlement.id}
+        AND to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') = ${body.expectedUpdatedAt}
+      RETURNING id, to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS updated_at
+    ),
+    a AS (
+      INSERT INTO activity (group_id, actor_id, type, summary, data)
+      SELECT ${settlement.groupId}, ${user.id}, 'settlement.updated',
+        ${user.displayName} || ' edited a recorded payment - now ' ||
+          COALESCE((SELECT display_name FROM users WHERE id = ${settlement.payerId}), 'Someone') || ' paid ' ||
+          COALESCE((SELECT display_name FROM users WHERE id = ${settlement.recipientId}), 'Someone') || ' ' ||
+          CASE WHEN ${unitId}::bigint IS NOT NULL
+            THEN trim(trailing '.' FROM trim(trailing '0' FROM to_char(${body.amountCents}::numeric / 100, 'FM999999990.00'))) || ' ' || COALESCE((SELECT name FROM unit_row), '')
+            ELSE ${fmtMoney(body.amountCents, body.currency)} END || ' (recorded offline)',
+        ${activityData(settlement.groupId === null
+          ? { visibleUserIds: [settlement.payerId, settlement.recipientId].map(String) }
+          : {}, "edited a recorded payment")}::jsonb
+      FROM upd
+      RETURNING 1
+    ),
+    stale AS (
+      SELECT 1 FROM settlements
+      WHERE id = ${settlement.id}
+        AND to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') <> ${body.expectedUpdatedAt}
+    ),
+    unit_missing AS (
+      SELECT 1 WHERE ${unitId}::bigint IS NOT NULL AND ${settlement.groupId}::bigint IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM unit_row)
+    )
+    SELECT (SELECT count(*) FROM upd)::int AS updated,
+      EXISTS(SELECT 1 FROM stale) AS stale,
+      EXISTS(SELECT 1 FROM unit_missing) AS unit_missing,
+      (SELECT updated_at FROM upd) AS updated_at`,
+  ]);
+  const result = (rows[0] ?? {}) as unknown as Record<string, unknown>;
+  if (Number(result.updated ?? 0) === 0 && result.unit_missing) badRequest("Unknown unit for this group");
+  if (Number(result.updated ?? 0) === 0 && result.stale) badRequest("Settlement changed, refresh and try again");
+  if (Number(result.updated ?? 0) === 0 && settlement.groupId === null) forbidden("You are not friends with this user");
+  if (Number(result.updated ?? 0) === 0) badRequest("This settlement involves someone who has left the group");
+  return { updatedAt: versionToken(result.updated_at) };
+}
+
+export async function deleteSettlementForViewer(
+  token: string,
+  id: number,
+  expectedUpdatedAt: string,
+) {
+  const viewer = sql`(SELECT s.user_id FROM sessions s JOIN users u ON u.id = s.user_id
+    WHERE s.token = ${token} AND s.expires_at > now() AND u.deleted_at IS NULL)`;
+  const [users, rows] = await sql.transaction((tx) => [
+    tx`SELECT u.id, u.username, u.display_name, u.invite_code
+      FROM (${viewer}) v JOIN users u ON u.id = v.user_id`,
+    tx`
+    WITH settlement_row AS (
+      SELECT id, group_id, payer_id, recipient_id, created_by, unit_id
+      FROM settlements WHERE id = ${Number.isInteger(id) ? id : -1}
+    ),
+    authorized AS (
+      SELECT 1 FROM settlement_row s
+      WHERE CASE WHEN s.group_id IS NULL THEN
+          (s.payer_id = ${viewer} OR s.recipient_id = ${viewer})
+        ELSE
+          (s.created_by = ${viewer} OR s.payer_id = ${viewer} OR s.recipient_id = ${viewer})
+          AND EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = s.group_id AND gm.user_id = ${viewer})
+        END
+    ),
+    del AS (
+      DELETE FROM settlements
+      USING authorized
+      WHERE id = (SELECT id FROM settlement_row)
+        AND to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') = ${expectedUpdatedAt}
+      RETURNING id, group_id, payer_id, recipient_id
+    ),
+    a AS (
+      INSERT INTO activity (group_id, actor_id, type, summary, data)
+      SELECT del.group_id, ${viewer}, 'settlement.deleted',
+        (SELECT display_name FROM users WHERE id = ${viewer}) || ' deleted a recorded payment',
+        ${activityData({}, "deleted a recorded payment")}::jsonb
+      FROM del
+      RETURNING 1
+    ),
+    stale AS (
+      SELECT 1 FROM settlements
+      WHERE id = ${Number.isInteger(id) ? id : -1}
+        AND to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') <> ${expectedUpdatedAt}
+    )
+    SELECT
+      EXISTS (SELECT 1 FROM settlement_row) AS existed,
+      EXISTS (SELECT 1 FROM authorized) AS authorized,
+      EXISTS (SELECT 1 FROM del) AS deleted,
+      EXISTS (SELECT 1 FROM stale) AS stale,
+      (SELECT group_id FROM settlement_row) AS group_id`,
+  ]);
+  const user = users[0];
+  if (!user) throw new AuthError();
+  await markSessionOwner(Number(user.id));
+  const row = (rows[0] ?? {}) as Record<string, unknown>;
+  return {
+    user: { id: Number(user.id) },
+    existed: Boolean(row.existed),
+    authorized: Boolean(row.authorized),
+    deleted: Boolean(row.deleted),
+    stale: Boolean(row.stale),
+    group_id: row.group_id === null || row.group_id === undefined ? null : Number(row.group_id),
+  };
+}
+
+export async function recordGroupSettlementForViewer(
+  token: string,
+  groupId: number,
+  groupCurrency: string,
+  body: {
+    payerId: number;
+    recipientId: number;
+    amountCents: number;
+    currency: string;
+    unitId?: number | null;
+    date: string;
+    note: string;
+  },
+  expectedBalances?: [number, number][],
+): Promise<{ id: number; updatedAt: string; user: { id: number }; forbidden: boolean; unitMissing: boolean }> {
+  const unitId = body.unitId ?? null;
+  if (unitId == null) validateCurrencyAmount(body.amountCents, body.currency);
+  const convertedCents = unitId != null ? body.amountCents : (await convert(body.amountCents, body.currency, groupCurrency)).cents;
+  const currency = unitId != null ? groupCurrency : body.currency;
+  const amountText = unitId != null ? null : fmtMoney(body.amountCents, currency);
+  const expectedSnapshot = expectedBalances ? JSON.stringify(expectedBalances) : null;
+  const viewer = sql`(SELECT s.user_id FROM sessions s JOIN users u ON u.id = s.user_id
+    WHERE s.token = ${token} AND s.expires_at > now() AND u.deleted_at IS NULL)`;
+  const [users, , rows] = await sql.transaction((tx) => [
+    tx`SELECT u.id, u.username, u.display_name, u.invite_code
+      FROM (${viewer}) v JOIN users u ON u.id = v.user_id`,
+    tx`SELECT pg_advisory_xact_lock(${groupId}::int)`,
+    tx`
+    WITH lock AS (
+      SELECT pg_advisory_xact_lock(${groupId}::int)
+    ),
+    unit_row AS (
+      SELECT name FROM group_units WHERE id = ${unitId} AND group_id = ${groupId}
+    ),
+    unit_gate AS (
+      SELECT 1 FROM lock
+      WHERE ${unitId}::bigint IS NULL
+        OR EXISTS (SELECT 1 FROM groups WHERE id = ${groupId} AND auto_reconcile_units)
+        OR (EXISTS (SELECT 1 FROM unit_row)
+          AND unit_directed_obligation(${groupId}, ${unitId}, ${body.payerId}, ${body.recipientId}) >= ${body.amountCents})
+    ),
+    balance_unchanged AS (
+      SELECT ${expectedSnapshot}::jsonb IS NULL OR ${expectedSnapshot}::jsonb = COALESCE(
+        (SELECT jsonb_agg(jsonb_build_array(rows.user_id, rows.net_cents) ORDER BY rows.user_id)
+         FROM group_balance_rows(${groupId}) rows),
+        '[]'::jsonb
+      ) AS ok
+    ),
+    members_ok AS (
+      SELECT 1
+      WHERE (SELECT ok FROM balance_unchanged)
+        AND EXISTS (SELECT 1 FROM unit_gate)
+        AND EXISTS (SELECT 1 FROM group_members WHERE group_id = ${groupId} AND user_id = ${viewer})
+        AND (${viewer} = ${body.payerId} OR ${viewer} = ${body.recipientId})
+        AND (
+          (
+            ${unitId}::bigint IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM groups WHERE id = ${groupId} AND auto_reconcile_units)
+            AND (
+              (${viewer} = ${body.payerId} AND NOT EXISTS (SELECT 1 FROM group_members WHERE group_id = ${groupId} AND user_id = ${body.recipientId}))
+              OR (${viewer} = ${body.recipientId} AND NOT EXISTS (SELECT 1 FROM group_members WHERE group_id = ${groupId} AND user_id = ${body.payerId}))
+            )
+          )
+          OR (
+            EXISTS (SELECT 1 FROM group_members WHERE group_id = ${groupId} AND user_id = ${body.payerId})
+            AND EXISTS (SELECT 1 FROM group_members WHERE group_id = ${groupId} AND user_id = ${body.recipientId})
+          )
+        )
+    ),
+    s AS (
+      INSERT INTO settlements (group_id, payer_id, recipient_id, amount_cents, currency, converted_cents, unit_id, settled_date, note, created_by)
+      SELECT ${groupId}, ${body.payerId}, ${body.recipientId}, ${body.amountCents}, ${currency},
+        ${convertedCents}, ${unitId}, ${body.date}, ${body.note}, ${viewer}
+      FROM members_ok
+      RETURNING id, to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS updated_at
+    ),
+    a AS (
+      INSERT INTO activity (group_id, actor_id, type, summary, data)
+      SELECT ${groupId}, ${viewer}, 'settlement.recorded',
+        COALESCE((SELECT display_name FROM users WHERE id = ${body.payerId}), 'Someone') || ' paid ' ||
+          COALESCE((SELECT display_name FROM users WHERE id = ${body.recipientId}), 'Someone') || ' ' ||
+          CASE WHEN ${unitId}::bigint IS NOT NULL
+            THEN trim(trailing '.' FROM trim(trailing '0' FROM to_char(${body.amountCents}::numeric / 100, 'FM999999990.00'))) || ' ' || COALESCE((SELECT name FROM unit_row), '')
+            ELSE ${amountText ?? ""} END || ' (recorded offline)',
+        jsonb_build_object('settlementId', s.id, 'payerId', ${body.payerId}::bigint, 'recipientId', ${body.recipientId}::bigint,
+          'actionText', 'recorded a settlement')
+      FROM s
+      RETURNING 1
+    )
+    SELECT id, updated_at,
+      EXISTS (SELECT 1 FROM group_members WHERE group_id = ${groupId} AND user_id = ${viewer}) AS is_member,
+      (${viewer} = ${body.payerId} OR ${viewer} = ${body.recipientId}) AS is_party,
+      (${unitId}::bigint IS NOT NULL AND NOT EXISTS (SELECT 1 FROM unit_row)) AS unit_missing
+    FROM s`,
+  ]);
+  const user = users[0];
+  if (!user) throw new AuthError();
+  await markSessionOwner(Number(user.id));
+  const row = rows[0];
+  if (!row) {
+    return { id: 0, updatedAt: "", user: { id: Number(user.id) }, forbidden: false, unitMissing: false };
+  }
+  return {
+    id: Number(row.id),
+    updatedAt: versionToken(row.updated_at),
+    user: { id: Number(user.id) },
+    forbidden: false,
+    unitMissing: false,
+  };
 }

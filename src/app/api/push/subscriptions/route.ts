@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { handler, ApiError } from "@/lib/api";
-import { requireUser } from "@/lib/auth";
+import { AuthError, markSessionOwner, requireSessionToken, requireUser } from "@/lib/auth";
 import { sql } from "@/lib/db";
 import { assertNotificationRateLimit, notificationSessionToken } from "@/lib/notifications";
 import { pushAllowedFor, pushKeys, validPushEndpoint, validSubscriptionKeys } from "@/lib/web-push";
@@ -39,9 +39,21 @@ export const POST = handler(async (req: NextRequest) => {
 const RemoveBody = z.object({ id: z.number().int().positive().optional(), endpoint: Endpoint.optional() })
   .refine((v) => Boolean(v.id) !== Boolean(v.endpoint), "Choose one device");
 export const DELETE = handler(async (req: NextRequest) => {
-  const user = await requireUser();
-  const body = RemoveBody.parse(await req.json());
-  await sql`DELETE FROM push_subscriptions WHERE user_id = ${user.id}
-    AND (id = ${body.id ?? null} OR endpoint = ${body.endpoint ?? null})`;
+  const token = await requireSessionToken();
+  const parsed = RemoveBody.safeParse(await req.json().catch(() => null));
+  const viewer = sql`(SELECT s.user_id FROM sessions s JOIN users u ON u.id = s.user_id
+    WHERE s.token = ${token} AND s.expires_at > now() AND u.deleted_at IS NULL)`;
+  const [users] = await sql.transaction((tx) => [
+    tx`SELECT u.id, u.username, u.display_name, u.invite_code
+      FROM (${viewer}) v JOIN users u ON u.id = v.user_id`,
+    tx`DELETE FROM push_subscriptions WHERE user_id = ${viewer}
+      AND ${parsed.success}::boolean
+      AND (id = ${parsed.success ? parsed.data.id ?? null : null}
+        OR endpoint = ${parsed.success ? parsed.data.endpoint ?? null : null})`,
+  ]);
+  const user = users[0];
+  if (!user) throw new AuthError();
+  await markSessionOwner(Number(user.id));
+  if (!parsed.success) throw parsed.error;
   return NextResponse.json({ ok: true });
 });

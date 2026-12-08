@@ -60,18 +60,6 @@ function upload(path: string, bytes = PNG, type = "image/png") {
   return new NextRequest(`http://localhost${path}`, { method: "POST", body: form });
 }
 
-const expenseRow = {
-  id: "5",
-  group_id: "1",
-  title: "Lunch",
-  amount_cents: "1000",
-  currency: "USD",
-  unit_id: null,
-  unit_name: null,
-  is_member: true,
-  updated_at: "2026-10-01T00:00:00.000000Z",
-};
-
 describe("single-request message writes", () => {
   beforeEach(() => {
     transaction.mockClear();
@@ -398,13 +386,12 @@ describe("folded expense delete", () => {
 
   const url = "/api/expenses/5?expectedUpdatedAt=2026-10-01T00%3A00%3A00.000000Z";
 
-  it("loads access and deletes from two round trips", async () => {
-    results.push([[viewer], [expenseRow]]);
-    results.push([[], [{ deleted: "1" }]]);
+  it("loads access and deletes in one round trip", async () => {
+    results.push([[viewer], [], [{ existed: true, is_member: true, deleted: "1" }]]);
     const response = await expenseDetail.DELETE(remove(url), { params: Promise.resolve({ id: "5" }) });
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ ok: true });
-    expect(transaction).toHaveBeenCalledTimes(2);
+    expect(transaction).toHaveBeenCalledOnce();
   });
 
   it("keeps 401 for an expired session", async () => {
@@ -415,25 +402,24 @@ describe("folded expense delete", () => {
   });
 
   it("keeps 404 for a missing expense", async () => {
-    results.push([[viewer], []]);
+    results.push([[viewer], [], [{ existed: false, is_member: false, deleted: "0" }]]);
     const response = await expenseDetail.DELETE(remove(url), { params: Promise.resolve({ id: "5" }) });
     expect(response.status).toBe(404);
     expect(transaction).toHaveBeenCalledOnce();
   });
 
   it("keeps 403 for a non-member", async () => {
-    results.push([[viewer], [{ ...expenseRow, is_member: false }]]);
+    results.push([[viewer], [], [{ existed: true, is_member: false, deleted: "0" }]]);
     const response = await expenseDetail.DELETE(remove(url), { params: Promise.resolve({ id: "5" }) });
     expect(response.status).toBe(403);
     expect(transaction).toHaveBeenCalledOnce();
   });
 
   it("keeps the conflict result when the delete does not match", async () => {
-    results.push([[viewer], [expenseRow]]);
-    results.push([[], [{ deleted: "0" }]]);
+    results.push([[viewer], [], [{ existed: true, is_member: true, deleted: "0" }]]);
     const response = await expenseDetail.DELETE(remove(url), { params: Promise.resolve({ id: "5" }) });
     expect(response.status).toBe(400);
-    expect(transaction).toHaveBeenCalledTimes(2);
+    expect(transaction).toHaveBeenCalledOnce();
   });
 });
 

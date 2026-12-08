@@ -4,18 +4,18 @@ import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { sql } from "@/lib/db";
 import { handler, badRequest } from "@/lib/api";
-import { requireUser } from "@/lib/auth";
+import { requireSessionToken } from "@/lib/auth";
 import {
   buildFriendObligations,
   directSettlementsQuery,
   friendGroupRowsQuery,
   netObligations,
 } from "@/lib/balances";
-import { assertAuthRateLimit, clearAuthRateLimit } from "@/lib/rate-limit";
+import { assertAuthRateLimit } from "@/lib/rate-limit";
 import {
-  canRequestFriendById,
-  removeFriendshipWithActivity,
-  requestOrAcceptFriendship,
+  removeFriendshipForViewer,
+  requestOrAcceptFriendshipByCode,
+  requestOrAcceptFriendshipForViewer,
 } from "@/lib/relationships";
 
 export const GET = privateHandler(async (req?: NextRequest) => {
@@ -83,50 +83,32 @@ const Body = z.object({
 // rather than creating an instant friendship. If the other person already has a
 // pending request out to you, this accepts it (mutual intent → friends).
 export const POST = handler(async (req: NextRequest) => {
-  const user = await requireUser();
-  const { code, userId } = Body.parse(await req.json());
+  const token = await requireSessionToken();
+  const body = Body.safeParse(await req.json().catch(() => null));
+  if (!body.success) {
+    await requestOrAcceptFriendshipForViewer(token, -1, true);
+    throw body.error;
+  }
+  const { code, userId } = body.data;
 
   if (userId) {
-    // Friend-by-id is only allowed between people who already share a group.
-    // Return ONE uniform error for every disallowed case (no such user, a
-    // stranger, yourself, already friends) so this endpoint can't be used to
-    // enumerate which numeric user ids exist.
-    if (!(await canRequestFriendById(user.id, userId))) {
+    const result = await requestOrAcceptFriendshipForViewer(token, userId, true);
+    if (result.self || result.status === "already-friends" || result.status === "shared-group-required") {
       badRequest("Use an invite code to add this person");
     }
-    const found = await sql`SELECT display_name FROM users WHERE id = ${userId}`;
-    if (found.length === 0) badRequest("Use an invite code to add this person");
-    const status = await requestOrAcceptFriendship({
-      actorId: user.id,
-      actorName: user.displayName,
-      friendId: userId,
-      friendName: found[0].display_name as string,
-      requireSharedGroup: true,
-    });
-    if (status === "already-friends") badRequest("You are already friends");
-    if (status === "shared-group-required") badRequest("Use an invite code to add this person");
-    return NextResponse.json({ status, id: userId, displayName: found[0].display_name });
+    if (!result.friendName) badRequest("Use an invite code to add this person");
+    return NextResponse.json({ status: result.status, id: userId, displayName: result.friendName });
   }
 
-  // Add by invite code: a 128-bit secret, so revealing code validity is not an
-  // enumeration risk, and the attempt is rate-limited.
-  await assertAuthRateLimit(req, "invite", code!);
-  const rows = await sql`SELECT id, display_name FROM users WHERE invite_code = ${code}`;
-  if (rows.length === 0) badRequest("No user found for that invite code");
-  await clearAuthRateLimit("invite", code!);
-  const friendId = Number(rows[0].id);
-  if (friendId === user.id) badRequest("That is your own invite code");
-
-  const status = await requestOrAcceptFriendship({
-    actorId: user.id,
-    actorName: user.displayName,
-    friendId,
-    friendName: rows[0].display_name as string,
-    requireSharedGroup: false,
-  });
-  if (status === "already-friends") badRequest("You are already friends");
-  if (status === "shared-group-required") badRequest("Use an invite code to add this person");
-  return NextResponse.json({ status, id: friendId, displayName: rows[0].display_name });
+  const viewer = sql`(SELECT s.user_id FROM sessions s JOIN users u ON u.id = s.user_id
+    WHERE s.token = ${token} AND s.expires_at > now() AND u.deleted_at IS NULL)`;
+  await assertAuthRateLimit(req, "invite", code!, viewer);
+  const result = await requestOrAcceptFriendshipByCode(token, code!);
+  if (result.friendId === null || !result.friendName) badRequest("No user found for that invite code");
+  if (result.friendId === result.user.id) badRequest("That is your own invite code");
+  if (result.status === "already-friends") badRequest("You are already friends");
+  if (result.status === "shared-group-required") badRequest("Use an invite code to add this person");
+  return NextResponse.json({ status: result.status, id: result.friendId, displayName: result.friendName });
 });
 
 const DeleteBody = z.object({ friendId: z.number().int().positive() });
@@ -134,10 +116,15 @@ const DeleteBody = z.object({ friendId: z.number().int().positive() });
 // Remove a friend. Blocked while you still owe each other money (in any shared
 // group or via direct settlements) so the relationship can't hide a live debt.
 export const DELETE = handler(async (req: NextRequest) => {
-  const user = await requireUser();
-  const { friendId } = DeleteBody.parse(await req.json());
+  const token = await requireSessionToken();
+  const parsed = DeleteBody.safeParse(await req.json().catch(() => null));
+  if (!parsed.success) {
+    await removeFriendshipForViewer(token, -1);
+    throw parsed.error;
+  }
+  const { friendId } = parsed.data;
 
-  const result = await removeFriendshipWithActivity(user, friendId);
+  const result = await removeFriendshipForViewer(token, friendId);
   if (!result.removed && result.hasBalance) {
     badRequest("Settle up with this friend before removing them");
   }

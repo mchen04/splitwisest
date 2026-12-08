@@ -1,5 +1,7 @@
 import { sql } from "./db";
+import type { NeonQueryFunctionInTransaction } from "@neondatabase/serverless";
 import { badRequest, notFound, forbidden } from "./api";
+import { AuthError, markSessionOwner } from "./auth";
 import { loadGroupMemberIds } from "./balances";
 import { activityData } from "./activity";
 import { computeGroupObligation, groupObligationCreatePayload, SavedGroupObligation, GROUP_BALANCE_RECORD_CONFLICT } from "./group-obligation-math";
@@ -20,17 +22,26 @@ function resolveCreateRequest(row: Record<string, unknown>, payload: string) {
   return Number(row.id);
 }
 
-export async function createGroupObligation(groupId: number, currency: string, user: { id: number; displayName: string }, input: GroupObligationCreateInput) {
+export async function createGroupObligation(
+  groupId: number,
+  currency: string,
+  user: { id: number; displayName: string },
+  input: GroupObligationCreateInput,
+  priorRow?: Record<string, unknown> | null,
+  memberIds?: Set<number>,
+) {
   const payload = groupObligationCreatePayload(input);
-  const prior = await sql`
+  const prior = priorRow === undefined
+    ? await sql`
     SELECT r.obligation_id AS id, r.request_payload,
       EXISTS (SELECT 1 FROM group_obligations go WHERE go.id = r.obligation_id AND go.group_id = ${groupId}) AS live
     FROM group_obligation_create_requests r
-    WHERE r.group_id = ${groupId} AND r.created_by = ${user.id} AND r.client_request_id = ${input.clientRequestId}::uuid`;
+    WHERE r.group_id = ${groupId} AND r.created_by = ${user.id} AND r.client_request_id = ${input.clientRequestId}::uuid`
+    : priorRow ? [priorRow] : [];
   if (prior[0]) return resolveCreateRequest(prior[0], payload);
   if (!input.expectedBalances) badRequest("Group balances changed. Refresh and try again");
-  const memberIds = await loadGroupMemberIds(groupId);
-  const computed = computeGroupObligation(input, memberIds, currency);
+  const memberIdsResolved = memberIds ?? await loadGroupMemberIds(groupId);
+  const computed = computeGroupObligation(input, memberIdsResolved, currency);
   const expectedBalances = JSON.stringify(input.expectedBalances);
   const actionText = `added group balance "${input.title}"`;
   const [, rows] = await sql.transaction((tx) => [
@@ -85,10 +96,11 @@ export async function createGroupObligation(groupId: number, currency: string, u
 export async function updateGroupObligation(
   id: number, groupId: number, currency: string, user: { id: number; displayName: string }, input: GroupObligationInput,
   saved: SavedGroupObligation,
+  memberIds?: Set<number>,
 ) {
   if (!input.expectedUpdatedAt || !input.expectedBalances) badRequest("Group balances changed. Refresh and try again");
-  const memberIds = await loadGroupMemberIds(groupId);
-  const computed = computeGroupObligation(input, memberIds, currency, saved);
+  const memberIdsResolved = memberIds ?? await loadGroupMemberIds(groupId);
+  const computed = computeGroupObligation(input, memberIdsResolved, currency, saved);
   const expectedBalances = JSON.stringify(input.expectedBalances);
   const actionText = `edited group balance "${input.title}"`;
   const [, rows] = await sql.transaction((tx) => [
@@ -159,8 +171,50 @@ export async function deleteGroupObligation(id: number, groupId: number, user: {
   if (!rows[0]) badRequest("Group balance changed, refresh and try again");
 }
 
-export function groupObligationQuery(id: number, userId: ReturnType<typeof sql> | number) {
-  return sql`
+export async function deleteGroupObligationForViewer(
+  token: string,
+  id: number,
+  expectedUpdatedAt: string,
+) {
+  const viewer = sql`(SELECT s.user_id FROM sessions s JOIN users u ON u.id = s.user_id
+    WHERE s.token = ${token} AND s.expires_at > now() AND u.deleted_at IS NULL)`;
+  const [users, rows, , deletedRows] = await sql.transaction((tx) => [
+    tx`SELECT u.id, u.username, u.display_name, u.invite_code
+      FROM (${viewer}) v JOIN users u ON u.id = v.user_id`,
+    tx`SELECT go.id, go.group_id,
+      EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = go.group_id AND gm.user_id = ${viewer}) AS is_member
+      FROM group_obligations go WHERE go.id = ${Number.isSafeInteger(id) && id > 0 ? id : -1}`,
+    tx`SELECT pg_advisory_xact_lock(group_id::int) FROM group_obligations WHERE id = ${Number.isSafeInteger(id) && id > 0 ? id : -1}`,
+    tx`
+      WITH removed AS (
+        DELETE FROM group_obligations WHERE id = ${Number.isSafeInteger(id) && id > 0 ? id : -1}
+          AND to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') = ${expectedUpdatedAt}
+          AND EXISTS (SELECT 1 FROM group_members
+            WHERE group_id = (SELECT group_id FROM group_obligations WHERE id = ${Number.isSafeInteger(id) && id > 0 ? id : -1}) AND user_id = ${viewer})
+        RETURNING id, title, group_id
+      ), activity_row AS (
+        INSERT INTO activity (group_id, actor_id, type, summary, data)
+        SELECT removed.group_id, ${viewer}, 'group_balance.deleted',
+          (SELECT display_name FROM users WHERE id = ${viewer}) || ' deleted group balance "' || removed.title || '"',
+          jsonb_build_object('actionText', 'deleted group balance "' || removed.title || '"')
+        FROM removed RETURNING 1
+      ) SELECT (SELECT count(*) FROM removed)::int AS removed`,
+  ]);
+  const user = users[0];
+  if (!user) throw new AuthError();
+  await markSessionOwner(Number(user.id));
+  const row = rows[0];
+  if (!row) notFound("Group balance not found");
+  if (!row.is_member) forbidden();
+  return { removed: Number(deletedRows?.[0]?.removed ?? 0) > 0 };
+}
+
+export function groupObligationQuery(
+  id: number,
+  userId: ReturnType<typeof sql> | number,
+  query: NeonQueryFunctionInTransaction<false, false> = sql,
+) {
+  return query`
     SELECT go.*, g.currency,
       EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = go.group_id AND gm.user_id = ${userId}) AS is_member,
       to_char(go.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS updated_at_token,
