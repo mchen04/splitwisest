@@ -1,6 +1,6 @@
 "use client";
 
-import { Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, use } from "react";
+import { Suspense, memo, useCallback, useEffect, useLayoutEffect, useRef, useState, use } from "react";
 import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
@@ -25,23 +25,22 @@ import { RecurringModal, type ExistingRecurring } from "@/components/recurring-m
 import { GroupSettingsModal } from "@/components/group-settings-modal";
 import type { ExistingGroupBalance } from "@/components/group-balance-form";
 import { ActivityIcon, ActivitySummary } from "@/components/activity-summary";
+import { ChatPane } from "@/components/chat";
 import { parseGroupQuery } from "@/components/deep-links";
 import { TARGET_ROW_CLASS, positiveRecordId } from "@/components/ai-chat/record-targets";
 import { UnitDebts } from "@/components/group-net";
-import { Expense, Recurring, Settlement, useGroupPageData } from "./use-group-page-data";
+import { Expense, Recurring, Settlement, useGroupPageData, type GroupDetail } from "./use-group-page-data";
 import { formatUnitAmount } from "@/lib/units";
 import { describeGroupHeaderBalance, describeGroupHeaderUnitBalances } from "@/lib/group-header-balance";
 import { groupBalanceAfterRow } from "@/lib/settlement-copy";
 
 const GroupBalanceForm = dynamic(() => import("@/components/group-balance-form").then((m) => m.GroupBalanceForm));
 const ExpenseDetailModal = dynamic(() => import("@/components/expense-detail").then((m) => m.ExpenseDetailModal));
-const ChatPane = dynamic(() => import("@/components/chat").then((m) => m.ChatPane));
 const SpendCharts = dynamic(() => import("@/components/spend-charts").then((m) => m.SpendCharts));
 
 const GROUP_MODULE_PRELOADS = [
   () => import("@/components/group-balance-form"),
   () => import("@/components/expense-detail"),
-  () => import("@/components/chat"),
 ];
 const groupModulesPreloaded = new Set<() => Promise<unknown>>();
 function preloadGroupModules() {
@@ -84,6 +83,242 @@ function recurringToExisting(rule: Recurring): ExistingRecurring {
   };
 }
 
+function useStableCallback<A extends unknown[], R>(callback: (...args: A) => R): (...args: A) => R {
+  const ref = useRef(callback);
+  useLayoutEffect(() => {
+    ref.current = callback;
+  });
+  return useCallback((...args: A) => ref.current(...args), []);
+}
+
+function monthOf(date: string) {
+  return new Date(String(date).slice(0, 10) + "T00:00:00").toLocaleDateString("en-US", { month: "long", year: "numeric" });
+}
+
+type GroupFilters = { q: string; cat: string; payer: string; from: string; to: string };
+
+const ExpensesPanel = memo(function ExpensesPanel({
+  expenses,
+  hasMoreExpenses,
+  detail,
+  me,
+  filters,
+  filtersActive,
+  filterCount,
+  showFilters,
+  categories,
+  recurringCount,
+  hideExpenseTools,
+  onFilterChange,
+  onResetFilters,
+  onToggleFilters,
+  onOpenRecurring,
+  onLoadMore,
+  onOpenExpense,
+  onAddExpense,
+  onEditExpense,
+  onDeleteExpense,
+  onCopyInvite,
+}: {
+  expenses: Expense[] | null;
+  hasMoreExpenses: boolean;
+  detail: GroupDetail | null;
+  me: { id: number } | null;
+  filters: GroupFilters;
+  filtersActive: boolean;
+  filterCount: number;
+  showFilters: boolean;
+  categories: { id: number; name: string }[] | null;
+  recurringCount: number;
+  hideExpenseTools: boolean;
+  onFilterChange: (key: keyof GroupFilters, value: string) => void;
+  onResetFilters: () => void;
+  onToggleFilters: () => void;
+  onOpenRecurring: () => void;
+  onLoadMore: () => void;
+  onOpenExpense: (id: number) => void;
+  onAddExpense: () => void;
+  onEditExpense: (id: number) => void;
+  onDeleteExpense: (expense: Expense) => void;
+  onCopyInvite: () => void;
+}) {
+  return (
+    <Card className="flex flex-col md:h-full md:min-h-0">
+      <div className={`${hideExpenseTools ? "hidden" : "flex"} items-center gap-1.5 border-b border-line p-2 md:shrink-0`}>
+        <div className="relative min-w-0 flex-1">
+          <Search className="pointer-events-none absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-faint" />
+          <Input value={filters.q} onChange={(e) => onFilterChange("q", e.target.value)} placeholder="Search" className="pl-8" aria-label="Search expenses" />
+        </div>
+        <Button
+          variant={showFilters || filtersActive ? "secondary" : "ghost"}
+          onClick={onToggleFilters}
+          aria-expanded={showFilters || filterCount > 0}
+          aria-label={filterCount ? `Filters, ${filterCount} on` : "Filters"}
+          className="min-w-[var(--control-h)] !px-2.5"
+        >
+          <SlidersHorizontal className="h-4 w-4" />
+          <span>Filters</span>
+          {filterCount > 0 && <span className="flex h-5 min-w-5 items-center justify-center rounded-full bg-accent px-1 text-meta font-bold text-on-accent">{filterCount}</span>}
+        </Button>
+        <Button
+          variant="ghost"
+          onClick={onOpenRecurring}
+          aria-label={`Recurring expenses${recurringCount ? `, ${recurringCount}` : ""}`}
+          className="min-w-[var(--control-h)] !px-2.5"
+        >
+          <RefreshCcw className="h-4 w-4" />
+          <span>Recurring</span>
+          {recurringCount > 0 && <span className="flex h-5 min-w-5 items-center justify-center rounded-full bg-subtle px-1 text-meta font-semibold text-ink-soft">{recurringCount}</span>}
+        </Button>
+      </div>
+      {!hideExpenseTools && (showFilters || filterCount > 0) && (
+        <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,11rem),1fr))] gap-2 border-b border-line p-2 md:shrink-0">
+          <Select value={filters.cat} onChange={(e) => onFilterChange("cat", e.target.value)} aria-label="Filter by category">
+            <option value="">All categories</option>
+            {(categories ?? []).map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+          </Select>
+          <Select value={filters.payer} onChange={(e) => onFilterChange("payer", e.target.value)} aria-label="Filter by payer">
+            <option value="">All payers</option>
+            {detail?.members.map((m) => <option key={m.id} value={m.id}>{m.displayName}</option>)}
+          </Select>
+          <DateField label="From" value={filters.from} onChange={(e) => onFilterChange("from", e.target.value)} aria-label="From date" />
+          <DateField label="To" value={filters.to} onChange={(e) => onFilterChange("to", e.target.value)} aria-label="To date" />
+          {filtersActive && (
+            <button
+              onClick={onResetFilters}
+              className="col-span-full inline-flex min-h-[var(--control-h-sm)] items-center gap-1 justify-self-start rounded-lg px-1 text-body font-medium text-accent hover:bg-accent-soft"
+            >
+              <X className="h-4 w-4" /> Clear filters
+            </button>
+          )}
+        </div>
+      )}
+      <div className="md:min-h-0 md:flex-1 md:overflow-y-auto">
+      {expenses === null ? (
+        <div className="space-y-2 p-3">
+          {[...Array(4)].map((_, i) => <div key={i} className="skeleton h-12 w-full" />)}
+        </div>
+      ) : expenses.length === 0 ? (
+        <EmptyState
+          icon={<Receipt className="h-6 w-6" />}
+          title={filtersActive ? "No expenses match your filters" : "No expenses yet"}
+          hint={filtersActive
+            ? "Try clearing the filters."
+            : (detail?.members.length ?? 0) <= 1
+              ? "Invite someone to join this group, then add your first shared expense."
+              : "Add the first shared expense to get rolling."}
+          action={
+            filtersActive ? (
+              <Button variant="secondary" onClick={onResetFilters}><X className="h-4 w-4" /> Clear filters</Button>
+            ) : (
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                {(detail?.members.length ?? 0) <= 1 ? (
+                  <>
+                    <Button onClick={onCopyInvite} disabled={!detail}>
+                      <Copy className="h-4 w-4" /> Copy invite link
+                    </Button>
+                    <Button id="add-expense-trigger" variant="secondary" onClick={onAddExpense}>
+                      <Plus className="h-4 w-4" /> Add expense
+                    </Button>
+                  </>
+                ) : (
+                  <>
+                    <Button id="add-expense-trigger" onClick={onAddExpense}>
+                      <Plus className="h-4 w-4" /> Add expense
+                    </Button>
+                    <Button variant="secondary" onClick={onCopyInvite} disabled={!detail}>
+                      <Copy className="h-4 w-4" /> Copy invite link
+                    </Button>
+                  </>
+                )}
+              </div>
+            )
+          }
+        />
+      ) : (
+        <ul>
+          {expenses.map((e, index) => {
+            const myShare = me ? (e.shares.find((s) => s.userId === me.id)?.convertedShareCents ?? 0) : 0;
+            const month = monthOf(e.date);
+            const newMonth = index === 0 || month !== monthOf(expenses[index - 1].date);
+            const day = new Date(String(e.date).slice(0, 10) + "T00:00:00");
+            return (
+              <li key={e.id}>
+                {newMonth && <SectionLabel className="border-b border-line bg-subtle px-3.5 py-1">{month}</SectionLabel>}
+                <div className="group flex min-h-[var(--row-h)] items-stretch gap-2 border-b border-line px-3.5">
+                  <button
+                    onClick={() => onOpenExpense(e.id)}
+                    onPointerEnter={preloadGroupModules}
+                    onFocus={preloadGroupModules}
+                    className="flex min-w-0 flex-1 items-center gap-3 rounded-lg py-1.5 text-left focus-visible:outline-none focus-visible:ring-[var(--focus-ring)] focus-visible:ring-accent-soft"
+                    aria-label={`View ${e.title}`}
+                  >
+                    <span className="w-9 shrink-0 text-center" aria-hidden>
+                      <span className="block text-meta font-semibold uppercase text-ink-faint">{day.toLocaleDateString("en-US", { month: "short" })}</span>
+                      <span className="block text-row font-semibold leading-none">{day.getDate()}</span>
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <RowTitle>
+                        {e.title}
+                        {e.attachmentCount > 0 && <Paperclip className="ml-1.5 inline h-3.5 w-3.5 text-ink-faint" aria-label="Has receipt" />}
+                      </RowTitle>
+                      <RowMeta>
+                        {e.payerId === me?.id ? "You" : e.payerName} paid
+                        {e.categoryName ? ` · ${e.categoryName}` : ""}
+                        {e.unitId && e.unitName
+                          ? ` · ${formatUnitAmount(e.amountCents, e.unitName)}`
+                          : e.currency !== detail?.group.currency && ` · ${fmtMoney(e.amountCents, e.currency)}`}
+                      </RowMeta>
+                    </span>
+                    <span className="max-w-[45%] shrink-0 text-right">
+                      <span className="tnum block text-body font-semibold">{e.unitId && e.unitName
+                        ? formatUnitAmount(e.convertedCents, e.unitName)
+                        : fmtMoney(e.convertedCents, detail?.group.currency ?? e.currency)}</span>
+                      <span className={`block text-meta font-medium ${
+                        me && e.payerId === me.id && e.convertedCents - myShare > 0
+                          ? "text-owed"
+                          : myShare > 0
+                            ? "text-owe"
+                            : "text-ink-faint"
+                      }`}>
+                        {me && e.payerId === me.id
+                          ? `you lent ${e.unitId && e.unitName
+                            ? formatUnitAmount(e.convertedCents - myShare, e.unitName)
+                            : fmtMoney(e.convertedCents - myShare, detail?.group.currency ?? e.currency)}`
+                          : myShare > 0
+                            ? `your share ${e.unitId && e.unitName
+                              ? formatUnitAmount(myShare, e.unitName)
+                              : fmtMoney(myShare, detail?.group.currency ?? e.currency)}`
+                            : "not involved"}
+                      </span>
+                    </span>
+                  </button>
+                  <div className="hidden shrink-0 items-center gap-0.5 sm:flex">
+                    <IconButton size="sm" variant="accent" label={`Edit ${e.title}`} onClick={() => onEditExpense(e.id)}>
+                      <Pencil className="h-4 w-4" />
+                    </IconButton>
+                    <IconButton size="sm" variant="danger" label={`Delete ${e.title}`} onClick={() => onDeleteExpense(e)}>
+                      <Trash2 className="h-4 w-4" />
+                    </IconButton>
+                  </div>
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      {expenses && expenses.length > 0 && hasMoreExpenses && (
+        <div className="p-3 text-center">
+          <Button variant="secondary" onClick={onLoadMore}>
+            Load more
+          </Button>
+        </div>
+      )}
+      </div>
+    </Card>
+  );
+});
+
 export default function GroupPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = use(params);
   const groupId = Number(id);
@@ -100,7 +335,6 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
   const { data: categoriesData, reload: reloadCategories } = useApiData<{ categories: { id: number; name: string }[] }>(
     "/api/categories", 0, { sync: false, enabled: showFilters || Boolean(filters.cat) }
   );
-  const categories = categoriesData?.categories ?? [];
   const {
     detail, expenses, insightExpenses, insightError, hasMoreExpenses, recurring, settlements, hasMoreSettlements,
     activity, refreshKey, loadError, loadDetail, reloadInsights, refreshAll, refreshBalancePreview, pollBalancePreview, detailSettled,
@@ -324,6 +558,24 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
     setEditing(null);
     setExpenseOpenGroup(groupId);
   }, [groupId, offline]);
+
+  const onFilterChange = useStableCallback((key: keyof GroupFilters, value: string) => setFilter(key)({ target: { value } }));
+  const onResetFilters = useStableCallback(resetFilters);
+  const onToggleFilters = useStableCallback(() => setShowFilters((value) => !value));
+  const onLoadMoreExpenses = useStableCallback(() => setExpenseLimit((limit) => limit + 50));
+  const onOpenRecurringList = useStableCallback(() => setRecurringListOpen(true));
+  const onOpenExpense = useStableCallback((expenseId: number) => {
+    setDetailFocus(null);
+    setDetailFromHome(false);
+    setDetailId(expenseId);
+  });
+  const onAddExpenseFromPanel = useStableCallback(() => {
+    setEditing(null);
+    setExpenseOpenGroup(groupId);
+  });
+  const onEditExpense = useStableCallback((expenseId: number) => { void openEdit(expenseId); });
+  const onDeleteExpense = useStableCallback((expense: Expense) => { void deleteExpense(expense); });
+  const onCopyInvite = useStableCallback(copyInviteLink);
 
   const editDraftChecked = useRef(false);
   useEffect(() => {
@@ -621,8 +873,6 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
     setSettleOpen(true);
   }
 
-  const monthOf = (date: string) => new Date(String(date).slice(0, 10) + "T00:00:00")
-    .toLocaleDateString("en-US", { month: "long", year: "numeric" });
   const filterCount = [filters.cat, filters.payer, filters.from, filters.to].filter(Boolean).length;
   const hideExpenseTools = expenses !== null && expenses.length === 0;
 
@@ -792,8 +1042,8 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
             aria-controls="group-tab-panel"
             data-group-tab={key}
             tabIndex={tab === key ? 0 : -1}
-            onPointerEnter={key === "balances" || key === "chat" ? preloadGroupModules : undefined}
-            onFocus={key === "balances" || key === "chat" ? preloadGroupModules : undefined}
+            onPointerEnter={key === "balances" ? preloadGroupModules : undefined}
+            onFocus={key === "balances" ? preloadGroupModules : undefined}
             onClick={() => setTab(key)}
             onKeyDown={(event) => moveTabFocus(event, key)}
             className={`flex min-h-[var(--control-h)] min-w-0 flex-col items-center justify-center gap-0.5 rounded-xl px-0.5 py-1 text-meta transition-colors focus-visible:outline-none focus-visible:ring-[var(--focus-ring)] focus-visible:ring-accent-soft sm:flex-row sm:gap-1.5 sm:rounded-full sm:text-body ${
@@ -808,181 +1058,29 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
 
       <div id="group-tab-panel" role="tabpanel" aria-label={`${TABS.find(({ key }) => key === tab)?.label} section`} className={`md:min-h-0 md:flex-1 md:overflow-hidden ${tab === "chat" ? "max-md:flex max-md:min-h-0 max-md:flex-1 max-md:flex-col" : ""}`}>
       {tab === "expenses" && (
-        <Card className="flex flex-col md:h-full md:min-h-0">
-          {/* Search, filters, and the group's repeating expenses sit on the list
-              they act on, not in a card of their own above it. */}
-          <div className={`${hideExpenseTools ? "hidden" : "flex"} items-center gap-1.5 border-b border-line p-2 md:shrink-0`}>
-            <div className="relative min-w-0 flex-1">
-              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-faint" />
-              <Input value={filters.q} onChange={setFilter("q")} placeholder="Search" className="pl-8" aria-label="Search expenses" />
-            </div>
-            <Button
-              variant={showFilters || filtersActive ? "secondary" : "ghost"}
-              onClick={() => setShowFilters((v) => !v)}
-              aria-expanded={showFilters || filterCount > 0}
-              aria-label={filterCount ? `Filters, ${filterCount} on` : "Filters"}
-              className="min-w-[var(--control-h)] !px-2.5"
-            >
-              <SlidersHorizontal className="h-4 w-4" />
-              <span>Filters</span>
-              {filterCount > 0 && <span className="flex h-5 min-w-5 items-center justify-center rounded-full bg-accent px-1 text-meta font-bold text-on-accent">{filterCount}</span>}
-            </Button>
-            <Button
-              variant="ghost"
-              onClick={() => setRecurringListOpen(true)}
-              aria-label={`Recurring expenses${recurring.length ? `, ${recurring.length}` : ""}`}
-              className="min-w-[var(--control-h)] !px-2.5"
-            >
-              <RefreshCcw className="h-4 w-4" />
-              <span>Recurring</span>
-              {recurring.length > 0 && <span className="flex h-5 min-w-5 items-center justify-center rounded-full bg-subtle px-1 text-meta font-semibold text-ink-soft">{recurring.length}</span>}
-            </Button>
-          </div>
-          {!hideExpenseTools && (showFilters || filterCount > 0) && (
-            <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,11rem),1fr))] gap-2 border-b border-line p-2 md:shrink-0">
-              <Select value={filters.cat} onChange={setFilter("cat")} aria-label="Filter by category">
-                <option value="">All categories</option>
-                {categories.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
-              </Select>
-              <Select value={filters.payer} onChange={setFilter("payer")} aria-label="Filter by payer">
-                <option value="">All payers</option>
-                {detail?.members.map((m) => <option key={m.id} value={m.id}>{m.displayName}</option>)}
-              </Select>
-              <DateField label="From" value={filters.from} onChange={setFilter("from")} aria-label="From date" />
-              <DateField label="To" value={filters.to} onChange={setFilter("to")} aria-label="To date" />
-              {filtersActive && (
-                <button
-                  onClick={resetFilters}
-                  className="col-span-full inline-flex min-h-[var(--control-h-sm)] items-center gap-1 justify-self-start rounded-lg px-1 text-body font-medium text-accent hover:bg-accent-soft"
-                >
-                  <X className="h-4 w-4" /> Clear filters
-                </button>
-              )}
-            </div>
-          )}
-          <div className="md:min-h-0 md:flex-1 md:overflow-y-auto">
-          {expenses === null ? (
-            <div className="space-y-2 p-3">
-              {[...Array(4)].map((_, i) => <div key={i} className="skeleton h-12 w-full" />)}
-            </div>
-          ) : expenses.length === 0 ? (
-            <EmptyState
-              icon={<Receipt className="h-6 w-6" />}
-              title={filtersActive ? "No expenses match your filters" : "No expenses yet"}
-              hint={filtersActive
-                ? "Try clearing the filters."
-                : (detail?.members.length ?? 0) <= 1
-                  ? "Invite someone to join this group, then add your first shared expense."
-                  : "Add the first shared expense to get rolling."}
-              action={
-                filtersActive ? (
-                  <Button variant="secondary" onClick={resetFilters}><X className="h-4 w-4" /> Clear filters</Button>
-                ) : (
-                  <div className="flex flex-wrap items-center justify-center gap-2">
-                    {(detail?.members.length ?? 0) <= 1 ? (
-                      <>
-                        <Button onClick={copyInviteLink} disabled={!detail}>
-                          <Copy className="h-4 w-4" /> Copy invite link
-                        </Button>
-                        <Button id="add-expense-trigger" variant="secondary" onClick={() => { setEditing(null); setExpenseOpenGroup(groupId); }}>
-                          <Plus className="h-4 w-4" /> Add expense
-                        </Button>
-                      </>
-                    ) : (
-                      <>
-                        <Button id="add-expense-trigger" onClick={() => { setEditing(null); setExpenseOpenGroup(groupId); }}>
-                          <Plus className="h-4 w-4" /> Add expense
-                        </Button>
-                        <Button variant="secondary" onClick={copyInviteLink} disabled={!detail}>
-                          <Copy className="h-4 w-4" /> Copy invite link
-                        </Button>
-                      </>
-                    )}
-                  </div>
-                )
-              }
-            />
-          ) : (
-            <ul>
-              {expenses.map((e, index) => {
-                const myShare = me ? (e.shares.find((s) => s.userId === me.id)?.convertedShareCents ?? 0) : 0;
-                const month = monthOf(e.date);
-                const newMonth = index === 0 || month !== monthOf(expenses[index - 1].date);
-                const day = new Date(String(e.date).slice(0, 10) + "T00:00:00");
-                return (
-                  <li key={e.id}>
-                    {newMonth && <SectionLabel className="border-b border-line bg-subtle px-3.5 py-1">{month}</SectionLabel>}
-                    <div className="group flex min-h-[var(--row-h)] items-stretch gap-2 border-b border-line px-3.5">
-                      <button
-                        onClick={() => { setDetailFocus(null); setDetailFromHome(false); setDetailId(e.id); }}
-                        onPointerEnter={preloadGroupModules}
-                        onFocus={preloadGroupModules}
-                        className="flex min-w-0 flex-1 items-center gap-3 rounded-lg py-1.5 text-left focus-visible:outline-none focus-visible:ring-[var(--focus-ring)] focus-visible:ring-accent-soft"
-                        aria-label={`View ${e.title}`}
-                      >
-                        <span className="w-9 shrink-0 text-center" aria-hidden>
-                          <span className="block text-meta font-semibold uppercase text-ink-faint">{day.toLocaleDateString("en-US", { month: "short" })}</span>
-                          <span className="block text-row font-semibold leading-none">{day.getDate()}</span>
-                        </span>
-                        <span className="min-w-0 flex-1">
-                          <RowTitle>
-                            {e.title}
-                            {e.attachmentCount > 0 && <Paperclip className="ml-1.5 inline h-3.5 w-3.5 text-ink-faint" aria-label="Has receipt" />}
-                          </RowTitle>
-                          <RowMeta>
-                            {e.payerId === me?.id ? "You" : e.payerName} paid
-                            {e.categoryName ? ` · ${e.categoryName}` : ""}
-                            {e.unitId && e.unitName
-                              ? ` · ${formatUnitAmount(e.amountCents, e.unitName)}`
-                              : e.currency !== detail?.group.currency && ` · ${fmtMoney(e.amountCents, e.currency)}`}
-                          </RowMeta>
-                        </span>
-                        <span className="max-w-[45%] shrink-0 text-right">
-                          <span className="tnum block text-body font-semibold">{e.unitId && e.unitName
-                            ? formatUnitAmount(e.convertedCents, e.unitName)
-                            : fmtMoney(e.convertedCents, detail?.group.currency ?? e.currency)}</span>
-                          <span className={`block text-meta font-medium ${
-                            me && e.payerId === me.id && e.convertedCents - myShare > 0
-                              ? "text-owed"
-                              : myShare > 0
-                                ? "text-owe"
-                                : "text-ink-faint"
-                          }`}>
-                            {me && e.payerId === me.id
-                              ? `you lent ${e.unitId && e.unitName
-                                ? formatUnitAmount(e.convertedCents - myShare, e.unitName)
-                                : fmtMoney(e.convertedCents - myShare, detail?.group.currency ?? e.currency)}`
-                              : myShare > 0
-                                ? `your share ${e.unitId && e.unitName
-                                  ? formatUnitAmount(myShare, e.unitName)
-                                  : fmtMoney(myShare, detail?.group.currency ?? e.currency)}`
-                                : "not involved"}
-                          </span>
-                        </span>
-                      </button>
-                      <div className="hidden shrink-0 items-center gap-0.5 sm:flex">
-                        <IconButton size="sm" variant="accent" label={`Edit ${e.title}`} onClick={() => openEdit(e.id)}>
-                          <Pencil className="h-4 w-4" />
-                        </IconButton>
-                        <IconButton size="sm" variant="danger" label={`Delete ${e.title}`} onClick={() => deleteExpense(e)}>
-                          <Trash2 className="h-4 w-4" />
-                        </IconButton>
-                      </div>
-                    </div>
-                  </li>
-                );
-              })}
-            </ul>
-          )}
-          {expenses && expenses.length > 0 && hasMoreExpenses && (
-            <div className="p-3 text-center">
-              <Button variant="secondary" onClick={() => setExpenseLimit((l) => l + 50)}>
-                Load more
-              </Button>
-            </div>
-          )}
-          </div>
-        </Card>
+        <ExpensesPanel
+          expenses={expenses}
+          hasMoreExpenses={hasMoreExpenses}
+          detail={detail}
+          me={me}
+          filters={filters}
+          filtersActive={filtersActive}
+          filterCount={filterCount}
+          showFilters={showFilters}
+          categories={categoriesData?.categories ?? null}
+          recurringCount={recurring.length}
+          hideExpenseTools={hideExpenseTools}
+          onFilterChange={onFilterChange}
+          onResetFilters={onResetFilters}
+          onToggleFilters={onToggleFilters}
+          onOpenRecurring={onOpenRecurringList}
+          onLoadMore={onLoadMoreExpenses}
+          onOpenExpense={onOpenExpense}
+          onAddExpense={onAddExpenseFromPanel}
+          onEditExpense={onEditExpense}
+          onDeleteExpense={onDeleteExpense}
+          onCopyInvite={onCopyInvite}
+        />
       )}
 
       {tab === "insights" && (

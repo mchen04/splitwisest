@@ -260,7 +260,10 @@ export function ExpenseForm({
 
   useEffect(() => {
     if (!open) return;
-    groupChips.current?.querySelector<HTMLElement>('[aria-checked="true"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    const frame = requestAnimationFrame(() => {
+      groupChips.current?.querySelector<HTMLElement>('[aria-checked="true"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    });
+    return () => cancelAnimationFrame(frame);
   }, [open, selectedGroupId]);
 
   function applyFields(f: ExpenseFields) {
