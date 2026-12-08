@@ -84,7 +84,7 @@ export interface GroupActivity {
   createdAt: string;
 }
 
-function expenseQuery(filters: { q: string; cat: string; payer: string; from: string; to: string }, limit: number) {
+export function expenseQuery(filters: { q: string; cat: string; payer: string; from: string; to: string }, limit: number) {
   const p = new URLSearchParams();
   if (filters.q.trim()) p.set("q", filters.q.trim());
   if (filters.cat) p.set("categoryId", filters.cat);
@@ -95,7 +95,10 @@ function expenseQuery(filters: { q: string; cat: string; payer: string; from: st
   return p;
 }
 
-interface ExpenseResponse { expenses: Expense[]; hasMore: boolean }
+export interface ExpenseResponse { expenses: Expense[]; hasMore: boolean }
+
+export type GroupBalanceSummary = { id: number; title: string; amountCents: number; updatedAt: string };
+export type GroupBalancePage = { version: string; balances: GroupBalanceSummary[]; hasMore: boolean; changeCursor: number };
 interface InsightExpense {
   categoryName: string | null;
   date: string;
@@ -207,8 +210,9 @@ export function useGroupPageData({
     loadError,
     loadDetail: reloadOverview,
     refreshBalancePreview: detailState.reloadFresh,
+    refreshRecurring: recurringState.reloadFresh,
     pollBalancePreview: detailState.reloadFreshCoalesced,
-    refreshGroupBalanceMutation: () => refreshAll(true),
+    refreshGroupBalanceMutation: () => detailState.reloadFresh(),
     reloadInsights: reloadInsightExpenses,
     refreshAll,
   };

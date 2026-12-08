@@ -16,6 +16,7 @@ export interface PersonProfile {
     username: string;
   };
   relationship: RelationshipState;
+  isFriend?: boolean;
   request: null | {
     id: number;
     direction: "incoming" | "outgoing";

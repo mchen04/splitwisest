@@ -206,12 +206,29 @@ describe("folded recurring expense creation", () => {
 
   it("loads the session, group, members and unit in one read before the write", async () => {
     results.push([[viewer], [group], [{ user_id: "7" }, { user_id: "8" }], []]);
-    results.push([[], [{ id: "41" }]]);
+    results.push([[], [{ id: "41", updated_at_token: updatedAt }]]);
 
     const response = await create();
 
     expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ id: 41 });
+    expect(await response.json()).toEqual({ recurring: {
+      id: 41,
+      title: "Rent",
+      amountCents: 50000,
+      currency: "USD",
+      unitId: null,
+      unitName: null,
+      payerId: 7,
+      payerName: "Alice",
+      categoryId: null,
+      participantIds: [7, 8],
+      notes: "",
+      cadence: "monthly",
+      nextDate: "2026-11-01",
+      anchorDay: 1,
+      active: true,
+      updatedAt,
+    } });
     expect(transaction).toHaveBeenCalledTimes(2);
     expect(captured[0]).toHaveLength(4);
   });

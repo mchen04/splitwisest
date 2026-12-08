@@ -109,5 +109,14 @@ export const POST = handler(async (req: NextRequest, { params }: Ctx) => {
     (priorRows[0] as Record<string, unknown> | undefined) ?? null,
     new Set(memberRows.map((row) => Number(row.user_id))),
   );
-  return NextResponse.json({ id });
+  const [created] = await sql`
+    SELECT title, amount_cents,
+      to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS updated_at_token
+    FROM group_obligations WHERE id = ${id} AND group_id = ${groupId}`;
+  return NextResponse.json({
+    id,
+    title: created ? created.title : input.title,
+    amountCents: created ? Number(created.amount_cents) : input.amountCents,
+    updatedAt: versionToken(created?.updated_at_token),
+  });
 });

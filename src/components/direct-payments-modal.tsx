@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { HandCoins, Pencil, Trash2 } from "lucide-react";
-import { api, ApiClientError, fmtMoney, fmtDate, useApiData } from "@/lib/client";
+import { api, ApiClientError, fmtMoney, fmtDate, patchReadCache, useApiData } from "@/lib/client";
 import { Modal, Button, IconButton, LoadError, RowMeta, confirmAction, toast } from "./ui";
 import { DirectSettleModal } from "./direct-settle-modal";
 import { SettleModal } from "./settle-modal";
@@ -44,7 +44,7 @@ export function DirectPaymentsModal({
   const [errorState, setErrorState] = useState<{ friendId: number; message: string } | null>(null);
   // An edited payment keeps its old version until the list is read again; its Delete waits for that.
   const [edited, setEdited] = useState<{ id: number; list: DirectSettlement[] | null } | null>(null);
-  const { data, error: loadError, reload } = useApiData<{ settlements: DirectSettlement[] }>(
+  const { data, error: loadError, reload, reloadFresh } = useApiData<{ settlements: DirectSettlement[] }>(
     `/api/settlements?friendId=${friend?.id ?? 0}`, 0, { sync: false, enabled: friend !== null }
   );
   // A failed first load is not an empty history: it says so and offers Try again.
@@ -77,7 +77,11 @@ export function DirectPaymentsModal({
     setErrorState(null);
     try {
       await api(`/api/settlements/${s.id}?expectedUpdatedAt=${encodeURIComponent(s.updatedAt)}`, { method: "DELETE" });
-      reload();
+      patchReadCache<{ settlements: DirectSettlement[] }>(`/api/settlements?friendId=${friendId}`, (current) => ({
+        ...current,
+        settlements: current.settlements.filter((item) => item.id !== s.id),
+      }));
+      reloadFresh();
       onChanged();
       toast("Payment deleted");
     } catch (err) {
@@ -163,7 +167,7 @@ export function DirectPaymentsModal({
           onClose={() => setEditing(null)}
           onSaved={() => {
             setEdited({ id: editing.id, list: data?.settlements ?? null });
-            reload();
+            reloadFresh();
             onChanged();
           }}
         />
@@ -173,7 +177,7 @@ export function DirectPaymentsModal({
           onClose={() => setEditing(null)}
           onSaved={() => {
             if (editing) setEdited({ id: editing.id, list: data?.settlements ?? null });
-            reload();
+            reloadFresh();
             onChanged();
           }}
           existing={editing}

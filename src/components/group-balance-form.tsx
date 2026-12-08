@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle, ArrowRight, Check, CheckCircle2, UserRound } from "lucide-react";
-import { api, ApiClientError, fmtMoney, useSync } from "@/lib/client";
+import { api, ApiClientError, fmtMoney, patchReadCache, useSync } from "@/lib/client";
 import { simplifyDebts } from "@/lib/money";
 import { computeGroupObligation, describeBalanceChange, formatGroupWeight, groupObligationCreatePayload, groupObligationDelta, parseGroupMoney, parseGroupWeight, GROUP_BALANCE_RECORD_CONFLICT, type SavedGroupObligation } from "@/lib/group-obligation-math";
 import { currencyStep, currencySymbol } from "@/lib/currencies";
@@ -27,6 +27,13 @@ export interface ExistingGroupBalance extends SavedGroupObligation {
 }
 
 const methods: Method[] = ["equal", "exact", "percentage", "shares"];
+
+type GroupBalanceListPage = {
+  version: string;
+  balances: { id: number; title: string; amountCents: number; updatedAt: string }[];
+  hasMore: boolean;
+  changeCursor: number;
+};
 
 function selectedNames(members: Member[], selected: Set<number>, meId: number, youLabel: string): string[] {
   return members.filter((member) => selected.has(member.id))
@@ -382,17 +389,29 @@ export function GroupBalanceForm({ groupId, groupName, currency, members, meId, 
     saving.current = true;
     setBusy(true);
     try {
-      if (existing) await api(`/api/group-balances/${existing.id}`, { method: "PATCH", body: preview.body });
-      else {
+      const isEditing = Boolean(existing);
+      let saved: { id: number; title: string; amountCents: number; updatedAt: string };
+      if (existing) {
+        const result = await api<{ ok: true; title: string; amountCents: number; updatedAt: string }>(
+          `/api/group-balances/${existing.id}`, { method: "PATCH", body: preview.body });
+        saved = { id: existing.id, title: result.title, amountCents: result.amountCents, updatedAt: result.updatedAt };
+      } else {
         const payload = groupObligationCreatePayload(preview.body);
         if (createRequest.current.payload && createRequest.current.payload !== payload) {
           createRequest.current.id = crypto.randomUUID();
         }
         createRequest.current.payload = payload;
-        await api(`/api/groups/${groupId}/group-balances`, { body: {
+        const result = await api<{ id: number; title: string; amountCents: number; updatedAt: string }>(`/api/groups/${groupId}/group-balances`, { body: {
           ...preview.body, clientRequestId: createRequest.current.id,
         } });
+        saved = result;
       }
+      patchReadCache<GroupBalanceListPage>(`/api/groups/${groupId}/group-balances?limit=50`, (current) => ({
+        ...current,
+        balances: isEditing
+          ? current.balances.map((row) => row.id === saved.id ? saved : row)
+          : [saved, ...current.balances.filter((row) => row.id !== saved.id)],
+      }));
       onSaved();
       onClose();
     } catch (e) {

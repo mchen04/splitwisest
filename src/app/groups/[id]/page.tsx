@@ -11,7 +11,7 @@ import {
 } from "lucide-react";
 import {
   api, apiCached, ApiClientError, fmtMoney, fmtDate, fmtTime, useMe, useFilters, useApiData, useSync,
-  forgetExpenseDetails, refreshExpenseDetails,
+  forgetExpenseDetails, refreshExpenseDetails, patchReadCache,
 } from "@/lib/client";
 import { AppShell, useOffline } from "@/components/shell";
 import {
@@ -29,7 +29,10 @@ import { ChatPane } from "@/components/chat";
 import { parseGroupQuery } from "@/components/deep-links";
 import { TARGET_ROW_CLASS, positiveRecordId } from "@/components/ai-chat/record-targets";
 import { UnitDebts } from "@/components/group-net";
-import { Expense, Recurring, Settlement, useGroupPageData, type GroupDetail } from "./use-group-page-data";
+import {
+  Expense, Recurring, Settlement, useGroupPageData, expenseQuery,
+  type ExpenseResponse, type GroupBalancePage, type GroupBalanceSummary, type GroupDetail,
+} from "./use-group-page-data";
 import { formatUnitAmount } from "@/lib/units";
 import { describeGroupHeaderBalance, describeGroupHeaderUnitBalances } from "@/lib/group-header-balance";
 import { groupBalanceAfterRow } from "@/lib/settlement-copy";
@@ -52,8 +55,6 @@ function preloadGroupModules() {
 }
 
 type Tab = "expenses" | "balances" | "insights" | "chat" | "activity";
-type GroupBalanceSummary = { id: number; title: string; amountCents: number; updatedAt: string };
-type GroupBalancePage = { version: string; balances: GroupBalanceSummary[]; hasMore: boolean; changeCursor: number };
 
 // Reads deep-link query params inside its own Suspense boundary, so the rest of
 // the page renders into the statically generated per-id shell.
@@ -338,7 +339,7 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
   const {
     detail, expenses, insightExpenses, insightError, hasMoreExpenses, recurring, settlements, hasMoreSettlements,
     activity, refreshKey, loadError, loadDetail, reloadInsights, refreshAll, refreshBalancePreview, pollBalancePreview, detailSettled,
-    refreshGroupBalanceMutation,
+    refreshGroupBalanceMutation, refreshRecurring,
   } = useGroupPageData({ groupId, filters, expenseLimit, settlementLimit, insightsEnabled: tab === "insights",
     activityEnabled: tab === "activity", balancesEnabled: tab === "balances" });
 
@@ -664,6 +665,10 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
     }))) return;
     try {
       await api(`/api/group-balances/${row.id}?expectedUpdatedAt=${encodeURIComponent(row.updatedAt)}`, { method: "DELETE" });
+      patchReadCache<GroupBalancePage>(`/api/groups/${groupId}/group-balances?limit=50`, (current) => ({
+        ...current,
+        balances: current.balances.filter((item) => item.id !== row.id),
+      }));
       afterGroupBalanceMutation();
       toast("Group balance deleted");
     } catch (e) {
@@ -683,6 +688,10 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
     try {
       await api(`/api/expenses/${expense.id}?expectedUpdatedAt=${encodeURIComponent(expense.updatedAt)}`, { method: "DELETE" });
       forgetExpenseDetails(expense.id);
+      patchReadCache<ExpenseResponse>(`/api/groups/${groupId}/expenses?${expenseQuery(filters, expenseLimit)}`, (current) => ({
+        ...current,
+        expenses: current.expenses.filter((item) => item.id !== expense.id),
+      }));
       toast("Expense deleted");
       refreshAll();
     } catch (err) {
@@ -704,7 +713,12 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
     }))) return;
     try {
       await api(`/api/recurring/${r.id}?expectedUpdatedAt=${encodeURIComponent(r.updatedAt)}`, { method: "DELETE" });
+      patchReadCache<{ recurring: Recurring[] }>(`/api/groups/${groupId}/recurring`, (current) => ({
+        ...current,
+        recurring: current.recurring.filter((rule) => rule.id !== r.id),
+      }));
       toast("Recurring expense stopped");
+      refreshRecurring();
       loadDetail();
     } catch (e) {
       toast(e instanceof ApiClientError ? e.message : "Could not stop the recurring expense", { tone: "error" });
@@ -1523,7 +1537,7 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
             <RecurringModal
               open={recurringOpen || !!editingRecurring}
               onClose={() => { setRecurringOpen(false); setEditingRecurring(null); }}
-              onSaved={loadDetail}
+              onSaved={() => { refreshRecurring(); loadDetail(); }}
               groupId={groupId}
               members={detail.members}
               meId={me.id}
@@ -1542,7 +1556,7 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
               units={detail.units}
               unsettled={memberUnsettled}
               autoReconcileUnits={detail.group.autoReconcileUnits}
-              onChanged={() => { loadDetail(); }}
+              onChanged={() => { loadDetail(true); }}
               onGone={() => router.push("/groups")}
             />
           )}

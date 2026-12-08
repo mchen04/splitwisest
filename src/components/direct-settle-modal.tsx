@@ -3,7 +3,7 @@
 import { useState } from "react";
 import Link from "next/link";
 import { CheckCircle2 } from "lucide-react";
-import { api, fmtMoney, todayStr, useFormState, amountInputToCents, useMe, useApiData } from "@/lib/client";
+import { api, fmtMoney, patchReadCache, todayStr, useFormState, amountInputToCents, useMe, useApiData } from "@/lib/client";
 import { Button, ErrorNote, Field, Modal, Select, toast } from "./ui";
 import { InfoNote, PaymentFlow, PaymentPreview, SettleFields } from "./settle-fields";
 import type { FriendObligation } from "@/lib/balances";
@@ -12,6 +12,15 @@ import { formatUnitAmount } from "@/lib/units";
 import type { GroupDetail } from "@/app/groups/[id]/use-group-page-data";
 import { directGroupBalanceNote, directPairPreviewLabel, directSettleToast } from "@/lib/settlement-copy";
 export { obligationKey };
+
+type SettlementRow = {
+  id: number;
+  amountCents: number;
+  currency: string;
+  date: string;
+  note: string;
+  updatedAt: string;
+};
 
 export interface DirectSettleFriend {
   id: number;
@@ -129,10 +138,16 @@ function DirectSettleForm({
     if (amountCents <= 0) return setError("Enter a positive amount");
     run(async () => {
       if (existing) {
-        await api(`/api/settlements/${existing.id}`, {
+        const result = await api<{ ok: true; updatedAt: string }>(`/api/settlements/${existing.id}`, {
           method: "PATCH",
           body: { amountCents, currency: paymentCurrency, date, note, expectedUpdatedAt: existing.updatedAt },
         });
+        patchReadCache<{ settlements: SettlementRow[] }>(`/api/settlements?friendId=${friend.id}`, (current) => ({
+          ...current,
+          settlements: current.settlements.map((row) => row.id === existing.id
+            ? { ...row, amountCents, currency: paymentCurrency, date, note, updatedAt: result.updatedAt }
+            : row),
+        }));
       } else if (obligation?.groupId !== null && obligation?.groupId !== undefined) {
         if (!me) throw new Error("Your account is still loading");
         await api(`/api/groups/${obligation.groupId}/settlements`, {

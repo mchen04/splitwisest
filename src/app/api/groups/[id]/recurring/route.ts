@@ -70,6 +70,6 @@ export const POST = handler(async (req: NextRequest, { params }: Ctx) => {
   } catch (error) {
     invalid = error;
   }
-  const id = await createRecurringExpenseForViewer(token, groupId, body, invalid);
-  return NextResponse.json({ id });
+  const recurring = await createRecurringExpenseForViewer(token, groupId, body, invalid);
+  return NextResponse.json({ recurring });
 });
