@@ -307,7 +307,10 @@ export function AppShell({ title, children, mobileBack, onAddExpense }: {
     const draft = readExpenseDraft(me.id);
     if (!draft || !groupsData.groups.some((group) => group.id === draft.groupId)) return;
     if (draft.mode === "new") {
-      requestAnimationFrame(() => setQuickAdd({ step: "form", groupId: draft.groupId }));
+      requestAnimationFrame(() => {
+        if (document.querySelector('[role="dialog"][aria-label="Add expense"]')) return;
+        setQuickAdd({ step: "form", groupId: draft.groupId });
+      });
     } else if (pathname !== `/groups/${draft.groupId}`) {
       router.push(`/groups/${draft.groupId}`);
     }
