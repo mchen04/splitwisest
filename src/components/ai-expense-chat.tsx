@@ -1746,11 +1746,12 @@ export function AiExpenseChatPane({
 
   async function pickFiles(list: FileList | null) {
     if (!list) return;
+    const selected = Array.from(list);
     if (fileInput.current) fileInput.current.value = "";
     preparingFilesRef.current += 1;
     setPreparingFiles((count) => count + 1);
     try {
-      for (const file of Array.from(list)) {
+      for (const file of selected) {
         if (filesRef.current.length >= MAX_FILES) break;
         try {
           const prepared = await prepareReceiptImage(file);
