@@ -71,8 +71,8 @@ import type { DebtEvidenceLink } from "@/lib/ai-debt-explanation";
 type Ctx = { params: Promise<{ id: string }> };
 
 const MAX_IMAGES = 2;
-const MAX_IMAGE_BYTES = 3 * 1024 * 1024;
-const MAX_REQUEST_BYTES = MAX_IMAGES * MAX_IMAGE_BYTES + 1024 * 1024;
+const MAX_IMAGE_BYTES = 3_145_728;
+const MAX_REQUEST_BYTES = 4_500_000;
 const ALLOWED_MIME = ["image/jpeg", "image/png", "image/webp", "image/gif"];
 const READ_TOOL_NAMES = new Set([
   "search_records", "summarize_records", "get_record", "get_balances", "explain_ledger", "what_if",
@@ -139,7 +139,7 @@ export const POST = handler(async (req: NextRequest, { params }: Ctx) => {
 
   const contentLength = Number(req.headers.get("content-length") ?? 0);
   if (Number.isFinite(contentLength) && contentLength > MAX_REQUEST_BYTES) {
-    badRequest("That message is too large. Attach up to 2 receipts of 3 MB each.");
+    badRequest("That message is too large. Attach up to 2 receipt images per message.");
   }
 
   const contentType = req.headers.get("content-type") ?? "";
@@ -185,7 +185,7 @@ export const POST = handler(async (req: NextRequest, { params }: Ctx) => {
   for (const file of fileValues) {
     if (!ALLOWED_MIME.includes(file.type)) badRequest("Receipt images must be JPEG, PNG, WebP, or GIF.");
     if (file.size <= 0) badRequest("That receipt image is empty.");
-    if (file.size > MAX_IMAGE_BYTES) badRequest("Each receipt image must be 3 MB or smaller.");
+    if (file.size > MAX_IMAGE_BYTES) badRequest("Each receipt image must be 3,145,728 bytes or smaller.");
     const data = Buffer.from(await file.arrayBuffer());
     if (!attachmentBytesMatchMime(data, file.type)) badRequest("That receipt image does not match its file type.");
     receipts.push({ mime: file.type, filename: safeAttachmentFilename(file.name), data });

@@ -38,6 +38,7 @@ import {
   type AiDraftPreview,
 } from "@/lib/ai-expense-draft";
 import { DraftSaveCoordinator } from "@/lib/ai-draft-save";
+import { prepareReceiptImage } from "@/lib/receipt-image";
 import { Button, Card, Chip, IconButton, Input, Modal, Money, Select, toast } from "./ui";
 import { CHAT_ACTION_FOCUS } from "./ai-chat/focus";
 import { postChatAttempt } from "./ai-chat/transport";
@@ -309,7 +310,6 @@ interface PickedFile {
 }
 
 const MAX_FILES = 2;
-const MAX_FILE_BYTES = 3 * 1024 * 1024;
 const ZERO_DECIMAL = new Set(["JPY", "KRW"]);
 
 function newId(): string {
@@ -1546,6 +1546,7 @@ export function AiExpenseChatPane({
   const [amountDrafts, setAmountDrafts] = useState<Record<string, string>>({});
   const [text, setText] = useState("");
   const [files, setFiles] = useState<PickedFile[]>([]);
+  const [preparingFiles, setPreparingFiles] = useState(0);
   const [sending, setSending] = useState(false);
   const [reconciling, setReconciling] = useState(false);
   const [confirming, setConfirming] = useState(false);
@@ -1589,6 +1590,7 @@ export function AiExpenseChatPane({
   const scroller = useRef<HTMLDivElement>(null);
   const composer = useRef<HTMLTextAreaElement>(null);
   const filesRef = useRef<PickedFile[]>([]);
+  const preparingFilesRef = useRef(0);
   const textRef = useRef("");
   const sendBusy = useRef(false);
   const pendingSend = useRef<SendAttempt<PickedFile> | null>(null);
@@ -1742,24 +1744,29 @@ export function AiExpenseChatPane({
     setEditingDetails(false);
   }
 
-  function pickFiles(list: FileList | null) {
+  async function pickFiles(list: FileList | null) {
     if (!list) return;
-    const next = [...filesRef.current];
-    for (const file of Array.from(list)) {
-      if (next.length >= MAX_FILES) break;
-      if (!["image/jpeg", "image/png", "image/webp", "image/gif"].includes(file.type)) {
-        setNotice("Receipt images must be JPEG, PNG, WebP, or GIF.");
-        continue;
-      }
-      if (file.size > MAX_FILE_BYTES) {
-        setNotice("Each receipt image must be 3 MB or smaller.");
-        continue;
-      }
-      next.push({ key: newId(), file, previewUrl: URL.createObjectURL(file) });
-    }
-    filesRef.current = next;
-    setFiles(next);
+    const selected = Array.from(list);
     if (fileInput.current) fileInput.current.value = "";
+    preparingFilesRef.current += 1;
+    setPreparingFiles((count) => count + 1);
+    try {
+      for (const file of selected) {
+        if (filesRef.current.length >= MAX_FILES) break;
+        try {
+          const prepared = await prepareReceiptImage(file);
+          if (filesRef.current.length >= MAX_FILES) break;
+          const next = [...filesRef.current, { key: newId(), file: prepared, previewUrl: URL.createObjectURL(prepared) }];
+          filesRef.current = next;
+          setFiles(next);
+        } catch (error) {
+          setNotice(error instanceof Error ? error.message : "That receipt image could not be prepared.");
+        }
+      }
+    } finally {
+      preparingFilesRef.current = Math.max(0, preparingFilesRef.current - 1);
+      setPreparingFiles((count) => Math.max(0, count - 1));
+    }
   }
 
   function removeFile(key: string) {
@@ -1927,6 +1934,7 @@ export function AiExpenseChatPane({
   async function send(event?: React.FormEvent) {
     event?.preventDefault();
     if (sendBusy.current) return;
+    if (preparingFilesRef.current > 0) return;
     if (!textRef.current.trim() && filesRef.current.length === 0) return;
     sendBusy.current = true;
     setSending(true);
@@ -2877,13 +2885,13 @@ export function AiExpenseChatPane({
             accept="image/jpeg,image/png,image/webp,image/gif"
             multiple
             className="hidden"
-            onChange={(event) => pickFiles(event.target.files)}
+            onChange={(event) => void pickFiles(event.target.files)}
           />
           <IconButton
             label="Attach receipt image"
             className={CHAT_ACTION_FOCUS}
             onClick={() => fileInput.current?.click()}
-            disabled={files.length >= MAX_FILES || sending}
+            disabled={files.length >= MAX_FILES || sending || preparingFiles > 0}
           >
             <ImagePlus className="h-5 w-5" />
           </IconButton>
@@ -2909,7 +2917,7 @@ export function AiExpenseChatPane({
           />
           <button
             type="submit"
-            disabled={sending || (!text.trim() && files.length === 0)}
+            disabled={sending || preparingFiles > 0 || (!text.trim() && files.length === 0)}
             aria-label="Send"
             onMouseDown={(event) => event.preventDefault()}
             className={`flex h-[var(--control-h)] w-[var(--control-h)] shrink-0 items-center justify-center rounded-lg bg-accent text-on-accent transition-colors hover:bg-accent-dark disabled:opacity-40 ${CHAT_ACTION_FOCUS}`}
