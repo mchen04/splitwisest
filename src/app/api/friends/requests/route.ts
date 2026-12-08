@@ -37,5 +37,5 @@ export const POST = handler(async (req: NextRequest) => {
   const result = await acceptFriendRequestForViewer(token, requestId);
   if (result.result === "missing") notFound("Request not found");
   if (result.result === "already-friends") badRequest("You are already friends");
-  return NextResponse.json({ ok: true });
+  return NextResponse.json({ ok: true, friend: result.friend });
 });

@@ -131,5 +131,5 @@ export const DELETE = handler(async (req: NextRequest) => {
   if (!result.removed && result.changed) {
     badRequest("Balances changed. Try again");
   }
-  return NextResponse.json({ ok: true });
+  return NextResponse.json({ ok: true, relationship: result.relationship });
 });
