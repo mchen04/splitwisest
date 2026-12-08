@@ -28,6 +28,34 @@ vi.mock("@/lib/client", async (importOriginal) => {
 
 type FormProps = Parameters<typeof ExpenseForm>[0];
 
+class MemoryStorage {
+  private items = new Map<string, string>();
+
+  get length() {
+    return this.items.size;
+  }
+
+  clear() {
+    this.items.clear();
+  }
+
+  getItem(key: string) {
+    return this.items.get(key) ?? null;
+  }
+
+  key(index: number) {
+    return [...this.items.keys()][index] ?? null;
+  }
+
+  removeItem(key: string) {
+    this.items.delete(key);
+  }
+
+  setItem(key: string, value: string) {
+    this.items.set(key, String(value));
+  }
+}
+
 function renderForm(overrides: Partial<FormProps> = {}) {
   return renderToStaticMarkup(createElement(ExpenseForm, {
     groupId: 3,
@@ -297,6 +325,11 @@ describe("expense form opens before group data arrives", () => {
 
   describe("saved draft opened before group data arrives", () => {
     beforeEach(() => {
+      const storage = new MemoryStorage() as unknown as Storage;
+      Object.defineProperty(window, "localStorage", { value: storage, configurable: true });
+      if (globalThis.localStorage !== storage) {
+        Object.defineProperty(globalThis, "localStorage", { value: storage, configurable: true });
+      }
       localStorage.clear();
     });
 
