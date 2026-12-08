@@ -461,7 +461,7 @@ export function AppShell({ title, children, mobileBack, onAddExpense }: {
           </button>
           {me && (
             <div className="flex items-center gap-1.5">
-              <Link prefetch={false} href="/settings" aria-current={isSelfProfile || pathname === "/settings" ? "page" : undefined} className={`flex min-h-[var(--control-h)] min-w-0 flex-1 items-center gap-2.5 rounded-xl px-2 py-1 transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent ${isSelfProfile || pathname === "/settings" ? "bg-accent-soft text-accent-dark" : "hover:bg-subtle"}`} title="Account settings">
+              <Link href="/settings" aria-current={isSelfProfile || pathname === "/settings" ? "page" : undefined} className={`flex min-h-[var(--control-h)] min-w-0 flex-1 items-center gap-2.5 rounded-xl px-2 py-1 transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent ${isSelfProfile || pathname === "/settings" ? "bg-accent-soft text-accent-dark" : "hover:bg-subtle"}`} title="Account settings">
                 <Avatar name={me.displayName} size="md" />
                 <div className="min-w-0 flex-1">
                   <p className={`truncate text-body font-semibold ${isSelfProfile || pathname === "/settings" ? "text-accent-dark" : "text-ink"}`} title={me.displayName}>{me.displayName}</p>

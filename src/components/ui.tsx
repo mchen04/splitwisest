@@ -442,17 +442,6 @@ export function Modal({
       [...(panelRef.current?.querySelectorAll<HTMLElement>(FOCUSABLE) ?? [])]
         // Unchecked radios (tabIndex -1) are not Tab stops.
         .filter((element) => element.tabIndex >= 0 && element.getClientRects().length > 0);
-    // With a mouse or keyboard, start in the field the dialog exists for. On a
-    // touch screen a programmatic focus cannot raise the keyboard, so the panel
-    // takes focus and the first Tab still lands on the first control.
-    const preferred = panelRef.current?.querySelector<HTMLElement>("[data-autofocus]");
-    const finePointer = typeof window.matchMedia === "function" && window.matchMedia("(pointer: fine)").matches;
-    if (preferred && finePointer) {
-      preferred.focus({ preventScroll: true });
-      if (document.activeElement !== preferred) panelRef.current?.focus({ preventScroll: true });
-    } else {
-      panelRef.current?.focus({ preventScroll: true });
-    }
     const layer = {};
     modalStack.push(layer);
     const onKey = (e: KeyboardEvent) => {
@@ -476,6 +465,14 @@ export function Modal({
     };
     document.addEventListener("keydown", onKey);
     const lockFrame = requestAnimationFrame(() => {
+      const preferred = panelRef.current?.querySelector<HTMLElement>("[data-autofocus]");
+      const finePointer = typeof window.matchMedia === "function" && window.matchMedia("(pointer: fine)").matches;
+      if (preferred && finePointer) {
+        preferred.focus({ preventScroll: true });
+        if (document.activeElement !== preferred) panelRef.current?.focus({ preventScroll: true });
+      } else {
+        panelRef.current?.focus({ preventScroll: true });
+      }
       document.body.style.overflow = "hidden";
     });
     return () => {
