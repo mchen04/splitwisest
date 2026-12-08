@@ -426,6 +426,47 @@ BEGIN
 END;
 $$;
 
+CREATE OR REPLACE FUNCTION group_balance_cache_users_update()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+DECLARE
+  affected_group_id bigint;
+BEGIN
+  FOR affected_group_id IN
+    SELECT DISTINCT gm.group_id
+    FROM new_rows nr
+    JOIN old_rows orr ON orr.id = nr.id
+    JOIN group_members gm ON gm.user_id = nr.id
+    WHERE nr.display_name IS DISTINCT FROM orr.display_name
+    ORDER BY gm.group_id
+  LOOP
+    PERFORM refresh_group_balance_cache(affected_group_id);
+  END LOOP;
+  RETURN NULL;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION group_balance_cache_groups_update()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+DECLARE
+  affected_group_id bigint;
+BEGIN
+  FOR affected_group_id IN
+    SELECT DISTINCT nr.id
+    FROM new_rows nr
+    JOIN old_rows orr ON orr.id = nr.id
+    WHERE nr.currency IS DISTINCT FROM orr.currency
+    ORDER BY nr.id
+  LOOP
+    PERFORM refresh_group_balance_cache(affected_group_id);
+  END LOOP;
+  RETURN NULL;
+END;
+$$;
+
 DROP TRIGGER IF EXISTS group_balance_cache_expenses_insert ON expenses;
 CREATE TRIGGER group_balance_cache_expenses_insert
 AFTER INSERT ON expenses
@@ -552,6 +593,26 @@ REFERENCING OLD TABLE AS old_rows
 FOR EACH STATEMENT
 EXECUTE FUNCTION group_balance_cache_members_delete();
 
+DROP TRIGGER IF EXISTS group_balance_cache_users_update ON users;
+CREATE TRIGGER group_balance_cache_users_update
+AFTER UPDATE ON users
+REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows
+FOR EACH STATEMENT
+EXECUTE FUNCTION group_balance_cache_users_update();
+
+DROP TRIGGER IF EXISTS group_balance_cache_groups_update ON groups;
+CREATE TRIGGER group_balance_cache_groups_update
+AFTER UPDATE ON groups
+REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows
+FOR EACH STATEMENT
+EXECUTE FUNCTION group_balance_cache_groups_update();
+
+INSERT INTO group_member_balance_cache (group_id, user_id, net_cents)
+SELECT g.id, b.user_id, b.net_cents
+FROM groups g
+CROSS JOIN LATERAL group_balance_rows_compute(g.id) b
+ON CONFLICT (group_id, user_id) DO UPDATE SET net_cents = EXCLUDED.net_cents;
+
 CREATE OR REPLACE FUNCTION group_balance_rows(target_group_id bigint)
 RETURNS TABLE(user_id bigint, display_name text, net_cents bigint)
 LANGUAGE sql
@@ -563,12 +624,6 @@ AS $$
   WHERE c.group_id = target_group_id
   ORDER BY u.display_name, c.user_id
 $$;
-
-INSERT INTO group_member_balance_cache (group_id, user_id, net_cents)
-SELECT g.id, b.user_id, b.net_cents
-FROM groups g
-CROSS JOIN LATERAL group_balance_rows_compute(g.id) b
-ON CONFLICT (group_id, user_id) DO UPDATE SET net_cents = EXCLUDED.net_cents;
 
 INSERT INTO schema_migrations (name)
 VALUES ('20261208_group_balance_cache')

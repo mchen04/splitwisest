@@ -96,7 +96,7 @@ pnpm migrate:apply scripts/migrations/20261129_group_balance_fast_path.sql
 To roll back, apply the `group_balance_rows` definition from `20261114_group_units.sql` again.
 
 `20261208_group_balance_cache.sql` replaces `group_balance_rows` with a primary-key lookup over `group_member_balance_cache`.
-Statement-level triggers on expenses, expense shares, settlements, group obligations, their allocations, and group members keep the cache equal to `group_balance_rows_compute`, the former canonical scan.
+Statement-level triggers on expenses, expense shares, settlements, group obligations, their allocations, group members, user display names, and group currencies keep the cache equal to `group_balance_rows_compute`, the former canonical scan.
 The migration backfills every existing group in the same transaction.
 Apply it to an existing database:
 
