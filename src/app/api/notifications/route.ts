@@ -49,16 +49,18 @@ export const PATCH = handler(async (req: NextRequest) => {
     parsed.success ? parsed.data : { read: false };
   const viewer = sql`(SELECT s.user_id FROM sessions s JOIN users u ON u.id = s.user_id
     WHERE s.token = ${token} AND s.expires_at > now() AND u.deleted_at IS NULL)`;
-  const [users] = await sql.transaction((tx) => [
+  const [users, , counts] = await sql.transaction((tx) => [
     tx`SELECT u.id, u.username, u.display_name, u.invite_code
       FROM (${viewer}) v JOIN users u ON u.id = v.user_id`,
     tx`UPDATE notifications n SET read_at = CASE WHEN ${body.read} THEN now() ELSE NULL END
       WHERE user_id = ${viewer} AND notification_visible(n) AND ${parsed.success}::boolean
         AND (id = ${body.id ?? null} OR (${body.throughId ?? null}::bigint IS NOT NULL AND id <= ${body.throughId ?? null}))`,
+    tx`SELECT count(*)::int AS unread FROM notifications n
+      WHERE user_id = ${viewer} AND read_at IS NULL AND notification_visible(n)`,
   ]);
   const user = users[0];
   if (!user) throw new AuthError();
   await markSessionOwner(Number(user.id));
   if (!parsed.success) throw parsed.error;
-  return NextResponse.json({ ok: true });
+  return NextResponse.json({ ok: true, unreadCount: Number(counts?.[0]?.unread ?? 0) });
 });
