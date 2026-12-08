@@ -57,12 +57,10 @@ describe("useApiData initial fetch", () => {
     expect(fetches).toEqual(["/api/dm/2/messages"]);
   });
 
-  it("waits for the debounce timer when debounceMs is positive", async () => {
+  it("fires the first debounced query immediately", async () => {
     client.useApiData("/api/dm/3/messages", 50, { sync: false });
-    expect(fetches).toEqual([]);
-    await vi.advanceTimersByTimeAsync(49);
-    expect(fetches).toEqual([]);
-    await vi.advanceTimersByTimeAsync(1);
+    expect(fetches).toEqual(["/api/dm/3/messages"]);
+    await vi.advanceTimersByTimeAsync(50);
     expect(fetches).toEqual(["/api/dm/3/messages"]);
   });
 });
