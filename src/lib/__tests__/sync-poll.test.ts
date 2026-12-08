@@ -90,6 +90,18 @@ describe("shared sync polling", () => {
     expect(later).toHaveLength(0);
   });
 
+  it("does not fire a duplicate sync on the first click after mount", async () => {
+    client.useSync(vi.fn(), true);
+    await settle();
+    expect(requests).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(300);
+    emit("pointerdown");
+    await vi.advanceTimersByTimeAsync(3699);
+    expect(requests).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(requests).toHaveLength(2);
+  });
+
   it("keeps a four second cadence with input every thirty seconds for an hour", async () => {
     client.useSync(vi.fn(), true);
     emit("pointerdown");

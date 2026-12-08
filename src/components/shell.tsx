@@ -18,6 +18,18 @@ import { Avatar, ConfirmHost, IconButton, ToastRegion } from "./ui";
 
 const QuickAddExpense = dynamic(() => import("./quick-add-expense").then((m) => m.QuickAddExpense));
 
+const SHELL_MODULE_PRELOADS = [
+  () => import("./quick-add-expense"),
+];
+const shellModulesPreloaded = new Set<() => Promise<unknown>>();
+function preloadShellModules() {
+  for (const load of SHELL_MODULE_PRELOADS) {
+    if (shellModulesPreloaded.has(load)) continue;
+    shellModulesPreloaded.add(load);
+    void load().catch(() => { shellModulesPreloaded.delete(load); });
+  }
+}
+
 interface GroupRef {
   id: number;
   name: string;
@@ -226,6 +238,20 @@ export function AppShell({ title, children, mobileBack }: {
   const me = useMe();
   const unread = useUnread();
   const { theme, toggle } = useTheme();
+  useEffect(() => {
+    let idle: number | null = null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    if ("requestIdleCallback" in window) idle = window.requestIdleCallback(preloadShellModules, { timeout: 150 });
+    else timer = setTimeout(preloadShellModules, 120);
+    window.addEventListener("pointerdown", preloadShellModules, { passive: true });
+    window.addEventListener("focus", preloadShellModules);
+    return () => {
+      if (idle !== null) window.cancelIdleCallback(idle);
+      if (timer !== null) clearTimeout(timer);
+      window.removeEventListener("pointerdown", preloadShellModules);
+      window.removeEventListener("focus", preloadShellModules);
+    };
+  }, []);
   const {
     data: groupsData,
     error: groupsError,
