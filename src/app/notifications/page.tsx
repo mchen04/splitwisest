@@ -8,7 +8,7 @@ import {
 } from "lucide-react";
 import { AppShell } from "@/components/shell";
 import { Button, Card, EmptyState, ErrorNote, Segmented } from "@/components/ui";
-import { api, fmtTime, useSync } from "@/lib/client";
+import { api, apiCached, fmtTime, useSync } from "@/lib/client";
 import type { NotificationItem } from "@/lib/notification-types";
 import {
   TARGET_ROW_CLASS,
@@ -44,8 +44,7 @@ function categoryBadge(category: NotificationItem["category"]) {
   return CATEGORY_BADGES[category] ?? CATEGORY_BADGES.test;
 }
 
-// Inbox reads stay out of the persistent financial read cache and die on account/navigation changes.
-function useInbox(path: string) {
+export function useInbox(path: string) {
   const [revision, setRevision] = useState(0);
   const [state, setState] = useState<{ path: string; data: Inbox | null; error: string | null }>({ path, data: null, error: null });
   const reload = useCallback(() => setRevision((n) => n + 1), []);
@@ -57,7 +56,8 @@ function useInbox(path: string) {
   });
   useEffect(() => {
     let active = true;
-    void api<Inbox>(path).then((data) => { if (active) setState({ path, data, error: null }); })
+    const request = revision === 0 ? apiCached<Inbox>(path) : api<Inbox>(path);
+    void request.then((data) => { if (active) setState({ path, data, error: null }); })
       .catch(() => { if (active) setState({ path, data: null, error: "Could not load notifications. Check your connection and try again." }); });
     return () => { active = false; };
   }, [path, revision]);
