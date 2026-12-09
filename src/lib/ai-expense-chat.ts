@@ -290,9 +290,8 @@ export async function requireAiChatGroup(groupId: number, userId: number): Promi
   return assertAiChatAccess(rows[0] as AiChatAccessRow | undefined);
 }
 
-const sessionViewer = (token: string) => sql`
-  SELECT s.user_id AS id FROM sessions s JOIN users su ON su.id = s.user_id
-  WHERE s.token = ${token} AND s.expires_at > now() AND su.deleted_at IS NULL`;
+const sessionViewer = (token: string) => sql`(SELECT s.user_id FROM sessions s JOIN users su ON su.id = s.user_id
+  WHERE s.token = ${token} AND s.expires_at > now() AND su.deleted_at IS NULL)`;
 
 function aiChatContextFromRows(
   groupId: number,

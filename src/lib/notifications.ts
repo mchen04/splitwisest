@@ -120,7 +120,7 @@ export async function createTestNotificationForToken(args: {
   const allowedIds = allowed ?? [];
   const [users, queued] = await sql.transaction((tx) => [
     tx`SELECT u.id, u.username, u.display_name, u.invite_code
-      FROM (${viewer}) v JOIN users u ON u.id = v.user_id`,
+      FROM (${viewer}) v JOIN users u ON u.id = v.id`,
     tx`
     WITH rate AS (
       INSERT INTO auth_rate_limits(scope, key, window_start, attempts)
