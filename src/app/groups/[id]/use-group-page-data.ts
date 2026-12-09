@@ -50,6 +50,7 @@ export interface Recurring {
   payerId: number;
   payerName: string;
   categoryId: number | null;
+  categoryName: string | null;
   participantIds: number[];
   notes: string;
   cadence: string;
