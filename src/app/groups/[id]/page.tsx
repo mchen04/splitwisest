@@ -1537,7 +1537,7 @@ export default function GroupPage({ params }: { params: Promise<{ id: string }> 
             <RecurringModal
               open={recurringOpen || !!editingRecurring}
               onClose={() => { setRecurringOpen(false); setEditingRecurring(null); }}
-              onSaved={() => { refreshRecurring(); loadDetail(); }}
+              onSaved={(saved) => { if (!saved) refreshRecurring(); loadDetail(); }}
               groupId={groupId}
               members={detail.members}
               meId={me.id}

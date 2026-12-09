@@ -115,7 +115,9 @@ export const PATCH = handler(async (req: NextRequest, { params }: Ctx) => {
         FROM members_ok
         WHERE r.id = ${recurringId}
           AND to_char(r.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') = ${body.expectedUpdatedAt}
-        RETURNING r.id, to_char(r.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS updated_at
+        RETURNING r.id, r.title, r.amount_cents, r.currency, r.unit_id, r.payer_id, r.category_id,
+          r.participant_ids, r.notes, r.cadence, r.next_date, r.anchor_day, r.active,
+          to_char(r.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS updated_at
       ),
       a AS (
         INSERT INTO activity (group_id, actor_id, type, summary, data)
@@ -136,7 +138,22 @@ export const PATCH = handler(async (req: NextRequest, { params }: Ctx) => {
         (SELECT ok FROM participants_ok) AS participants_ok,
         (SELECT ok FROM category_ok) AS category_ok,
         (SELECT ok FROM unit_ok) AS unit_ok,
-        (SELECT updated_at FROM upd) AS updated_at`);
+        (SELECT updated_at FROM upd) AS updated_at,
+        (SELECT title FROM upd) AS title,
+        (SELECT amount_cents FROM upd) AS amount_cents,
+        (SELECT currency FROM upd) AS currency,
+        (SELECT unit_id FROM upd) AS unit_id,
+        (SELECT payer_id FROM upd) AS payer_id,
+        (SELECT display_name FROM users WHERE id = (SELECT payer_id FROM upd)) AS payer_name,
+        (SELECT name FROM group_units WHERE id = (SELECT unit_id FROM upd)) AS unit_name,
+        (SELECT category_id FROM upd) AS category_id,
+        (SELECT name FROM categories WHERE id = (SELECT category_id FROM upd)) AS category_name,
+        (SELECT participant_ids FROM upd) AS participant_ids,
+        (SELECT notes FROM upd) AS notes,
+        (SELECT cadence FROM upd) AS cadence,
+        (SELECT next_date FROM upd) AS next_date,
+        (SELECT anchor_day FROM upd) AS anchor_day,
+        (SELECT active FROM upd) AS active`);
     }
     return queries;
   });
@@ -167,7 +184,28 @@ export const PATCH = handler(async (req: NextRequest, { params }: Ctx) => {
     badRequest("Recurring expense changed, refresh and try again");
   }
   if (Number(updated?.[0]?.updated ?? 0) === 0) badRequest("Payer and participants must be group members");
-  return NextResponse.json({ ok: true, updatedAt: versionToken(updated[0].updated_at) });
+  const saved = updated[0];
+  const updatedAt = versionToken(saved.updated_at);
+  const recurring = {
+    id: recurringId,
+    title: saved.title,
+    amountCents: Number(saved.amount_cents),
+    currency: saved.currency,
+    unitId: saved.unit_id === null ? null : Number(saved.unit_id),
+    unitName: saved.unit_name ?? null,
+    payerId: Number(saved.payer_id),
+    payerName: saved.payer_name,
+    categoryId: saved.category_id ? Number(saved.category_id) : null,
+    categoryName: saved.category_name ?? null,
+    participantIds: (saved.participant_ids as number[]).map(Number),
+    notes: saved.notes,
+    cadence: saved.cadence,
+    nextDate: saved.next_date,
+    anchorDay: saved.anchor_day ? Number(saved.anchor_day) : null,
+    active: saved.active,
+    updatedAt,
+  };
+  return NextResponse.json({ ok: true, updatedAt, recurring });
 });
 
 export const DELETE = handler(async (req: NextRequest, { params }: Ctx) => {

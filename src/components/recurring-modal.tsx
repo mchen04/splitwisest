@@ -73,7 +73,7 @@ export function RecurringModal({
     run(async () => {
       let created: Recurring | undefined;
       if (existing) {
-        await api(`/api/recurring/${existing.id}`, {
+        const result = await api<{ ok: true; updatedAt: string; recurring: Recurring }>(`/api/recurring/${existing.id}`, {
           method: "PATCH",
           body: {
             title: title.trim(), amountCents, currency: unitCurrency ?? existing.currency, unitId, payerId,
@@ -82,6 +82,17 @@ export function RecurringModal({
             expectedUpdatedAt: existing.updatedAt,
           },
         });
+        const saved = result.recurring;
+        patchReadCache<{ recurring: Recurring[] }>(`/api/groups/${groupId}/recurring`, (current) => {
+          const index = current.recurring.findIndex((rule) => rule.id === saved.id);
+          return {
+            ...current,
+            recurring: index === -1
+              ? [...current.recurring, saved]
+              : current.recurring.map((rule, i) => i === index ? saved : rule),
+          };
+        });
+        created = saved;
       } else {
         const result = await api<{ recurring: Recurring }>(`/api/groups/${groupId}/recurring`, {
           body: {
