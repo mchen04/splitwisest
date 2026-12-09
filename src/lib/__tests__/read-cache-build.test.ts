@@ -95,3 +95,134 @@ describe("persisted read cache build identity", () => {
     expect(next.cacheGet(PATH)).toEqual(OLD_DETAIL);
   });
 });
+
+const NOTIFICATIONS_PATH = "/api/notifications?unread=0";
+const INBOX = { notifications: [], unreadCount: 1, nextBefore: null };
+
+function jsonResponse(body: unknown, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+describe("notification reads stay out of the persistent read cache", () => {
+  it("ignores a persisted notification payload", async () => {
+    seed({
+      owner: "u1",
+      build: "build-b",
+      entries: [[NOTIFICATIONS_PATH, INBOX, Date.now()], [PATH, OLD_DETAIL, Date.now()]],
+    });
+    const client = await import("../client");
+
+    client.hydrateReadCache();
+
+    expect(client.cacheGet(NOTIFICATIONS_PATH)).toBeNull();
+    expect(client.cacheGet(PATH)).toEqual(OLD_DETAIL);
+  });
+
+  it("never persists a notification read", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (input: string) =>
+      jsonResponse(input === NOTIFICATIONS_PATH ? INBOX : OLD_DETAIL)));
+    const client = await import("../client");
+
+    await client.warmEphemeralRead(NOTIFICATIONS_PATH);
+    await client.apiCached(PATH);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    const stored = JSON.parse(store.get(KEY) ?? "null") as { entries: [string, unknown, number][] };
+    expect(stored.entries.some(([path]) => path.startsWith("/api/notifications"))).toBe(false);
+    expect(stored.entries.some(([path]) => path === PATH)).toBe(true);
+    expect(client.cacheGet(NOTIFICATIONS_PATH)).toBeNull();
+  });
+});
+
+describe("ephemeral warm reads", () => {
+  it("hands off one click-started request exactly once and fetches fresh afterwards", async () => {
+    const fetchMock = vi.fn(async (input: string) =>
+      jsonResponse(input === NOTIFICATIONS_PATH ? INBOX : {}));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = await import("../client");
+
+    const warm = client.warmEphemeralRead(NOTIFICATIONS_PATH);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0][0]).toBe(NOTIFICATIONS_PATH);
+
+    expect(client.takeEphemeralRead(NOTIFICATIONS_PATH)).toBe(warm);
+    expect(client.takeEphemeralRead(NOTIFICATIONS_PATH)).toBeNull();
+    await expect(warm).resolves.toEqual(INBOX);
+
+    await expect(client.api(NOTIFICATIONS_PATH)).resolves.toEqual(INBOX);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(client.cacheGet(NOTIFICATIONS_PATH)).toBeNull();
+    expect(store.has(KEY)).toBe(false);
+  });
+
+  it("drops a rejected warm read so it cannot poison the next load", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => jsonResponse({ error: "Request failed" }, 500)));
+    const client = await import("../client");
+
+    const warm = client.warmEphemeralRead(NOTIFICATIONS_PATH);
+    await expect(warm).rejects.toThrow("Request failed");
+
+    expect(client.takeEphemeralRead(NOTIFICATIONS_PATH)).toBeNull();
+  });
+
+  it("expires a warm read after five seconds", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => jsonResponse(INBOX)));
+    const client = await import("../client");
+    let now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+
+    const warm = client.warmEphemeralRead(NOTIFICATIONS_PATH);
+    now += 5001;
+    expect(client.takeEphemeralRead(NOTIFICATIONS_PATH)).toBeNull();
+    await expect(warm).resolves.toEqual(INBOX);
+    clock.mockRestore();
+  });
+
+  it("drops a warm read when the cache owner cookie changes", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => jsonResponse(INBOX)));
+    const client = await import("../client");
+
+    client.warmEphemeralRead(NOTIFICATIONS_PATH);
+    (document as { cookie: string }).cookie = "sw_cache_owner=u2";
+
+    expect(client.takeEphemeralRead(NOTIFICATIONS_PATH)).toBeNull();
+  });
+
+  it("clears warm reads on a non-GET mutation", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (_input: string, init?: RequestInit) =>
+      jsonResponse(init?.method === "GET" ? INBOX : { ok: true })));
+    const client = await import("../client");
+
+    client.warmEphemeralRead(NOTIFICATIONS_PATH);
+    await client.api("/api/groups/1", { method: "POST", body: {} });
+
+    expect(client.takeEphemeralRead(NOTIFICATIONS_PATH)).toBeNull();
+  });
+
+  it("clears warm reads on logout", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (_input: string, init?: RequestInit) =>
+      jsonResponse(init?.method === "GET" ? INBOX : {})));
+    const client = await import("../client");
+
+    client.warmEphemeralRead(NOTIFICATIONS_PATH);
+    await client.api("/api/auth/logout", { method: "POST" });
+
+    expect(client.takeEphemeralRead(NOTIFICATIONS_PATH)).toBeNull();
+  });
+
+  it("clears warm reads on a 401", async () => {
+    vi.stubGlobal("location", { pathname: "/notifications", href: "" });
+    vi.stubGlobal("fetch", vi.fn()
+      .mockResolvedValueOnce(jsonResponse(INBOX))
+      .mockResolvedValueOnce(jsonResponse({ error: "Request failed" }, 401)));
+    const client = await import("../client");
+
+    client.warmEphemeralRead(NOTIFICATIONS_PATH);
+    await expect(client.api(NOTIFICATIONS_PATH)).rejects.toThrow("Not authenticated");
+
+    expect(client.takeEphemeralRead(NOTIFICATIONS_PATH)).toBeNull();
+  });
+});

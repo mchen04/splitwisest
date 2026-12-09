@@ -171,6 +171,7 @@ function MobileHeader({ pathname, notifications, me, mobileBack, isSelfProfile =
           </span>
         ) : (
           <Link
+            prefetch={false}
             href={parentPath(pathname)}
             aria-label="Back"
             className="flex h-11 w-11 items-center justify-center rounded-full text-ink-soft transition-colors hover:bg-subtle hover:text-ink focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
@@ -179,11 +180,12 @@ function MobileHeader({ pathname, notifications, me, mobileBack, isSelfProfile =
           </Link>
         )}
       </div>
-      <Link href="/" className="flex min-h-11 items-center px-1">
+      <Link prefetch={false} href="/" className="flex min-h-11 items-center px-1">
         <Wordmark className="text-body tracking-[0.16em] min-[22.5rem]:text-section min-[22.5rem]:tracking-[0.22em]" />
       </Link>
       <div className="flex items-center justify-self-end">
         <Link
+          prefetch={false}
           href="/expenses"
           onClick={(e) => warmNavOnClick(e, "/expenses")}
           aria-current={pathname === "/expenses" ? "page" : undefined}
@@ -194,6 +196,7 @@ function MobileHeader({ pathname, notifications, me, mobileBack, isSelfProfile =
           {pathname === "/" && <span className="hidden min-[22.5rem]:inline">Search</span>}
         </Link>
         <Link
+          prefetch={false}
           href="/notifications"
           onClick={(e) => warmNavOnClick(e, "/notifications")}
           aria-current={notificationsActive ? "page" : undefined}
@@ -209,6 +212,7 @@ function MobileHeader({ pathname, notifications, me, mobileBack, isSelfProfile =
         </Link>
         {me ? (
           <Link
+            prefetch={false}
             href="/settings"
             aria-current={isSelfProfile || pathname === "/settings" ? "page" : undefined}
             aria-label="Account settings"
@@ -385,7 +389,7 @@ export function AppShell({ title, children, mobileBack, onAddExpense }: {
     <div className="app-frame md:flex md:h-dvh md:flex-col">
       {/* Desktop / tablet sidebar */}
       <aside className="fixed inset-y-0 left-0 z-40 hidden w-60 flex-col border-r border-line bg-card md:flex">
-        <Link href="/" className="flex items-center gap-2.5 px-5 pb-4 pt-5">
+        <Link prefetch={false} href="/" className="flex items-center gap-2.5 px-5 pb-4 pt-5">
           <BrandMark />
           <Wordmark className="text-body tracking-[0.2em]" />
         </Link>
@@ -435,6 +439,7 @@ export function AppShell({ title, children, mobileBack, onAddExpense }: {
                     const groupUnread = readGroupIds.has(g.id) ? 0 : (g.unreadMessages ?? 0);
                     return (
                       <Link
+                        prefetch={false}
                         key={g.id}
                         href={`/groups/${g.id}`}
                         onClick={(e) => warmNavOnClick(e, `/groups/${g.id}`)}

@@ -15,6 +15,7 @@ export async function api<T = unknown>(
   opts: { method?: string; body?: unknown; form?: FormData; sync?: boolean } = {}
 ): Promise<T> {
   const method = opts.method ?? (opts.body || opts.form ? "POST" : "GET");
+  if (method !== "GET") clearEphemeralReads();
   const res = await fetch(path, {
     method,
     headers: opts.body ? { "Content-Type": "application/json" } : undefined,
@@ -66,12 +67,14 @@ const cacheStoredAt = new Map<string, number>();
 const inflight = new Map<string, Promise<unknown>>();
 const requestGeneration = new Map<string, number>();
 const readUpdateListeners = new Set<(path: string) => void>();
+const ephemeralReads = new Map<string, { owner: string | null; at: number; promise: Promise<unknown> }>();
 let cacheEpoch = 0;
 const READ_CACHE_KEY = "splitwisest.read-cache.v1";
 const CACHE_OWNER_COOKIE = "sw_cache_owner";
 const BUILD_ID = process.env.NEXT_PUBLIC_BUILD_ID ?? "";
 const MAX_CACHE_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const FRESH_DEDUPE_MS = 1500;
+const EPHEMERAL_READ_TTL_MS = 5000;
 const MAX_CACHE_ENTRIES = 80;
 const MAX_CACHE_BYTES = 3_500_000;
 let cacheHydrated = false;
@@ -95,6 +98,7 @@ function clearReadCache(clearOwnerCookie = false) {
   cacheTimes.clear();
   cacheStoredAt.clear();
   requestGeneration.clear();
+  clearEphemeralReads();
   lastSyncAt = null;
   cacheHydrated = true;
   if (typeof window !== "undefined") {
@@ -122,6 +126,7 @@ export function hydrateReadCache() {
     for (const entry of stored.entries) {
       if (!Array.isArray(entry) || typeof entry[0] !== "string" || typeof entry[2] !== "number") continue;
       if (entry[2] < cutoff) continue;
+      if (entry[0].startsWith("/api/notifications")) continue;
       dataCache.set(entry[0], entry[1]);
       // Persisted values paint immediately but always revalidate after reload.
       cacheTimes.set(entry[0], 0);
@@ -138,6 +143,7 @@ function persistReadCache() {
   const owner = cacheOwner();
   if (!owner) return;
   const entries = [...dataCache.entries()]
+    .filter(([path]) => !path.startsWith("/api/notifications"))
     .map(([path, value]) => [path, value, cacheStoredAt.get(path) ?? Date.now()] as [string, unknown, number])
     .sort((a, b) => b[2] - a[2])
     .slice(0, MAX_CACHE_ENTRIES);
@@ -171,7 +177,37 @@ export function cacheGet<T>(path: string): T | null {
   return (dataCache.get(path) as T | undefined) ?? null;
 }
 
+function clearEphemeralReads() {
+  ephemeralReads.clear();
+}
+
+export function warmEphemeralRead<T = unknown>(path: string): Promise<T> {
+  const owner = cacheOwner();
+  for (const [key, entry] of ephemeralReads) {
+    if (entry.owner !== owner || Date.now() - entry.at >= EPHEMERAL_READ_TTL_MS) ephemeralReads.delete(key);
+  }
+  const entry = { owner, at: Date.now(), promise: api<T>(path) };
+  ephemeralReads.set(path, entry);
+  entry.promise.catch(() => {
+    if (ephemeralReads.get(path) === entry) ephemeralReads.delete(path);
+  });
+  return entry.promise;
+}
+
+export function takeEphemeralRead<T = unknown>(path: string): Promise<T> | null {
+  const entry = ephemeralReads.get(path);
+  if (!entry) return null;
+  ephemeralReads.delete(path);
+  if (Date.now() - entry.at >= EPHEMERAL_READ_TTL_MS) return null;
+  if (entry.owner !== cacheOwner()) {
+    clearEphemeralReads();
+    return null;
+  }
+  return entry.promise as Promise<T>;
+}
+
 export function apiCached<T>(path: string, force = false): Promise<T> {
+  if (path.startsWith("/api/notifications")) return api<T>(path);
   const pending = inflight.get(path);
   if (!force && pending) return pending as Promise<T>;
   const cached = dataCache.get(path);

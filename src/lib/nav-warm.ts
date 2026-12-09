@@ -1,4 +1,4 @@
-import { apiCached } from "./client";
+import { apiCached, warmEphemeralRead } from "./client";
 
 const NAV_WARM_PATHS: Record<string, readonly string[]> = {
   "/expenses": ["/api/expenses?limit=50"],
@@ -26,5 +26,8 @@ export function navWarmPaths(href: string): readonly string[] {
 
 export function warmNavOnClick(event: NavClick, href: string): void {
   if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
-  for (const path of navWarmPaths(href)) void apiCached(path).catch(() => {});
+  for (const path of navWarmPaths(href)) {
+    if (path.startsWith("/api/notifications")) void warmEphemeralRead(path).catch(() => {});
+    else void apiCached(path).catch(() => {});
+  }
 }
