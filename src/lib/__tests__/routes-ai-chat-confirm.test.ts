@@ -2,13 +2,10 @@ import { NextRequest } from "next/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
-  requireUser: vi.fn(),
-  requireAiChatGroup: vi.fn(),
-  loadConversation: vi.fn(),
-  loadDraftForUser: vi.fn(),
+  requireSessionToken: vi.fn(),
+  loadAiChatDraftTargetForToken: vi.fn(),
   draftIsAccessible: vi.fn(),
   confirmDraft: vi.fn(),
-  loadAiChatContext: vi.fn(),
   parseDraftInput: vi.fn(),
   sourceRefsAccessible: vi.fn(),
 }));
@@ -16,7 +13,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock("@/lib/db", () => ({ sql: vi.fn() }));
 vi.mock("@/lib/auth", async (original) => {
   const real = await original<typeof import("@/lib/auth")>();
-  return { ...real, requireUser: mocks.requireUser };
+  return { ...real, requireSessionToken: mocks.requireSessionToken };
 });
 vi.mock("@/lib/groups", async (original) => {
   const real = await original<typeof import("@/lib/groups")>();
@@ -30,13 +27,10 @@ vi.mock("@/lib/ai-expense-chat", async (original) => {
   const real = await original<typeof import("@/lib/ai-expense-chat")>();
   return {
     ...real,
-    loadConversation: mocks.loadConversation,
-    loadDraftForUser: mocks.loadDraftForUser,
+    loadAiChatDraftTargetForToken: mocks.loadAiChatDraftTargetForToken,
     draftIsAccessible: mocks.draftIsAccessible,
     confirmDraft: mocks.confirmDraft,
-    loadAiChatContext: mocks.loadAiChatContext,
     parseDraftInput: mocks.parseDraftInput,
-    requireAiChatGroup: mocks.requireAiChatGroup,
   };
 });
 
@@ -69,13 +63,24 @@ const confirmedDraft = {
   created_at: "2026-12-06T00:00:00Z",
   updated_at: "2026-12-06T00:00:00Z",
 };
+const target = {
+  user: { id: 1, username: "mia", displayName: "Mia", inviteCode: "invite" },
+  group: { id: 7, name: "Eaters", currency: "USD" },
+  conversation: { id: 4, updatedAt: null },
+  existing: confirmedDraft,
+  context: {
+    groupId: 7,
+    groupName: "Eaters",
+    currency: "USD",
+    members: [{ id: 1, displayName: "Mia", username: "mia" }],
+    categories: [],
+  },
+};
 
 beforeEach(() => {
   vi.clearAllMocks();
-  mocks.requireUser.mockResolvedValue({ id: 1, displayName: "Mia" });
-  mocks.requireAiChatGroup.mockResolvedValue({ id: 7, name: "Eaters", currency: "USD" });
-  mocks.loadConversation.mockResolvedValue({ id: 4, updatedAt: null });
-  mocks.loadDraftForUser.mockResolvedValue(confirmedDraft);
+  mocks.requireSessionToken.mockResolvedValue("a".repeat(64));
+  mocks.loadAiChatDraftTargetForToken.mockResolvedValue(target);
   mocks.draftIsAccessible.mockResolvedValue(false);
   mocks.sourceRefsAccessible.mockResolvedValue(true);
 });
@@ -111,7 +116,10 @@ describe("confirm retry after source access loss", () => {
   });
 
   it("reports the private-chat receipt location for a draft from an attachment turn", async () => {
-    mocks.loadDraftForUser.mockResolvedValueOnce({ ...confirmedDraft, receipt_message_id: 41 });
+    mocks.loadAiChatDraftTargetForToken.mockResolvedValueOnce({
+      ...target,
+      existing: { ...confirmedDraft, receipt_message_id: 41 },
+    });
     const response = await POST(request(), context);
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({
@@ -119,5 +127,13 @@ describe("confirm retry after source access loss", () => {
       expenseId: 55,
       receipt: { location: "private_chat", messageId: 41 },
     });
+  });
+
+  it("keeps 401 for a missing session", async () => {
+    const { AuthError } = await import("@/lib/auth");
+    mocks.requireSessionToken.mockRejectedValueOnce(new AuthError());
+    const response = await POST(request(), context);
+    expect(response.status).toBe(401);
+    expect(mocks.loadAiChatDraftTargetForToken).not.toHaveBeenCalled();
   });
 });

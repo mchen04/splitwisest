@@ -1,11 +1,10 @@
 import { readSession } from "@/app/api/_lib/read-session";
 import { after, NextRequest, NextResponse } from "next/server";
-import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { handler, ApiError } from "@/lib/api";
-import { requireUser } from "@/lib/auth";
+import { requireSessionToken } from "@/lib/auth";
 import { sql } from "@/lib/db";
-import { assertNotificationRateLimit, notificationSessionToken } from "@/lib/notifications";
+import { createTestNotificationForToken } from "@/lib/notifications";
 import { pushAllowedFor, pushKeys } from "@/lib/web-push";
 import { deliverNotifications } from "@/lib/notification-delivery";
 
@@ -22,28 +21,25 @@ export const GET = handler(async (req: NextRequest) => {
     { headers: { "Cache-Control": "private, no-store" } });
 });
 export const POST = handler(async (req: NextRequest) => {
-  const user = await requireUser();
-  if (!pushKeys() || !pushAllowedFor(user.id)) throw new ApiError("Phone notifications are not available", 503);
-  await assertNotificationRateLimit(user.id, "test", 3);
-  const { subscriptionId, delaySeconds } = z.object({ subscriptionId: z.number().int().positive(),
-    delaySeconds: z.union([z.literal(0), z.literal(15)]).default(0) }).parse(await req.json());
-  const token = await notificationSessionToken();
-  const rows = await sql`
-    WITH n AS (
-      INSERT INTO notifications(user_id, event_key, category, type, title, body, href)
-      SELECT ${user.id}, ${`test:${randomUUID()}`}, 'test', 'test', 'Test notification',
-        'This test goes only to the device you selected.', '/notifications?test=opened'
-      WHERE EXISTS(SELECT 1 FROM push_subscriptions WHERE id = ${subscriptionId}
-        AND user_id = ${user.id} AND session_token = ${token})
-      RETURNING id
-    ), d AS (
-      INSERT INTO notification_deliveries(notification_id, subscription_id, next_attempt_at)
-      SELECT id, ${subscriptionId}, now() + ${delaySeconds} * interval '1 second' FROM n RETURNING notification_id
-    ) SELECT notification_id FROM d`;
-  if (!rows[0]) throw new ApiError("Reconnect this device before sending a test", 409);
+  const token = await requireSessionToken();
+  const parsed = z.object({ subscriptionId: z.number().int().positive(),
+    delaySeconds: z.union([z.literal(0), z.literal(15)]).default(0) }).safeParse(await req.json().catch(() => null));
+  const result = await createTestNotificationForToken({
+    token,
+    subscriptionId: parsed.success ? parsed.data.subscriptionId : null,
+    delaySeconds: parsed.success ? parsed.data.delaySeconds : 0,
+    bodyValid: parsed.success,
+  });
+  if (!pushKeys() || !pushAllowedFor(result.userId)) throw new ApiError("Phone notifications are not available", 503);
+  if (result.attempts !== null && result.attempts > 3) {
+    throw new ApiError("Please wait a minute before trying again", 429);
+  }
+  if (!parsed.success) throw parsed.error;
+  if (result.notificationId === null) throw new ApiError("Reconnect this device before sending a test", 409);
+  const delaySeconds = parsed.data.delaySeconds;
   after(async () => {
     if (delaySeconds) await new Promise((resolve) => setTimeout(resolve, delaySeconds * 1000));
     try { await deliverNotifications(); } catch { console.error("Test notification remains queued"); }
   });
-  return NextResponse.json({ id: Number(rows[0].notification_id), queued: true, delaySeconds });
+  return NextResponse.json({ id: result.notificationId, queued: true, delaySeconds });
 });

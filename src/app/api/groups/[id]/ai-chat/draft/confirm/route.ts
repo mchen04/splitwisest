@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { handler, notFound } from "@/lib/api";
-import { requireUser } from "@/lib/auth";
+import { requireSessionToken } from "@/lib/auth";
 import { parseGroupId } from "@/lib/groups";
 import { DomainError } from "@/lib/errors";
 import { STALE_PREVIEW_MESSAGE, draftContentEquals } from "@/lib/ai-expense-draft";
@@ -9,11 +9,8 @@ import { sourceRefsAccessible } from "@/lib/ai-answer-links";
 import {
   confirmDraft,
   draftIsAccessible,
-  loadAiChatContext,
-  loadConversation,
-  loadDraftForUser,
+  loadAiChatDraftTargetForToken,
   parseDraftInput,
-  requireAiChatGroup,
 } from "@/lib/ai-expense-chat";
 
 type Ctx = { params: Promise<{ id: string }> };
@@ -26,13 +23,15 @@ const Body = z.object({
 });
 
 export const POST = handler(async (req: NextRequest, { params }: Ctx) => {
-  const user = await requireUser();
+  const token = await requireSessionToken();
   const groupId = parseGroupId((await params).id);
-  const group = await requireAiChatGroup(groupId, user.id);
-  const body = Body.parse(await req.json());
-  const conversation = await loadConversation(groupId, user.id);
-  if (!conversation) notFound("Conversation not found");
-  const existing = await loadDraftForUser(body.draftId, conversation.id, groupId, user.id);
+  const parsed = Body.safeParse(await req.json().catch(() => null));
+  const target = await loadAiChatDraftTargetForToken(token, groupId, parsed.success ? parsed.data.draftId : -1);
+  if (!parsed.success) throw parsed.error;
+  if (!target.conversation) notFound("Conversation not found");
+  if (!target.existing) notFound("Expense preview not found");
+  const { user, group, conversation, existing, context } = target;
+  const body = parsed.data;
   if (existing.state === "confirmed") {
     const requestMatches = existing.confirm_request_id === body.confirmRequestId;
     const revisionMatches = existing.revision === body.revision;
@@ -58,7 +57,6 @@ export const POST = handler(async (req: NextRequest, { params }: Ctx) => {
   }
   if (existing.state === "cancelled") throw new DomainError("That expense preview was cancelled.", 409);
   if (existing.revision !== body.revision) throw new DomainError(STALE_PREVIEW_MESSAGE, 409);
-  const context = await loadAiChatContext(groupId, user.id, group.name, group.currency);
   const memberIds = new Set(context.members.map((member) => member.id));
   const categoryIds = new Set(context.categories.map((category) => category.id));
   if (body.draft !== undefined) {
@@ -75,6 +73,7 @@ export const POST = handler(async (req: NextRequest, { params }: Ctx) => {
     confirmRequestId: body.confirmRequestId,
     revision: body.revision,
     draft,
+    memberIds,
   });
   return NextResponse.json(outcome);
 });

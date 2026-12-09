@@ -1,30 +1,27 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { handler, notFound } from "@/lib/api";
-import { requireUser } from "@/lib/auth";
+import { requireSessionToken } from "@/lib/auth";
 import { parseGroupId } from "@/lib/groups";
-import {
-  cancelDraft,
-  loadConversation,
-  requireAiChatGroup,
-} from "@/lib/ai-expense-chat";
+import { DomainError } from "@/lib/errors";
+import { cancelDraftForToken } from "@/lib/ai-expense-chat";
 
 type Ctx = { params: Promise<{ id: string }> };
 
 const Body = z.object({ draftId: z.number().int().positive() });
 
 export const POST = handler(async (req: NextRequest, { params }: Ctx) => {
-  const user = await requireUser();
+  const token = await requireSessionToken();
   const groupId = parseGroupId((await params).id);
-  await requireAiChatGroup(groupId, user.id);
-  const body = Body.parse(await req.json());
-  const conversation = await loadConversation(groupId, user.id);
-  if (!conversation) notFound("Conversation not found");
-  const outcome = await cancelDraft({
+  const parsed = Body.safeParse(await req.json().catch(() => null));
+  const result = await cancelDraftForToken({
+    token,
     groupId,
-    userId: user.id,
-    conversationId: conversation.id,
-    draftId: body.draftId,
+    draftId: parsed.success ? parsed.data.draftId : -1,
   });
-  return NextResponse.json(outcome);
+  if (!parsed.success) throw parsed.error;
+  if (!result.conversationExists) notFound("Conversation not found");
+  if (result.priorState === null) notFound("Expense preview not found");
+  if (result.priorState === "confirmed") throw new DomainError("That expense was already recorded.", 409);
+  return NextResponse.json({ ok: true, cancelled: result.cancelled });
 });
