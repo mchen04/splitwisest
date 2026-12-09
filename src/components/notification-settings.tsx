@@ -162,12 +162,20 @@ export function NotificationSettingsCard() {
     })();
   }
   function test(delaySeconds: 0 | 15) {
-    void act(async () => {
-      const result = await api<{ id: number }>("/api/push/test", { body: { subscriptionId: device?.id, delaySeconds } });
-      setTestId(result.id);
-    },
-      delaySeconds ? "Test queued for 15 seconds from now. Leave the app, then tap the notification when it arrives."
-        : "Test queued. Confirm it appears on this device, then tap it.");
+    if (busy) return;
+    void (async () => {
+      setBusy(true); setError(null); setNotice("");
+      try {
+        const result = await api<{ id: number }>("/api/push/test", { body: { subscriptionId: device?.id, delaySeconds } });
+        setTestId(result.id);
+        setNotice(delaySeconds ? "Test queued for 15 seconds from now. Leave the app, then tap the notification when it arrives."
+          : "Test queued. Confirm it appears on this device, then tap it.");
+      } catch (e) {
+        setError(e instanceof Error ? e.message : "Could not save notifications. Try again.");
+      } finally {
+        setBusy(false);
+      }
+    })();
   }
   const statusCallout = device && device.status !== "on" && device.status !== "off" ? INACTIVE_STATUS[device.status] : null;
   const activeStatus = device && (device.status === "on" || device.status === "off") ? ACTIVE_STATUS[device.status] : null;

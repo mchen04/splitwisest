@@ -1,6 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const mocks = vi.hoisted(() => ({ sql: vi.fn() }));
+const mocks = vi.hoisted(() => ({
+  sql: Object.assign(vi.fn(), {
+    transaction: vi.fn(async (run: unknown) => {
+      const queries = typeof run === "function" ? run(mocks.sql) : run;
+      return Promise.all(queries as Promise<unknown>[]);
+    }),
+  }),
+}));
 
 vi.mock("../db", () => ({ sql: mocks.sql }));
 

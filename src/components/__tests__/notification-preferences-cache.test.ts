@@ -108,4 +108,22 @@ describe("notification preference switch", () => {
     ]);
     expect(hooks.setters[3]).toHaveBeenCalledWith("Preferences saved.");
   });
+
+  it("shows the queued test notice without reloading settings", async () => {
+    hooks.presets = [settings, { status: "on", id: 4 }, null, "", false, null, true];
+    api.mockResolvedValueOnce({ id: 7 });
+    const tree = NotificationSettingsCard();
+    const send = findElement(tree, (element) => element.props?.children === "Send test");
+    expect(send).not.toBeNull();
+
+    await (send!.props!.onClick as () => void)();
+
+    await vi.waitFor(() => expect(hooks.setters[3]).toHaveBeenCalledWith(
+      "Test queued. Confirm it appears on this device, then tap it.",
+    ));
+    expect(hooks.setters[5]).toHaveBeenCalledWith(7);
+    expect(api.mock.calls).toEqual([
+      ["/api/push/test", { body: { subscriptionId: 4, delaySeconds: 0 } }],
+    ]);
+  });
 });

@@ -9,7 +9,11 @@ declare global {
 
 const { sql, transaction, jar, store } = vi.hoisted(() => {
   const jar = new Map<string, string>();
-  const transaction = vi.fn(async (queries: unknown[]) => queries.map(() => []));
+  const tx = (strings: TemplateStringsArray, ...values: unknown[]) => ({ text: strings.join("?"), values });
+  const transaction = vi.fn(async (queries: unknown) => {
+    const entries = typeof queries === "function" ? queries(tx) : queries;
+    return (entries as unknown[]).map(() => []);
+  });
   const sql = Object.assign(vi.fn(async (strings: TemplateStringsArray) =>
     /WITH (viewer|me) AS/.test(strings.join("")) ? [{ viewer_id: null }] : []), { transaction });
   const store = {

@@ -1,16 +1,13 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { handler, notFound } from "@/lib/api";
-import { requireUser } from "@/lib/auth";
+import { requireSessionToken } from "@/lib/auth";
 import { parseGroupId } from "@/lib/groups";
 import { DomainError } from "@/lib/errors";
 import {
   draftIsAccessible,
-  loadAiChatContext,
-  loadConversation,
-  loadDraftForUser,
+  loadAiChatDraftTargetForToken,
   parseDraftInput,
-  requireAiChatGroup,
   updateDraft,
 } from "@/lib/ai-expense-chat";
 
@@ -23,28 +20,28 @@ const Body = z.object({
 });
 
 export const PATCH = handler(async (req: NextRequest, { params }: Ctx) => {
-  const user = await requireUser();
+  const token = await requireSessionToken();
   const groupId = parseGroupId((await params).id);
-  const group = await requireAiChatGroup(groupId, user.id);
-  const body = Body.parse(await req.json());
-  const conversation = await loadConversation(groupId, user.id);
-  if (!conversation) notFound("Conversation not found");
-  const existing = await loadDraftForUser(body.draftId, conversation.id, groupId, user.id);
+  const parsed = Body.safeParse(await req.json().catch(() => null));
+  const target = await loadAiChatDraftTargetForToken(token, groupId, parsed.success ? parsed.data.draftId : -1);
+  if (!parsed.success) throw parsed.error;
+  if (!target.conversation) notFound("Conversation not found");
+  if (!target.existing) notFound("Expense preview not found");
+  const { user, existing, context } = target;
   if (!(await draftIsAccessible(existing, user.id, groupId))) {
     throw new DomainError("That preview is no longer available.", 409);
   }
   if (existing.state !== "draft") throw new DomainError("That expense preview is no longer editable.", 409);
-  const context = await loadAiChatContext(groupId, user.id, group.name, group.currency);
   const memberIds = new Set(context.members.map((member) => member.id));
   const categoryIds = new Set(context.categories.map((category) => category.id));
-  const draft = parseDraftInput(body.draft, memberIds, categoryIds, true);
+  const draft = parseDraftInput(parsed.data.draft, memberIds, categoryIds, true);
   const updated = await updateDraft({
-    draftId: body.draftId,
-    conversationId: conversation.id,
+    draftId: parsed.data.draftId,
+    conversationId: target.conversation.id,
     groupId,
     userId: user.id,
     draft,
-    expectedRevision: body.expectedRevision,
+    expectedRevision: parsed.data.expectedRevision,
   });
   return NextResponse.json({ ok: true, activeDraft: updated });
 });

@@ -1,6 +1,7 @@
 import { sql } from "./db";
-import type { NeonQueryFunctionInTransaction } from "@neondatabase/serverless";
+import type { NeonQueryFunctionInTransaction, NeonQueryInTransaction } from "@neondatabase/serverless";
 import { badRequest, forbidden, notFound } from "./api";
+import { AuthError, markSessionOwner, type SessionUser } from "./auth";
 import { DomainError, invalidInput } from "./errors";
 import { ExpenseBody, validateExpenseActors, validateExpenseShares, type ExpenseInput } from "./expenses";
 import { convert } from "./fx";
@@ -289,6 +290,33 @@ export async function requireAiChatGroup(groupId: number, userId: number): Promi
   return assertAiChatAccess(rows[0] as AiChatAccessRow | undefined);
 }
 
+const sessionViewer = (token: string) => sql`(SELECT s.user_id FROM sessions s JOIN users su ON su.id = s.user_id
+  WHERE s.token = ${token} AND s.expires_at > now() AND su.deleted_at IS NULL)`;
+
+function aiChatContextFromRows(
+  groupId: number,
+  groupName: string,
+  currency: string,
+  memberRows: Record<string, unknown>[],
+  categoryRows: Record<string, unknown>[],
+): AiChatGroupContext {
+  return {
+    groupId,
+    groupName,
+    currency,
+    members: memberRows.map((member) => ({
+      id: Number(member.id),
+      displayName: member.display_name as string,
+      username: member.username as string,
+    })),
+    categories: categoryRows.map((category) => ({
+      id: Number(category.id),
+      name: category.name as string,
+      icon: (category.icon as string | null) ?? null,
+    })),
+  };
+}
+
 export async function loadAiChatContext(groupId: number, userId: number, groupName: string, currency: string): Promise<AiChatGroupContext> {
   const members = await sql`
     SELECT u.id, u.display_name, u.username
@@ -300,20 +328,128 @@ export async function loadAiChatContext(groupId: number, userId: number, groupNa
     SELECT id, name, icon FROM categories
     WHERE owner_id IS NULL OR owner_id = ${userId}
     ORDER BY owner_id NULLS FIRST, name`;
+  return aiChatContextFromRows(groupId, groupName, currency, members, categories);
+}
+
+export interface AiChatDraftTarget {
+  user: SessionUser;
+  group: AiChatGroup;
+  conversation: { id: number; updatedAt: string | null } | null;
+  existing: AiChatDraftRow | null;
+  context: AiChatGroupContext;
+}
+
+export async function loadAiChatDraftTargetForToken(
+  token: string,
+  groupId: number,
+  draftId: number,
+): Promise<AiChatDraftTarget> {
+  const viewer = sessionViewer(token);
+  const [users, groups, conversations, drafts, memberRows, categoryRows] = await sql.transaction((tx) => [
+    tx`SELECT u.id, u.username, u.display_name, u.invite_code
+      FROM (${viewer}) v JOIN users u ON u.id = v.user_id`,
+    tx`SELECT g.id, g.name, g.currency, g.ai_expense_chat_enabled,
+      EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = g.id AND gm.user_id = ${viewer}) AS is_member,
+      EXISTS (SELECT 1 FROM users u WHERE u.id = ${viewer} AND u.deleted_at IS NULL) AS is_active
+      FROM groups g WHERE g.id = ${groupId}`,
+    tx`SELECT id, to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS updated_at
+      FROM ai_chat_conversations WHERE group_id = ${groupId} AND user_id = ${viewer}`,
+    tx`SELECT d.id, d.group_id, d.state, d.draft_json, d.proposal, d.source_refs, d.attempt_token,
+        d.receipt_message_id, d.confirm_request_id, d.confirmed_expense_id, d.created_at, d.updated_at,
+        md5(d.draft_json::text) AS revision
+      FROM ai_chat_drafts d
+      WHERE d.id = ${draftId} AND d.group_id = ${groupId} AND d.user_id = ${viewer}
+        AND d.conversation_id = (
+          SELECT c.id FROM ai_chat_conversations c WHERE c.group_id = ${groupId} AND c.user_id = ${viewer}
+        )`,
+    tx`SELECT u.id, u.display_name, u.username
+      FROM group_members gm JOIN users u ON u.id = gm.user_id
+      WHERE gm.group_id = ${groupId}
+      ORDER BY u.display_name, u.id`,
+    tx`SELECT id, name, icon FROM categories
+      WHERE owner_id IS NULL OR owner_id = ${viewer}
+      ORDER BY owner_id NULLS FIRST, name`,
+  ]);
+  const user = users[0];
+  if (!user) throw new AuthError();
+  await markSessionOwner(Number(user.id));
+  const group = assertAiChatAccess(groups[0] as AiChatAccessRow | undefined);
+  const conversationRow = conversations[0];
   return {
-    groupId,
-    groupName,
-    currency,
-    members: members.map((member) => ({
-      id: Number(member.id),
-      displayName: member.display_name as string,
-      username: member.username as string,
-    })),
-    categories: categories.map((category) => ({
-      id: Number(category.id),
-      name: category.name as string,
-      icon: (category.icon as string | null) ?? null,
-    })),
+    user: {
+      id: Number(user.id),
+      username: user.username as string,
+      displayName: user.display_name as string,
+      inviteCode: user.invite_code as string,
+    },
+    group,
+    conversation: conversationRow
+      ? { id: Number(conversationRow.id), updatedAt: (conversationRow.updated_at as string | null) ?? null }
+      : null,
+    existing: (drafts[0] as AiChatDraftRow | undefined) ?? null,
+    context: aiChatContextFromRows(group.id, group.name, group.currency, memberRows, categoryRows),
+  };
+}
+
+export interface CancelFoldedResult {
+  userId: number;
+  group: AiChatGroup;
+  conversationExists: boolean;
+  priorState: string | null;
+  cancelled: boolean;
+}
+
+export async function cancelDraftForToken(args: {
+  token: string;
+  groupId: number;
+  draftId: number;
+}): Promise<CancelFoldedResult> {
+  const viewer = sessionViewer(args.token);
+  const [users, groups, conversations, , outcomes] = await sql.transaction((tx) => [
+    tx`SELECT u.id, u.username, u.display_name, u.invite_code
+      FROM (${viewer}) v JOIN users u ON u.id = v.user_id`,
+    tx`SELECT g.id, g.name, g.currency, g.ai_expense_chat_enabled,
+      EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = g.id AND gm.user_id = ${viewer}) AS is_member,
+      EXISTS (SELECT 1 FROM users u WHERE u.id = ${viewer} AND u.deleted_at IS NULL) AS is_active
+      FROM groups g WHERE g.id = ${args.groupId}`,
+    tx`SELECT id FROM ai_chat_conversations WHERE group_id = ${args.groupId} AND user_id = ${viewer}`,
+    tx`SELECT pg_advisory_xact_lock(${args.groupId}::int)`,
+    tx`
+    WITH g AS (
+      SELECT g.id FROM groups g
+      WHERE g.id = ${args.groupId} AND g.ai_expense_chat_enabled
+        AND EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = g.id AND gm.user_id = ${viewer})
+        AND EXISTS (SELECT 1 FROM users u WHERE u.id = ${viewer} AND u.deleted_at IS NULL)
+    ),
+    target AS (
+      SELECT d.id, d.state FROM ai_chat_drafts d
+      JOIN g ON g.id = d.group_id
+      WHERE d.id = ${args.draftId}
+        AND d.conversation_id = (
+          SELECT c.id FROM ai_chat_conversations c WHERE c.group_id = ${args.groupId} AND c.user_id = ${viewer}
+        )
+        AND d.group_id = ${args.groupId} AND d.user_id = ${viewer}
+      FOR UPDATE OF d
+    ),
+    upd AS (
+      UPDATE ai_chat_drafts d SET state = 'cancelled', updated_at = now()
+      FROM target t
+      WHERE d.id = t.id AND t.state = 'draft'
+      RETURNING d.id
+    )
+    SELECT (SELECT state FROM target) AS prior_state, EXISTS(SELECT 1 FROM upd) AS cancelled`,
+  ]);
+  const user = users[0];
+  if (!user) throw new AuthError();
+  await markSessionOwner(Number(user.id));
+  const group = assertAiChatAccess(groups[0] as AiChatAccessRow | undefined);
+  const row = outcomes[0] as { prior_state: string | null; cancelled: boolean } | undefined;
+  return {
+    userId: Number(user.id),
+    group,
+    conversationExists: Boolean(conversations[0]),
+    priorState: row?.prior_state ?? null,
+    cancelled: Boolean(row?.cancelled),
   };
 }
 
@@ -762,6 +898,7 @@ export async function draftIsAccessible(
 ): Promise<boolean> {
   const refs = draftSourceRefs(row, fallbackGroupId);
   if (refs === null) return false;
+  if (refs.every((ref) => ref.ref === `group:${fallbackGroupId}` && ref.groupId === fallbackGroupId)) return true;
   return sourceRefsAccessible(refs, viewerId);
 }
 
@@ -1745,8 +1882,9 @@ export async function confirmDraft(args: {
   confirmRequestId: string;
   revision: string;
   draft: AiDraftInput;
+  memberIds?: Set<number>;
 }): Promise<ConfirmOutcome> {
-  const memberIds = await validateExpenseActors(args.groupId, args.user.id, {
+  const memberIds = args.memberIds ?? await validateExpenseActors(args.groupId, args.user.id, {
     payerId: args.draft.payerId,
     categoryId: args.draft.categoryId,
     participants: args.draft.participants,
@@ -1890,24 +2028,35 @@ async function sourceDetails(refs: SourceRef[], timeZone: string): Promise<Map<s
   const ids = (kind: RefKind) => refs
     .filter((ref) => parseRef(ref.ref)?.kind === kind)
     .map((ref) => Number(parseRef(ref.ref)!.id));
+  type DetailRow = Record<string, unknown>;
+  type Planned = {
+    query: (tx: NeonQueryFunctionInTransaction<false, false>) => NeonQueryInTransaction;
+    apply: (rows: DetailRow[]) => void;
+  };
+  const planned: Planned[] = [];
+  const plan = (
+    values: number[],
+    query: (tx: NeonQueryFunctionInTransaction<false, false>) => NeonQueryInTransaction,
+    apply: (rows: DetailRow[]) => void,
+  ) => {
+    if (values.length > 0) planned.push({ query, apply });
+  };
   const expenseIds = ids("expense");
-  if (expenseIds.length > 0) {
-    const rows = await sql`
+  plan(expenseIds, (tx) => tx`
       SELECT e.id, e.title, to_char(e.expense_date, 'YYYY-MM-DD') AS date, e.amount_cents, e.currency
-      FROM expenses e WHERE e.id = ANY(${expenseIds}::bigint[])`;
+      FROM expenses e WHERE e.id = ANY(${expenseIds}::bigint[])`, (rows) => {
     for (const row of rows) {
       details.set(`expense:${Number(row.id)}`, {
         label: String(row.title), date: String(row.date), amountCents: Number(row.amount_cents), currency: String(row.currency),
       });
     }
-  }
+  });
   const paymentIds = ids("payment");
-  if (paymentIds.length > 0) {
-    const rows = await sql`
+  plan(paymentIds, (tx) => tx`
       SELECT s.id, s.payer_id, p.display_name AS payer_name, s.recipient_id, r.display_name AS recipient_name,
         to_char(s.settled_date, 'YYYY-MM-DD') AS date, s.amount_cents, s.currency
       FROM settlements s JOIN users p ON p.id = s.payer_id JOIN users r ON r.id = s.recipient_id
-      WHERE s.id = ANY(${paymentIds}::bigint[])`;
+      WHERE s.id = ANY(${paymentIds}::bigint[])`, (rows) => {
     for (const row of rows) {
       details.set(`payment:${Number(row.id)}`, {
         label: `Payment from ${String(row.payer_name)} to ${String(row.recipient_name)}`,
@@ -1916,129 +2065,133 @@ async function sourceDetails(refs: SourceRef[], timeZone: string): Promise<Map<s
         currency: String(row.currency),
       });
     }
-  }
+  });
   const adjustmentIds = ids("adjustment");
-  if (adjustmentIds.length > 0) {
-    const rows = await sql`
+  plan(adjustmentIds, (tx) => tx`
       SELECT go.id, go.title, go.created_at, go.amount_cents, g.currency
       FROM group_obligations go JOIN groups g ON g.id = go.group_id
-      WHERE go.id = ANY(${adjustmentIds}::bigint[])`;
+      WHERE go.id = ANY(${adjustmentIds}::bigint[])`, (rows) => {
     for (const row of rows) {
       details.set(`adjustment:${Number(row.id)}`, {
         label: String(row.title), date: viewerDate(row.created_at, timeZone), amountCents: Number(row.amount_cents), currency: String(row.currency),
       });
     }
-  }
+  });
   const groupIds = ids("group");
-  if (groupIds.length > 0) {
-    const rows = await sql`SELECT id, name FROM groups WHERE id = ANY(${groupIds}::bigint[])`;
+  plan(groupIds, (tx) => tx`SELECT id, name FROM groups WHERE id = ANY(${groupIds}::bigint[])`, (rows) => {
     for (const row of rows) details.set(`group:${Number(row.id)}`, { label: String(row.name), date: null });
-  }
+  });
   const personIds = ids("person");
-  if (personIds.length > 0) {
-    const rows = await sql`SELECT id, display_name FROM users WHERE id = ANY(${personIds}::bigint[])`;
+  plan(personIds, (tx) => tx`SELECT id, display_name FROM users WHERE id = ANY(${personIds}::bigint[])`, (rows) => {
     for (const row of rows) details.set(`person:${Number(row.id)}`, { label: String(row.display_name), date: null });
-  }
+  });
   const messageIds = ids("message");
-  if (messageIds.length > 0) {
-    const rows = await sql`
+  plan(messageIds, (tx) => tx`
       SELECT m.id, left(m.body, 90) AS body, m.created_at
-      FROM messages m WHERE m.id = ANY(${messageIds}::bigint[])`;
+      FROM messages m WHERE m.id = ANY(${messageIds}::bigint[])`, (rows) => {
     for (const row of rows) details.set(`message:${Number(row.id)}`, { label: String(row.body), date: viewerDate(row.created_at, timeZone) });
-  }
+  });
   const commentIds = ids("comment");
-  if (commentIds.length > 0) {
-    const rows = await sql`
+  plan(commentIds, (tx) => tx`
       SELECT c.id, left(c.body, 90) AS body, c.created_at
-      FROM expense_comments c WHERE c.id = ANY(${commentIds}::bigint[])`;
+      FROM expense_comments c WHERE c.id = ANY(${commentIds}::bigint[])`, (rows) => {
     for (const row of rows) details.set(`comment:${Number(row.id)}`, { label: String(row.body), date: viewerDate(row.created_at, timeZone) });
-  }
+  });
   const receiptIds = ids("receipt");
-  if (receiptIds.length > 0) {
-    const rows = await sql`
+  plan(receiptIds, (tx) => tx`
       SELECT a.id, a.filename, a.created_at
-      FROM attachments a WHERE a.id = ANY(${receiptIds}::bigint[])`;
+      FROM attachments a WHERE a.id = ANY(${receiptIds}::bigint[])`, (rows) => {
     for (const row of rows) details.set(`receipt:${Number(row.id)}`, { label: String(row.filename), date: viewerDate(row.created_at, timeZone) });
-  }
+  });
   const recurringIds = ids("recurring");
-  if (recurringIds.length > 0) {
-    const rows = await sql`
+  plan(recurringIds, (tx) => tx`
       SELECT r.id, r.title, to_char(r.next_date, 'YYYY-MM-DD') AS date, r.amount_cents, r.currency
-      FROM recurring_expenses r WHERE r.id = ANY(${recurringIds}::bigint[])`;
+      FROM recurring_expenses r WHERE r.id = ANY(${recurringIds}::bigint[])`, (rows) => {
     for (const row of rows) {
       details.set(`recurring:${Number(row.id)}`, {
         label: String(row.title), date: String(row.date), amountCents: Number(row.amount_cents), currency: String(row.currency),
       });
     }
-  }
+  });
   const unitIds = ids("unit");
-  if (unitIds.length > 0) {
-    const rows = await sql`SELECT id, name FROM group_units WHERE id = ANY(${unitIds}::bigint[])`;
+  plan(unitIds, (tx) => tx`SELECT id, name FROM group_units WHERE id = ANY(${unitIds}::bigint[])`, (rows) => {
     for (const row of rows) details.set(`unit:${Number(row.id)}`, { label: String(row.name), date: null });
-  }
+  });
   const activityIds = ids("activity");
-  if (activityIds.length > 0) {
-    const rows = await sql`
+  plan(activityIds, (tx) => tx`
       SELECT id, summary, created_at
-      FROM activity WHERE id = ANY(${activityIds}::bigint[])`;
+      FROM activity WHERE id = ANY(${activityIds}::bigint[])`, (rows) => {
     for (const row of rows) details.set(`activity:${Number(row.id)}`, { label: String(row.summary), date: viewerDate(row.created_at, timeZone) });
-  }
+  });
   const notificationIds = ids("notification");
-  if (notificationIds.length > 0) {
-    const rows = await sql`
+  plan(notificationIds, (tx) => tx`
       SELECT id, title, created_at
-      FROM notifications WHERE id = ANY(${notificationIds}::bigint[])`;
+      FROM notifications WHERE id = ANY(${notificationIds}::bigint[])`, (rows) => {
     for (const row of rows) details.set(`notification:${Number(row.id)}`, { label: String(row.title), date: viewerDate(row.created_at, timeZone) });
-  }
+  });
   const nudgeIds = ids("nudge");
-  if (nudgeIds.length > 0) {
-    const rows = await sql`
-      SELECT id, note, created_at FROM nudges WHERE id = ANY(${nudgeIds}::bigint[])`;
+  plan(nudgeIds, (tx) => tx`
+      SELECT id, note, created_at FROM nudges WHERE id = ANY(${nudgeIds}::bigint[])`, (rows) => {
     for (const row of rows) details.set(`nudge:${Number(row.id)}`, { label: String(row.note || "Reminder"), date: viewerDate(row.created_at, timeZone) });
-  }
+  });
   const requestIds = ids("friend_request");
-  if (requestIds.length > 0) {
-    const rows = await sql`
-      SELECT id, created_at FROM friend_requests WHERE id = ANY(${requestIds}::bigint[])`;
+  plan(requestIds, (tx) => tx`
+      SELECT id, created_at FROM friend_requests WHERE id = ANY(${requestIds}::bigint[])`, (rows) => {
     for (const row of rows) details.set(`friend_request:${Number(row.id)}`, { label: "Friend request", date: viewerDate(row.created_at, timeZone) });
-  }
+  });
+  if (planned.length === 0) return details;
+  const results = await sql.transaction((tx) => planned.map((entry) => entry.query(tx))) as DetailRow[][];
+  results.forEach((rows, index) => planned[index].apply(rows));
   return details;
 }
 
-export async function loadMessageSources(args: {
+export interface MessageSourcesArgs {
   conversationId: number;
   groupId: number;
   viewerId: number;
   messageId: number;
   after: string | null;
   timeZone: string;
-}): Promise<{
+  knownMemberGroupIds?: ReadonlySet<number> | null;
+}
+
+type MessageSourcesPage = {
   total: number;
   contributorTotal: number;
   contextTotal: number;
   items: AiMessageSourceItem[];
   next: string | null;
-}> {
-  const rows = await sql`
-    SELECT id, role, source_refs, evidence_refs, ledger_check, COALESCE(evidence_links, '[]'::jsonb) AS evidence_links FROM ai_chat_messages
-    WHERE id = ${args.messageId} AND conversation_id = ${args.conversationId}`;
-  if (!rows[0] || rows[0].role !== "assistant") notFound("Message not found");
+};
+
+async function buildMessageSources(
+  row: Record<string, unknown> | undefined,
+  args: MessageSourcesArgs,
+): Promise<MessageSourcesPage> {
+  if (!row || row.role !== "assistant") notFound("Message not found");
   const dependencyRefs = messageSourceRefs({
     role: "assistant",
-    source_refs: rows[0].source_refs,
-    evidence_links: rows[0].evidence_links,
+    source_refs: row.source_refs,
+    evidence_links: row.evidence_links,
   }, args.groupId);
   if (dependencyRefs === null) notFound("Message not found");
-  const allowed = await sourceRefsBatchAccessible([dependencyRefs], args.viewerId);
+  const allowed = await sourceRefsBatchAccessible(
+    [dependencyRefs],
+    args.viewerId,
+    args.knownMemberGroupIds ?? undefined,
+  );
   if (!allowed[0]) notFound("Message not found");
-  const evidenceRefs = messageEvidenceRefs({ evidence_refs: rows[0].evidence_refs });
+  const evidenceRefs = messageEvidenceRefs({ evidence_refs: row.evidence_refs });
   const evidenceInfos = sourceRefsToRefInfos(evidenceRefs);
+  const dependencyKeys = new Set(dependencyRefs.map(sourceRefKey));
+  const evidenceIsDependencySubset = evidenceRefs.every((ref) => dependencyKeys.has(sourceRefKey(ref)));
   const readableEvidence = evidenceInfos === null || evidenceInfos.length === 0
     ? new Set<string>()
-    : await accessibleRefs(evidenceInfos, args.viewerId);
+    : evidenceIsDependencySubset
+      ? new Set(evidenceRefs.map((ref) => ref.ref))
+      : await accessibleRefs(evidenceInfos, args.viewerId);
   const refs = evidenceRefs.filter((source) => readableEvidence.has(source.ref));
   const total = refs.length;
-  const check = storedCheck(rows[0].ledger_check);
+  const check = storedCheck(row.ledger_check);
   const contributors = sourceContributorKeys(check);
   const contributorTotal = refs.filter((source) => contributors.has(source.ref)).length;
   const contextTotal = total - contributorTotal;
@@ -2066,4 +2219,52 @@ export async function loadMessageSources(args: {
   });
   const next = start + page.length < total && page.length > 0 ? page[page.length - 1].ref : null;
   return { total, contributorTotal, contextTotal, items, next };
+}
+
+export async function loadMessageSources(args: MessageSourcesArgs): Promise<MessageSourcesPage> {
+  const rows = await sql`
+    SELECT id, role, source_refs, evidence_refs, ledger_check, COALESCE(evidence_links, '[]'::jsonb) AS evidence_links FROM ai_chat_messages
+    WHERE id = ${args.messageId} AND conversation_id = ${args.conversationId}`;
+  return buildMessageSources(rows[0], args);
+}
+
+export async function loadMessageSourcesForToken(args: {
+  token: string;
+  groupId: number;
+  messageId: number;
+  after: string | null;
+  timeZone: string;
+}): Promise<{ userId: number; group: AiChatGroup; sources: MessageSourcesPage }> {
+  const viewer = sessionViewer(args.token);
+  const [users, groups, conversations, messages] = await sql.transaction((tx) => [
+    tx`SELECT u.id, u.username, u.display_name, u.invite_code
+      FROM (${viewer}) v JOIN users u ON u.id = v.user_id`,
+    tx`SELECT g.id, g.name, g.currency, g.ai_expense_chat_enabled,
+      EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = g.id AND gm.user_id = ${viewer}) AS is_member,
+      EXISTS (SELECT 1 FROM users u WHERE u.id = ${viewer} AND u.deleted_at IS NULL) AS is_active
+      FROM groups g WHERE g.id = ${args.groupId}`,
+    tx`SELECT id FROM ai_chat_conversations WHERE group_id = ${args.groupId} AND user_id = ${viewer}`,
+    tx`SELECT m.id, m.role, m.source_refs, m.evidence_refs, m.ledger_check,
+        COALESCE(m.evidence_links, '[]'::jsonb) AS evidence_links
+      FROM ai_chat_messages m
+      WHERE m.id = ${args.messageId}
+        AND m.conversation_id = (
+          SELECT c.id FROM ai_chat_conversations c WHERE c.group_id = ${args.groupId} AND c.user_id = ${viewer}
+        )`,
+  ]);
+  const user = users[0];
+  if (!user) throw new AuthError();
+  await markSessionOwner(Number(user.id));
+  const group = assertAiChatAccess(groups[0] as AiChatAccessRow | undefined);
+  if (!conversations[0]) notFound("Message not found");
+  const sources = await buildMessageSources(messages[0] as Record<string, unknown> | undefined, {
+    conversationId: Number(conversations[0].id),
+    groupId: args.groupId,
+    viewerId: Number(user.id),
+    messageId: args.messageId,
+    after: args.after,
+    timeZone: args.timeZone,
+    knownMemberGroupIds: new Set([args.groupId]),
+  });
+  return { userId: Number(user.id), group, sources };
 }
