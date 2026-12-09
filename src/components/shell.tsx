@@ -9,6 +9,7 @@ import {
   MessageSquare, ScrollText, Moon, Sun, Plus, ChevronDown, ChevronLeft, Bell, WifiOff, Search,
 } from "lucide-react";
 import { api, useApiData, useMe, useUnread, type Unread } from "@/lib/client";
+import { warmNavOnClick } from "@/lib/nav-warm";
 import { useTheme } from "@/lib/theme";
 import { syncExistingPush } from "@/lib/push-client";
 import { defaultExpenseGroup, readExpenseGroup } from "@/lib/last-group";
@@ -122,7 +123,9 @@ function MobileNavLink({ href, label, icon: Icon, badge, active, count }: {
 }) {
   return (
     <Link
+      prefetch={false}
       href={href}
+      onClick={(e) => warmNavOnClick(e, href)}
       aria-current={active ? "page" : undefined}
       aria-label={badge && count > 0 ? `${label}, ${count > 9 ? "9+" : count} ${BADGE_WORDS[badge]}` : label}
       className={`relative flex min-h-[var(--control-h)] flex-col items-center justify-center gap-0.5 rounded-xl py-1.5 text-meta focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent ${
@@ -185,6 +188,7 @@ function MobileHeader({ pathname, notifications, me, mobileBack, isSelfProfile =
         <Link
           prefetch={false}
           href="/expenses"
+          onClick={(e) => warmNavOnClick(e, "/expenses")}
           aria-current={pathname === "/expenses" ? "page" : undefined}
           aria-label="Search expenses"
           className={`flex h-11 items-center justify-center rounded-full transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent ${pathname === "/expenses" ? "w-11 bg-accent-soft text-accent ring-2 ring-accent/30" : pathname === "/" ? "gap-1 px-2.5 text-body font-medium text-ink-soft hover:bg-subtle hover:text-ink" : "w-11 text-ink-soft hover:bg-subtle hover:text-ink"}`}
@@ -195,6 +199,7 @@ function MobileHeader({ pathname, notifications, me, mobileBack, isSelfProfile =
         <Link
           prefetch={false}
           href="/notifications"
+          onClick={(e) => warmNavOnClick(e, "/notifications")}
           aria-current={notificationsActive ? "page" : undefined}
           aria-label={`Notifications${notifications ? `, ${notifications > 9 ? "9+" : notifications} unread` : ""}`}
           className={`relative flex h-11 w-11 items-center justify-center rounded-full transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent ${notificationsActive ? "bg-accent-soft text-accent ring-2 ring-accent/30" : "text-ink-soft hover:bg-subtle hover:text-ink"}`}
@@ -412,7 +417,7 @@ export function AppShell({ title, children, mobileBack, onAddExpense }: {
                     : "font-medium text-ink-soft hover:bg-subtle hover:text-ink"
                 }`}
               >
-                <Link href={href} aria-current={isActive(href) ? "page" : undefined} className="flex min-h-[var(--nav-h)] min-w-0 flex-1 items-center gap-2.5 rounded-xl px-3 py-1.5 text-body focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent">
+                <Link prefetch={false} href={href} onClick={(e) => warmNavOnClick(e, href)} aria-current={isActive(href) ? "page" : undefined} className="flex min-h-[var(--nav-h)] min-w-0 flex-1 items-center gap-2.5 rounded-xl px-3 py-1.5 text-body focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent">
                   <Icon className="h-4 w-4 shrink-0" />
                   <span className="flex-1 truncate">{label}</span>
                   {badge && <Badge count={badgeCount(badge)} />}
@@ -437,6 +442,7 @@ export function AppShell({ title, children, mobileBack, onAddExpense }: {
                       <Link prefetch={false}
                         key={g.id}
                         href={`/groups/${g.id}`}
+                        onClick={(e) => warmNavOnClick(e, `/groups/${g.id}`)}
                         className={`group-hue-${g.id % 6} flex min-h-[var(--nav-h)] items-center gap-2 rounded-xl py-1 pl-8 pr-3 text-body transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent ${
                           pathname === `/groups/${g.id}`
                             ? "bg-accent-soft font-medium text-accent-dark"

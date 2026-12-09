@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { ChevronRight, Plus, Users, KeyRound } from "lucide-react";
 import { api, useApiData, useFormState, CURRENCIES } from "@/lib/client";
+import { warmNavOnClick } from "@/lib/nav-warm";
 import { AppShell } from "@/components/shell";
 import { Card, EmptyState, Button, Modal, Field, Input, Select, ErrorNote, LoadError, RowMeta, RowTitle } from "@/components/ui";
 import { GroupNet, UnitDebts } from "@/components/group-net";
@@ -87,7 +88,7 @@ export default function GroupsPage() {
           <ul className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
             {groups.map((g) => (
               <li key={g.id} className="min-w-0">
-                <Link href={`/groups/${g.id}`} className={`group-hue-${g.id % 6} flex h-full min-h-20 items-center gap-3 rounded-2xl border border-line bg-card px-4 py-3 shadow-card transition-colors hover:border-line-strong hover:bg-subtle/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-paper`}>
+                <Link prefetch={false} href={`/groups/${g.id}`} onClick={(e) => warmNavOnClick(e, `/groups/${g.id}`)} className={`group-hue-${g.id % 6} flex h-full min-h-20 items-center gap-3 rounded-2xl border border-line bg-card px-4 py-3 shadow-card transition-colors hover:border-line-strong hover:bg-subtle/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-paper`}>
                   <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-[var(--group-soft)] text-[var(--group-ink)]">
                     <Users className="h-5 w-5" aria-hidden />
                   </span>
