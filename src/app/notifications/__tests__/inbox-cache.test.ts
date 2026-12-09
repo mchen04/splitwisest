@@ -38,11 +38,11 @@ vi.mock("react", () => ({
   },
 }));
 
-const { api, apiCached } = vi.hoisted(() => ({ api: vi.fn(), apiCached: vi.fn() }));
+const { api, takeEphemeralRead } = vi.hoisted(() => ({ api: vi.fn(), takeEphemeralRead: vi.fn() }));
 
 vi.mock("@/lib/client", () => ({
   api,
-  apiCached,
+  takeEphemeralRead,
   fmtTime: () => "",
   useSync: (handler: typeof hooks.syncHandler) => { hooks.syncHandler = handler; },
 }));
@@ -89,48 +89,63 @@ function render() {
   return page.useInbox(PATH);
 }
 
-beforeEach(() => {
+function unmount() {
   for (const cleanup of hooks.cleanups.splice(0).reverse()) cleanup();
   hooks.index = 0;
   hooks.effectIndex = 0;
   hooks.values = [];
   hooks.setters = [];
   hooks.deps = [];
+}
+
+beforeEach(() => {
+  unmount();
   hooks.syncHandler = null;
   api.mockReset();
-  apiCached.mockReset();
-  apiCached.mockResolvedValue(INBOX);
+  takeEphemeralRead.mockReset();
+  takeEphemeralRead.mockReturnValue(null);
   api.mockResolvedValue(INBOX);
 });
 
 describe("useInbox", () => {
-  it("shares the click-warmed cached read on initial load", async () => {
+  it("consumes the click-warmed handoff without starting another request", async () => {
+    takeEphemeralRead.mockReturnValue(Promise.resolve(INBOX));
     render();
-    await vi.waitFor(() => expect(apiCached).toHaveBeenCalledWith(PATH));
+    await vi.waitFor(() => expect(takeEphemeralRead).toHaveBeenCalledWith(PATH));
     expect(api).not.toHaveBeenCalled();
     expect(render().data).toEqual(INBOX);
   });
 
-  it("bypasses the cache after reload so the inbox stays fresh", async () => {
+  it("starts its own request when the one-shot handoff was already consumed", async () => {
+    render();
+    await vi.waitFor(() => expect(api).toHaveBeenCalledTimes(1));
+    expect(api).toHaveBeenCalledWith(PATH);
+    expect(takeEphemeralRead).toHaveBeenCalledWith(PATH);
+    await vi.waitFor(() => expect(render().data).toEqual(INBOX));
+  });
+
+  it("bypasses the handoff after reload so the inbox stays fresh", async () => {
     const fresh = { notifications: [], unreadCount: 3, nextBefore: null };
     api.mockResolvedValue(fresh);
+    takeEphemeralRead.mockReturnValue(Promise.resolve(INBOX));
     const initial = render();
-    await vi.waitFor(() => expect(apiCached).toHaveBeenCalledWith(PATH));
+    await vi.waitFor(() => expect(takeEphemeralRead).toHaveBeenCalledWith(PATH));
 
     initial.reload();
     render();
     await vi.waitFor(() => expect(api).toHaveBeenCalledWith(PATH));
-    expect(apiCached).toHaveBeenCalledTimes(1);
+    expect(takeEphemeralRead).toHaveBeenCalledTimes(1);
     await vi.waitFor(() => expect(render().data).toEqual(fresh));
   });
 
-  it("bypasses the cache when sync updates request a reload", async () => {
+  it("bypasses the handoff when sync updates request a reload", async () => {
+    takeEphemeralRead.mockReturnValue(Promise.resolve(INBOX));
     render();
-    await vi.waitFor(() => expect(apiCached).toHaveBeenCalledWith(PATH));
+    await vi.waitFor(() => expect(takeEphemeralRead).toHaveBeenCalledWith(PATH));
 
     hooks.syncHandler?.({ notificationCursor: 2, unread: { notifications: 1 } }, { notificationCursor: 1, unread: { notifications: 0 } });
     render();
     await vi.waitFor(() => expect(api).toHaveBeenCalledWith(PATH));
-    expect(apiCached).toHaveBeenCalledTimes(1);
+    expect(takeEphemeralRead).toHaveBeenCalledTimes(1);
   });
 });

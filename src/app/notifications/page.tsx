@@ -8,7 +8,7 @@ import {
 } from "lucide-react";
 import { AppShell } from "@/components/shell";
 import { Button, Card, EmptyState, ErrorNote, Segmented } from "@/components/ui";
-import { api, apiCached, fmtTime, useSync } from "@/lib/client";
+import { api, fmtTime, takeEphemeralRead, useSync } from "@/lib/client";
 import type { NotificationItem } from "@/lib/notification-types";
 import {
   TARGET_ROW_CLASS,
@@ -56,7 +56,9 @@ export function useInbox(path: string) {
   });
   useEffect(() => {
     let active = true;
-    const request = revision === 0 ? apiCached<Inbox>(path) : api<Inbox>(path);
+    const request = revision === 0
+      ? takeEphemeralRead<Inbox>(path) ?? api<Inbox>(path)
+      : api<Inbox>(path);
     void request.then((data) => { if (active) setState({ path, data, error: null }); })
       .catch(() => { if (active) setState({ path, data: null, error: "Could not load notifications. Check your connection and try again." }); });
     return () => { active = false; };

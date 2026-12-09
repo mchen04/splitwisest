@@ -1,27 +1,32 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const { apiCached } = vi.hoisted(() => ({
+const { apiCached, warmEphemeralRead } = vi.hoisted(() => ({
   apiCached: vi.fn<(path: string) => Promise<unknown>>(() => Promise.resolve({})),
+  warmEphemeralRead: vi.fn<(path: string) => Promise<unknown>>(() => Promise.resolve({})),
 }));
 
-vi.mock("../client", () => ({ apiCached }));
+vi.mock("../client", () => ({ apiCached, warmEphemeralRead }));
 
 import { navWarmPaths, warmNavOnClick } from "../nav-warm";
 
 const PLAIN_CLICK = { metaKey: false, ctrlKey: false, shiftKey: false, altKey: false, button: 0 };
+const NOTIFICATIONS_PATH = "/api/notifications?unread=0";
 
 const ROUTES: Array<[string, string[]]> = [
   ["/expenses", ["/api/expenses?limit=50"]],
   ["/activity", ["/api/activity?limit=50"]],
   ["/chat", ["/api/conversations"]],
-  ["/notifications", ["/api/notifications?unread=0"]],
+  ["/notifications", [NOTIFICATIONS_PATH]],
   ["/groups", ["/api/groups"]],
   ["/balances", ["/api/friends"]],
   ["/groups/42", ["/api/groups/42", "/api/groups/42/expenses?limit=50"]],
 ];
 
+const CACHED_ROUTES = ROUTES.filter(([href]) => href !== "/notifications");
+
 beforeEach(() => {
   apiCached.mockClear();
+  warmEphemeralRead.mockClear();
 });
 
 describe("navWarmPaths", () => {
@@ -41,9 +46,16 @@ describe("navWarmPaths", () => {
 });
 
 describe("warmNavOnClick", () => {
-  it.each(ROUTES)("warms %s on a plain left click", (href, paths) => {
+  it.each(CACHED_ROUTES)("warms %s through the shared read cache", (href, paths) => {
     warmNavOnClick(PLAIN_CLICK, href);
     expect(apiCached.mock.calls.map(([path]) => path)).toEqual(paths);
+    expect(warmEphemeralRead).not.toHaveBeenCalled();
+  });
+
+  it("warms notifications through the ephemeral handoff", () => {
+    warmNavOnClick(PLAIN_CLICK, "/notifications");
+    expect(warmEphemeralRead).toHaveBeenCalledWith(NOTIFICATIONS_PATH);
+    expect(apiCached).not.toHaveBeenCalled();
   });
 
   it.each(["metaKey", "ctrlKey", "shiftKey", "altKey"] as const)(
@@ -51,12 +63,14 @@ describe("warmNavOnClick", () => {
     (key) => {
       warmNavOnClick({ ...PLAIN_CLICK, [key]: true }, "/groups/42");
       expect(apiCached).not.toHaveBeenCalled();
+      expect(warmEphemeralRead).not.toHaveBeenCalled();
     },
   );
 
   it("does not warm for a non-primary button", () => {
     warmNavOnClick({ ...PLAIN_CLICK, button: 1 }, "/expenses");
-    warmNavOnClick({ ...PLAIN_CLICK, button: 2 }, "/expenses");
+    warmNavOnClick({ ...PLAIN_CLICK, button: 2 }, "/notifications");
     expect(apiCached).not.toHaveBeenCalled();
+    expect(warmEphemeralRead).not.toHaveBeenCalled();
   });
 });
