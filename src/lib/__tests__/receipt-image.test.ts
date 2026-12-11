@@ -50,9 +50,20 @@ describe("prepareReceiptImage", () => {
   it("rejects unsupported MIME types without decoding", async () => {
     const deps = fakeDeps();
     await expect(prepareReceiptImage(fileOf("notes.txt", "text/plain", 10), deps)).rejects.toThrow(
-      "Receipt images must be JPEG, PNG, WebP, or GIF."
+      "Receipt images must be JPEG, PNG, WebP, GIF, or HEIC."
     );
     expect(deps.decode).not.toHaveBeenCalled();
+  });
+
+  it("transcodes a HEIC image to JPEG even when under target bytes", async () => {
+    const deps = fakeDeps({
+      encode: vi.fn(async () => new Blob([new Uint8Array(40_000)], { type: "image/jpeg" })),
+    });
+    const out = await prepareReceiptImage(fileOf("IMG_1234.HEIC", "image/heic", 500_000), deps);
+    expect(out.type).toBe("image/jpeg");
+    expect(out.name).toBe("IMG_1234.jpg");
+    expect(deps.decode).toHaveBeenCalledTimes(1);
+    expect(deps.encode).toHaveBeenCalled();
   });
 
   it("rejects empty files", async () => {

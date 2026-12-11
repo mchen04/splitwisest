@@ -2,6 +2,7 @@ import { DomainError } from "./errors";
 
 export const ROUTER_DEFAULT_URL = "https://michael-router.michaelluochen1.workers.dev";
 export const ROUTER_MODEL = "automatic";
+export const ROUTER_DEFAULT_REASONING_EFFORT = "low";
 export const ROUTER_DEFAULT_TIMEOUT_MS = 45_000;
 
 export interface RouterMeta {
@@ -136,6 +137,11 @@ function timeoutFor(): number {
   return Number.isFinite(configured) && configured > 0 ? configured : ROUTER_DEFAULT_TIMEOUT_MS;
 }
 
+function reasoningEffortFor(): string {
+  const configured = (process.env.MROUTER_REASONING_EFFORT || ROUTER_DEFAULT_REASONING_EFFORT).trim();
+  return configured || ROUTER_DEFAULT_REASONING_EFFORT;
+}
+
 export async function callRouter(args: {
   messages: RouterMessage[];
   tools?: RouterToolDefinition[];
@@ -149,7 +155,11 @@ export async function callRouter(args: {
   const base = (process.env.MROUTER_URL || ROUTER_DEFAULT_URL).replace(/\/+$/, "");
   const doFetch = args.fetchImpl ?? fetch;
   const timeoutMs = args.timeoutMs ?? timeoutFor();
-  const body: Record<string, unknown> = { model: ROUTER_MODEL, messages: args.messages };
+  const body: Record<string, unknown> = {
+    model: ROUTER_MODEL,
+    messages: args.messages,
+    reasoning_effort: reasoningEffortFor(),
+  };
   if (args.tools && args.tools.length > 0) body.tools = args.tools;
   if (args.toolChoice !== undefined) body.tool_choice = args.toolChoice;
   if (args.parallelToolCalls !== undefined) body.parallel_tool_calls = args.parallelToolCalls;

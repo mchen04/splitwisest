@@ -28,12 +28,12 @@ import {
   balanceSubject,
   dedupeSubjects,
   duplicateRecordKeys,
-  nonMoneyText,
   paymentSubject,
   person as evidencePerson,
   recordDuplicateKey,
   recordSubject,
   renderFactAspect,
+  sanitizeAnswerNote,
   subjectKey,
   type EvidenceContribution,
   type EvidencePerson,
@@ -4361,15 +4361,66 @@ function userSupportsTitle(text: string, title: string): boolean {
   return words.some((word) => haystack.includes(` ${word} `));
 }
 
+function memberIdentityStrings(ctx: ToolContext, userId: number): string[] {
+  const raw = [ctx.memberNames.get(userId), ctx.memberUsernames?.get(userId)]
+    .filter((value): value is string => typeof value === "string" && value.trim().length > 0);
+  const parts = new Set<string>();
+  for (const entry of raw) {
+    const trimmed = entry.trim().toLowerCase();
+    parts.add(trimmed);
+    for (const token of trimmed.split(/[^a-z0-9]+/i).filter((word) => word.length >= 2)) {
+      parts.add(token);
+    }
+  }
+  return [...parts];
+}
+
+function memberMentionedInText(ctx: ToolContext, text: string, userId: number): string[] {
+  const identities = memberIdentityStrings(ctx, userId);
+  if (identities.length === 0) return [];
+  const matched: string[] = [];
+  for (const ident of identities) {
+    const escaped = ident.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    if (new RegExp(`\\b${escaped}\\b`, "i").test(text)) matched.push(ident);
+  }
+  if (matched.length > 0) return matched;
+  const words = [...new Set((text.toLowerCase().match(/[a-z][a-z0-9]{2,}/g) ?? []))];
+  for (const word of words) {
+    const matchesThis = identities.some((ident) => ident.includes(word));
+    if (!matchesThis) continue;
+    let matchesOther = false;
+    for (const otherId of ctx.memberIds) {
+      if (otherId === userId) continue;
+      if (memberIdentityStrings(ctx, otherId).some((ident) => ident.includes(word))) {
+        matchesOther = true;
+        break;
+      }
+    }
+    if (!matchesOther) matched.push(word);
+  }
+  return matched;
+}
+
 function userSupportsPayer(ctx: ToolContext, text: string, payerId: number): boolean {
   if (payerId === ctx.viewerId) {
     return /\b(?:i|i'll|i’d|i'd|me|my)\b[^.]{0,24}\b(?:paid|pay|fronted|covered|spent|paying|will pay)\b|\b(?:paid|pay|fronted|covered)\b[^.]{0,16}\b(?:by me|myself|i did)\b|\b(?:i'?ll|i will|i'?d)\s+(?:cover|get|take care of)\s+(?:it|this|that)\b|\bit'?s\s+on\s+me\b|\b(?:put|charge)\s+it\s+on\s+me\b|\bmy\s+treat\b|\bi'?ve\s+got\s+(?:it|this)\b/i.test(text);
   }
-  const name = ctx.memberNames.get(payerId);
-  if (!name) return false;
-  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return new RegExp(`\\b${escaped}\\b`, "i").test(text) &&
-    new RegExp(`(?:${escaped}\\s+(?:paid|pays|pay|paying|covered|covers|fronted|fronts|spent|spends)|(?:paid|covered|fronted|spent)\\s+by\\s+${escaped})`, "i").test(text);
+  const tokens = memberMentionedInText(ctx, text, payerId);
+  if (tokens.length === 0) return false;
+  for (const token of tokens) {
+    const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    if (
+      new RegExp(`(?:\\b${escaped}\\b\\s+(?:paid|pays|pay|paying|covered|covers|fronted|fronts|spent|spends|picked\\s+up|got\\s+(?:the\\s+)?(?:bill|tab|check))|(?:paid|covered|fronted|spent)\\s+by\\s+\\b${escaped}\\b|\\bon\\s+${escaped}\\b)`, "i").test(text)
+    ) {
+      return true;
+    }
+  }
+  const current = (ctx.currentMessage ?? "").trim();
+  if (current && current.split(/\s+/).length <= 3) {
+    const currentTokens = memberMentionedInText(ctx, current, payerId);
+    if (currentTokens.length > 0) return true;
+  }
+  return false;
 }
 
 function userSupportsParticipants(ctx: ToolContext, text: string, ids: number[]): boolean {
@@ -4389,12 +4440,7 @@ function userSupportsParticipants(ctx: ToolContext, text: string, ids: number[])
   }
   const others = unique.filter((id) => id !== ctx.viewerId);
   if (others.length === 0) return /\b(?:just me|only me|myself|for me)\b/i.test(text);
-  return others.every((id) => {
-    const name = ctx.memberNames.get(id);
-    if (!name) return false;
-    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    return new RegExp(`\\b${escaped}\\b`, "i").test(text);
-  });
+  return others.every((id) => memberMentionedInText(ctx, text, id).length > 0);
 }
 
 function draftInheritIntent(text: string, title: string): boolean {
@@ -4450,15 +4496,26 @@ async function proposeDraft(ctx: ToolContext, args: z.infer<typeof draftSchema>)
     userText = history.map((entry) => String(entry.body ?? "")).join("\n");
   }
   const receiptNotesAvailable = (ctx.receiptNotes?.length ?? 0) > 0;
-  const wantsReceipt = Object.values(sources ?? {}).includes("receipt");
-  let receiptAvailable = receiptNotesAvailable;
-  if (!receiptAvailable && wantsReceipt) {
+  let receiptAvailableCache: boolean | null = receiptNotesAvailable ? true : null;
+  const checkReceiptAvailable = async (): Promise<boolean> => {
+    if (receiptAvailableCache !== null) return receiptAvailableCache;
     const marker = await runQuery<{ has_message_receipt: boolean; has_draft_receipt: boolean }>(
       `SELECT EXISTS (
         SELECT 1 FROM ai_chat_attachments a
         JOIN ai_chat_messages m ON m.id = a.message_id
         WHERE a.conversation_id = $1 AND a.user_id = $2 AND m.role = 'user'
-          AND m.id = (SELECT max(id) FROM ai_chat_messages WHERE conversation_id = $1 AND role = 'user')
+          AND m.id > COALESCE((
+            SELECT max(ev.id) FROM ai_chat_messages ev
+            WHERE ev.conversation_id = $1
+              AND ev.app_event->>'type' = 'expense_confirmed'
+          ), 0)
+          AND m.id >= COALESCE((
+            SELECT min(recent.id) FROM (
+              SELECT id FROM ai_chat_messages
+              WHERE conversation_id = $1 AND role = 'user'
+              ORDER BY id DESC LIMIT 10
+            ) recent
+          ), 0)
       ) AS has_message_receipt,
       EXISTS (
         SELECT 1 FROM ai_chat_drafts d
@@ -4466,8 +4523,9 @@ async function proposeDraft(ctx: ToolContext, args: z.infer<typeof draftSchema>)
       ) AS has_draft_receipt`,
       [ctx.conversationId, ctx.viewerId, active?.id ?? null]
     );
-    receiptAvailable = marker[0]?.has_message_receipt === true || marker[0]?.has_draft_receipt === true;
-  }
+    receiptAvailableCache = marker[0]?.has_message_receipt === true || marker[0]?.has_draft_receipt === true;
+    return receiptAvailableCache;
+  };
   const participantIds = draftArgs.participants.map((entry) => entry.userId);
   const activeFields = active?.fields ?? null;
   const activeParticipants = activeFields
@@ -4475,27 +4533,27 @@ async function proposeDraft(ctx: ToolContext, args: z.infer<typeof draftSchema>)
     : [];
   const canInheritDraft = Boolean(activeFields) && draftInheritIntent(ctx.currentMessage ?? "", activeFields?.title ?? "");
   const supports = {
-    title: (source: "user" | "receipt" | "draft"): boolean =>
+    title: async (source: "user" | "receipt" | "draft"): Promise<boolean> =>
       source === "receipt"
-        ? receiptAvailable
+        ? await checkReceiptAvailable()
         : source === "draft"
           ? Boolean(canInheritDraft && activeFields && (
             activeFields.title.toLowerCase() === draftArgs.title.toLowerCase() ||
             userSupportsTitle(userText ?? "", draftArgs.title)
           ))
           : userSupportsTitle(userText ?? "", draftArgs.title),
-    payer: (source: "user" | "receipt" | "draft"): boolean =>
+    payer: async (source: "user" | "receipt" | "draft"): Promise<boolean> =>
       source === "receipt"
-        ? receiptAvailable
+        ? await checkReceiptAvailable()
         : source === "draft"
           ? Boolean(canInheritDraft && activeFields && (
             activeFields.payerId === draftArgs.payerId ||
             userSupportsPayer(ctx, userText ?? "", draftArgs.payerId)
           ))
           : userSupportsPayer(ctx, userText ?? "", draftArgs.payerId),
-    participants: (source: "user" | "receipt" | "draft"): boolean =>
+    participants: async (source: "user" | "receipt" | "draft"): Promise<boolean> =>
       source === "receipt"
-        ? receiptAvailable
+        ? await checkReceiptAvailable()
         : source === "draft"
           ? Boolean(canInheritDraft && activeFields && participantIds
             .filter((id) => !activeParticipants.includes(id))
@@ -4505,11 +4563,11 @@ async function proposeDraft(ctx: ToolContext, args: z.infer<typeof draftSchema>)
   const missing: string[] = [];
   for (const key of ["title", "payer", "participants"] as const) {
     const declared = sources?.[key];
-    let supported = declared ? supports[key](declared) : false;
+    let supported = declared ? await supports[key](declared) : false;
     if (!supported && declared === undefined) {
-      if (supports[key]("user")) supported = true;
-      else if (supports[key]("receipt")) supported = true;
-      else if (supports[key]("draft")) supported = true;
+      if (await supports[key]("user")) supported = true;
+      else if (await supports[key]("receipt")) supported = true;
+      else if (await supports[key]("draft")) supported = true;
     }
     if (!supported) missing.push(key);
   }
@@ -4606,10 +4664,8 @@ async function composeAnswer(ctx: ToolContext, args: z.infer<typeof composeAnswe
     if (!chosen.some((entry) => subjectKey(entry) === subjectKey(subject))) chosen.push(subject);
     facts.push({ subjectId: subject.id, text });
   }
-  const hasFinancial = chosen.some((subject) =>
-    subject.kind !== "record" || (subject.recordKind === "expense" || subject.recordKind === "payment" || subject.recordKind === "adjustment")
-  );
-  const note = facts.length > 0 && hasFinancial ? "" : nonMoneyText(args.note ?? "").text;
+  const hasBalance = chosen.some((subject) => subject.kind === "balance");
+  const note = sanitizeAnswerNote(args.note ?? "", hasBalance);
   const subjectIds = chosen.map((subject) => subject.id);
   ctx.composedAnswer = { note, facts, hiddenCount: 0, subjectIds };
   return {
