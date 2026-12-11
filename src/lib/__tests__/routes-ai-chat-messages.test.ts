@@ -1582,11 +1582,11 @@ describe("structured compose answers", () => {
     mocks.accessibleRefs.mockResolvedValue(new Set(["person:2", "group:7", "expense:9"]));
     await POST(request("what do I owe Bob?"), context);
     const assistant = mocks.finalizeAssistantReply.mock.calls.at(-1)![0];
-    expect(assistant.body).not.toContain("Here is the picture.");
+    expect(assistant.body).toContain("Here is the picture.");
     expect(assistant.body).toContain("You owe Bob $35.00 in Eaters.");
     expect(assistant.body).toContain("Lunch on Dec 3: $35.00");
     expect(assistant.body).toContain("What-if: you would owe Bob $12.00 in Eaters");
-    expect(assistant.ledgerCheck.answer).toMatchObject({ note: "" });
+    expect(assistant.ledgerCheck.answer).toMatchObject({ note: "Here is the picture." });
     expect(assistant.ledgerCheck.answer.facts).toHaveLength(3);
   });
 
@@ -1690,7 +1690,7 @@ describe("composed answers stay data-backed and access-safe", () => {
     expect(assistant.body).toContain("You owe Bob $35.00 in Eaters.");
     expect(assistant.body).toContain("the tacos were great");
     expect(assistant.body).not.toContain("Bob owes you");
-    expect(assistant.ledgerCheck.answer.note).toBe("");
+    expect(assistant.ledgerCheck.answer.note).toBe("Bob commented that the tacos were great.");
   });
 
   const lunch = {
@@ -1743,28 +1743,40 @@ describe("composed answers stay data-backed and access-safe", () => {
     expect(assistant.body).not.toContain("$0.00");
   });
 
-  it("asks once more for compose_answer before falling back", async () => {
-    mocks.runToolLoop
-      .mockResolvedValueOnce({
-        content: "Lunch was $35.00.", meta,
-        toolCalls: [{ round: 1, name: "get_record", args: {}, ok: true, rowCount: 1, refs: ["expense:9"], ms: 1, error: null }],
-        refs: new Map(), subjects: [lunch], rounds: 1, durationMs: 5,
-      })
-      .mockResolvedValueOnce({
-        content: "unused", meta,
-        toolCalls: [{ round: 1, name: "compose_answer", args: {}, ok: true, rowCount: 1, refs: [], ms: 1, error: null }],
-        refs: new Map(), subjects: [lunch],
-        composedAnswer: {
-          note: "", facts: [{ subjectId: "r9", text: "Lunch, $35.00, paid by Bob · Dec 3, Eaters" }],
-          hiddenCount: 0, subjectIds: ["r9"],
-        },
-        rounds: 1, durationMs: 5,
-      });
+  it("renders typed ledger facts in one pass without a second LLM loop", async () => {
+    mocks.runToolLoop.mockResolvedValueOnce({
+      content: "Lunch was $35.00.", meta,
+      toolCalls: [{ round: 1, name: "get_record", args: {}, ok: true, rowCount: 1, refs: ["expense:9"], ms: 1, error: null }],
+      refs: new Map(), subjects: [lunch], rounds: 1, durationMs: 5,
+    });
     mocks.accessibleRefs.mockResolvedValue(new Set(["expense:9", "group:7"]));
     await POST(request("how much was lunch?"), context);
     const assistant = mocks.finalizeAssistantReply.mock.calls.at(-1)![0];
-    expect(mocks.runToolLoop).toHaveBeenCalledTimes(2);
+    expect(mocks.runToolLoop).toHaveBeenCalledTimes(1);
     expect(assistant.body).toBe("Lunch, $35.00, paid by Bob · Dec 3, Eaters");
+  });
+
+  it("preserves receipt follow-up text without injecting unrelated balances", async () => {
+    mocks.loadRouterWindow.mockResolvedValue([
+      { role: "user", body: "Receipt attached", sourceRefs: [], hasReceipt: true },
+      { role: "assistant", body: "Dragon City total $149.54. Who paid?", sourceRefs: [] },
+    ]);
+    mocks.runToolLoop.mockResolvedValueOnce({
+      content: "Got it. With Mike counting as 2 people and tax/tip split proportionally, total is $149.54. Who paid?",
+      meta,
+      toolCalls: [],
+      refs: new Map(),
+      subjects: [],
+      rounds: 1,
+      durationMs: 5,
+    });
+    const response = await POST(request("airplane got wings, me and mike shared the rest"), context);
+    expect(response.status).toBe(200);
+    const assistant = mocks.finalizeAssistantReply.mock.calls.at(-1)![0];
+    expect(mocks.runToolLoop).toHaveBeenCalledTimes(1);
+    expect(assistant.body).toContain("$149.54");
+    expect(assistant.body).toContain("Who paid?");
+    expect(assistant.body).not.toContain("You owe");
   });
 
   it("withholds a group balance and a record once the group is gone", async () => {

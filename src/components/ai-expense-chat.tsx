@@ -1548,6 +1548,7 @@ export function AiExpenseChatPane({
   const [files, setFiles] = useState<PickedFile[]>([]);
   const [preparingFiles, setPreparingFiles] = useState(0);
   const [sending, setSending] = useState(false);
+  const [inFlightAttempt, setInFlightAttempt] = useState<SendAttempt<PickedFile> | null>(null);
   const [reconciling, setReconciling] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [sendNotice, setSendNotice] = useState<SendNotice | null>(null);
@@ -1627,7 +1628,7 @@ export function AiExpenseChatPane({
       return;
     }
     scroller.current?.scrollTo({ top: scroller.current.scrollHeight });
-  }, [messages]);
+  }, [messages, inFlightAttempt]);
 
   useLayoutEffect(() => {
     if (scrollAnchor.current === null) return;
@@ -1857,9 +1858,22 @@ export function AiExpenseChatPane({
     }
   }
 
+  function restoreAttemptToComposer(attempt: SendAttempt<PickedFile>) {
+    if (!textRef.current.trim() && attempt.body) {
+      textRef.current = attempt.body;
+      setText(attempt.body);
+    }
+    if (filesRef.current.length === 0 && attempt.files.length > 0) {
+      filesRef.current = attempt.files;
+      setFiles(attempt.files);
+    }
+  }
+
   async function handlePostFailure(err: unknown, attempt: SendAttempt<PickedFile>) {
+    setInFlightAttempt(null);
     if (err instanceof ApiClientError && err.status === 409) {
       pendingSend.current = null;
+      restoreAttemptToComposer(attempt);
       setSendNotice(conflictNotice(err.message));
       return;
     }
@@ -1867,16 +1881,19 @@ export function AiExpenseChatPane({
     const kind = classifySendFailure(err, online);
     if (kind === "rejected") {
       pendingSend.current = null;
+      restoreAttemptToComposer(attempt);
       setSendNotice(notSentNotice(err instanceof ApiClientError ? err.message : null));
       return;
     }
     setSendNotice(withResend(notConfirmedNotice(), attempt));
     const settled = await reconcileAttempt(attempt, RECONCILE_POLLS);
     if (!settled) {
+      restoreAttemptToComposer(attempt);
       setSendNotice(withResend(notConfirmedNotice(), attempt));
       return;
     }
     if (settled.result.kind === "absent") {
+      restoreAttemptToComposer(attempt);
       setSendNotice(withResend(notSentNotice(null, true), attempt));
       return;
     }
@@ -1904,9 +1921,21 @@ export function AiExpenseChatPane({
       setSending(false);
       return;
     }
+    setInFlightAttempt(attempt);
+    if (textRef.current.trim() === attempt.body) {
+      textRef.current = "";
+      setText("");
+    }
+    const attemptKeys = new Set(attempt.files.map((picked) => picked.key));
+    if (attemptKeys.size > 0) {
+      const remainingFiles = filesRef.current.filter((picked) => !attemptKeys.has(picked.key));
+      filesRef.current = remainingFiles;
+      setFiles(remainingFiles);
+    }
     try {
       const response = await postSend(attempt);
       if (response.status === "pending" || response.status === "running") {
+        setInFlightAttempt(null);
         setSendNotice(waitingNotice());
         clearSentContent(attempt);
         const settled = await reconcileAttempt(attempt, RECONCILE_POLLS, response.retryAfterMs);
@@ -1922,11 +1951,14 @@ export function AiExpenseChatPane({
         }
         return;
       }
+      setInFlightAttempt(null);
       applySendResponse(response, attempt);
+      for (const picked of attempt.files) URL.revokeObjectURL(picked.previewUrl);
       if (response.error) setNotice(response.error);
     } catch (err) {
       await handlePostFailure(err, attempt);
     } finally {
+      setInFlightAttempt(null);
       setSending(false);
     }
   }
@@ -2244,7 +2276,7 @@ export function AiExpenseChatPane({
             <span className="sr-only">Loading messages…</span>
             {[...Array(3)].map((_, index) => <div key={index} className="skeleton h-10 w-2/3" />)}
           </div>
-        ) : messages.length === 0 ? (
+        ) : messages.length === 0 && !inFlightAttempt ? (
           <div className="px-2 py-8 text-center">
             <Sparkles className="mx-auto h-6 w-6 text-accent" aria-hidden />
             <p className="mt-2 text-row font-medium">Describe an expense or attach a receipt</p>
@@ -2364,6 +2396,37 @@ export function AiExpenseChatPane({
               </div>
             );
           })}
+          {inFlightAttempt && !messages.some((message) => message.role === "user" && message.clientRequestId === inFlightAttempt.clientRequestId) && (
+            <div className="flex justify-end" data-testid="ai-optimistic-message">
+              <div className="max-w-[85%] min-w-0 text-right">
+                <div className="inline-block max-w-full whitespace-pre-wrap break-words rounded-2xl rounded-br-md bg-accent px-3.5 py-2 text-left text-row text-on-accent opacity-90">
+                  {inFlightAttempt.files.length > 0 && (
+                    <div className="mb-1.5 flex flex-wrap gap-1.5">
+                      {inFlightAttempt.files.map((picked) => (
+                        /* eslint-disable-next-line @next/next/no-img-element */
+                        <img
+                          key={picked.key}
+                          src={picked.previewUrl}
+                          alt={picked.file.name}
+                          className="max-h-32 max-w-36 rounded-lg object-cover"
+                        />
+                      ))}
+                    </div>
+                  )}
+                  <p>{inFlightAttempt.body || "Receipt attached"}</p>
+                </div>
+                <p className="mt-0.5 text-meta text-ink-faint">Sending…</p>
+              </div>
+            </div>
+          )}
+          {sending && (
+            <div className="flex justify-start" role="status" aria-live="polite" data-testid="ai-thinking-indicator">
+              <div className="inline-flex items-center gap-2 rounded-2xl rounded-bl-md bg-subtle px-3.5 py-2 text-body text-ink-soft">
+                <Sparkles className="h-4 w-4 shrink-0 animate-pulse text-accent" aria-hidden />
+                <span>{inFlightAttempt?.files.length ? "Reading receipt…" : "Thinking…"}</span>
+              </div>
+            </div>
+          )}
           {receiptNotice && !receiptShownInEvent && !receiptShownInProposal && (
             <div className="flex justify-start">
               <div className="w-full max-w-[85%] rounded-xl border border-line bg-card p-2.5">
@@ -2882,7 +2945,7 @@ export function AiExpenseChatPane({
           <input
             ref={fileInput}
             type="file"
-            accept="image/jpeg,image/png,image/webp,image/gif"
+            accept="image/jpeg,image/png,image/webp,image/gif,image/heic,image/heif"
             multiple
             className="hidden"
             onChange={(event) => void pickFiles(event.target.files)}

@@ -739,7 +739,25 @@ export function nonMoneyText(
 const RECEIPT_LEDGER_CLAIM =
   /\b(?:you owe|owes you|owe you|balance\s+(?:is|was|of)|saved\s+(?:expense|expenses|record|records)|recorded in the ledger|ledger\s+(?:balance|total|record|records)|total spend)\b/i;
 
+const FREE_DEBT_DIRECTION_CLAIM =
+  /\b(?:you\s+owe|owes\s+you|owe\s+you|owed\s+to\s+you|owe\s+nobody|nobody\s+owes\s+you|all\s+settled|settled\s+up)\b/i;
+
 export const UNSEEN_LEDGER_NOTE = "The amount was not shown because it was not read from the ledger.";
+
+export function sanitizeAnswerNote(text: string, stripDebtClaims: boolean): string {
+  const safe = nonMoneyText(text).text;
+  if (!safe || !stripDebtClaims) return safe;
+  const lines: string[] = [];
+  for (const rawLine of safe.split("\n")) {
+    if (!rawLine.trim()) continue;
+    const { prefix, segments } = splitTextSegments(rawLine);
+    const kept = segments
+      .map((segment) => segment.trim())
+      .filter((segment) => segment && !FREE_DEBT_DIRECTION_CLAIM.test(segment));
+    if (kept.length > 0) lines.push(`${prefix}${kept.join(" ")}`.trim());
+  }
+  return lines.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+}
 
 export function printedReceiptText(
   text: string,

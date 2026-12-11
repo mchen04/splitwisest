@@ -1,6 +1,8 @@
 export const TARGET_RECEIPT_BYTES = 1_400_000;
 
-const ACCEPTED_MIME = new Set(["image/jpeg", "image/png", "image/webp", "image/gif"]);
+const SERVER_MIME = new Set(["image/jpeg", "image/png", "image/webp", "image/gif"]);
+const ACCEPTED_MIME = new Set([...SERVER_MIME, "image/heic", "image/heif", "image/heic-sequence", "image/heif-sequence"]);
+const IMAGE_EXT = /\.(?:jpe?g|png|webp|gif|heic|heif)$/i;
 const MAX_LONG_EDGES = [2_200, 1_800, 1_440, 1_120];
 const QUALITY_STEPS = [0.9, 0.82, 0.74, 0.66];
 
@@ -73,8 +75,9 @@ export async function prepareReceiptImage(
   file: File,
   deps: ReceiptImageDeps = browserDeps()
 ): Promise<File> {
-  if (!ACCEPTED_MIME.has(file.type)) {
-    throw new Error("Receipt images must be JPEG, PNG, WebP, or GIF.");
+  const mimeAllowed = ACCEPTED_MIME.has(file.type) || (!file.type && IMAGE_EXT.test(file.name));
+  if (!mimeAllowed) {
+    throw new Error("Receipt images must be JPEG, PNG, WebP, GIF, or HEIC.");
   }
   if (file.size <= 0) {
     throw new Error("That receipt image is empty.");
@@ -89,7 +92,7 @@ export async function prepareReceiptImage(
     if (!decoded.width || !decoded.height) {
       throw new Error("That file could not be read as an image.");
     }
-    if (file.size <= TARGET_RECEIPT_BYTES) return file;
+    if (SERVER_MIME.has(file.type) && file.size <= TARGET_RECEIPT_BYTES) return file;
     let smallest: Blob | null = null;
     for (const edge of MAX_LONG_EDGES) {
       const size = scaledSize(decoded.width, decoded.height, edge);

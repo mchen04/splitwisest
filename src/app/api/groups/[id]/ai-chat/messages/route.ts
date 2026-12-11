@@ -31,17 +31,13 @@ import {
   storedRequestMatches,
   type ClaimResult,
 } from "@/lib/ai-expense-chat";
-import { mergeSearchCoverage, runToolLoop, type ToolAudit } from "@/lib/ai-tool-loop";
+import { runToolLoop, type ToolAudit } from "@/lib/ai-tool-loop";
 import {
-  collectOutcomeRefs,
-  collectOutcomeSourceRefs,
-  executeTool,
   hydrateSelectedSubjects,
   TOOL_DEFINITIONS,
   type SearchCoverage,
   type ToolContext,
 } from "@/lib/ai-tools";
-import { extractMoneyMentions } from "@/lib/ai-answer-check";
 import {
   answerSubjectSelection,
   composeFactAnswer,
@@ -49,6 +45,7 @@ import {
   filterSubjectsForAccess,
   printedReceiptText,
   renderStoredAnswer,
+  sanitizeAnswerNote,
   subjectAnswerFacts,
   subjectRefs,
   UNSEEN_LEDGER_NOTE,
@@ -77,12 +74,6 @@ const MAX_IMAGES = 2;
 const MAX_IMAGE_BYTES = 3_145_728;
 const MAX_REQUEST_BYTES = 4_500_000;
 const ALLOWED_MIME = ["image/jpeg", "image/png", "image/webp", "image/gif"];
-const READ_TOOL_NAMES = new Set([
-  "search_records", "summarize_records", "get_record", "get_balances", "explain_ledger", "what_if",
-]);
-const LEDGER_COUNT_CLAIM = /\b\d[\d,]*\s+(?:[A-Za-z][A-Za-z'-]*\s+){0,3}(?:expenses?|payments?|records?|items?|settlements?|charges?|bills?|people|persons?|members?|groups?|runs?)\b/i;
-const LIVE_LEDGER_UNAVAILABLE =
-  "I could not read your current ledger, so I can't confirm those figures right now. Please try again.";
 
 export const maxDuration = 60;
 
@@ -101,17 +92,6 @@ function searchCoverageNote(coverage: SearchCoverage[]): string {
       return `Search coverage${query}: ${entry.covered} of ${entry.total} ${label} covered; more exist.`;
     });
   return lines.length > 0 ? `\n\n${lines.join("\n")}` : "";
-}
-
-function statesFigures(answer: string): boolean {
-  const sentences = answer.split(/(?<=[.!?])\s+|\n+/);
-  return sentences.some((sentence) =>
-    !/\?\s*$/.test(sentence) && (extractMoneyMentions(sentence).length > 0 || LEDGER_COUNT_CLAIM.test(sentence))
-  );
-}
-
-function usedLedgerRead(tools: ToolAudit[] | undefined): boolean {
-  return (tools ?? []).some((tool) => tool.ok && READ_TOOL_NAMES.has(tool.name));
 }
 
 function errorReplyBody(error: unknown): string {
@@ -489,80 +469,8 @@ export const POST = handler(async (req: NextRequest, { params }: Ctx) => {
     for (const ref of refs.values()) addSourceRef({ ref: ref.ref, groupId: ref.groupId });
     for (const entry of subjectRefs(subjects)) addSourceRef({ ref: entry.ref, groupId: entry.groupId });
     const answer = loop.content;
-    let coverage = loop.searchCoverage ?? [];
+    const coverage = loop.searchCoverage ?? [];
     const proposedDraftId = loop.proposedDraftId ?? null;
-    if (proposedDraftId === null && !usedLedgerRead(loop.toolCalls) && statesFigures(answer)) {
-      const readStarted = Date.now();
-      let read: Awaited<ReturnType<typeof executeTool>> | null = null;
-      try {
-        await toolContext.recheckAccess();
-        read = await executeTool(toolContext, "get_balances", "{}");
-      } catch (error) {
-        if (!(error instanceof DomainError)) throw error;
-      }
-      const readMs = Date.now() - readStarted;
-      const readAudit: ToolAudit = {
-        round: (loop.rounds ?? 0) + 1,
-        name: "get_balances",
-        args: {},
-        ok: read?.ok === true,
-        rowCount: read?.rowCount ?? 0,
-        refs: read?.ok ? collectOutcomeRefs(read).map((ref) => ref.ref) : [],
-        ms: readMs,
-        error: read?.ok ? null : read?.error ?? "The lookup failed.",
-      };
-      if (!read || !read.ok) {
-        return complete({
-          body: LIVE_LEDGER_UNAVAILABLE,
-          status: "error",
-          tools: [...loop.toolCalls, readAudit],
-          routerMeta: loop.meta,
-          sourceRefs: [],
-          evidenceRefs: [],
-          promptChars,
-          historyMessagesSent: history.length,
-        });
-      }
-      for (const ref of collectOutcomeRefs(read)) {
-        if (!refs.has(ref.ref)) refs.set(ref.ref, ref);
-      }
-      for (const source of collectOutcomeSourceRefs(read)) {
-        turnSourceRefs.set(sourceRefKey(source), source);
-      }
-      subjects.push(...(read.subjects ?? []));
-      coverage = mergeSearchCoverage(coverage, read.coverage ? [read.coverage] : []);
-      loop = {
-        ...loop,
-        toolCalls: [...loop.toolCalls, readAudit],
-      };
-    }
-    const hasFinancialSubject = subjects.some((subject) =>
-      subject.kind !== "record" || (subject.recordKind === "expense" || subject.recordKind === "payment" || subject.recordKind === "adjustment")
-    );
-    if (!(toolContext.composedAnswer ?? loop.composedAnswer) && hasFinancialSubject) {
-      try {
-        await toolContext.recheckAccess();
-        const retry = await runToolLoop({
-          messages: [
-            ...routerMessages,
-            { role: "assistant", content: answer },
-            { role: "user", content: "Call compose_answer with the ledger facts you already read, including any detail facts you need, before answering." },
-          ],
-          tools: TOOL_DEFINITIONS,
-          context: toolContext,
-          sourceRefs: turnSourceRefs,
-        });
-        for (const [key, ref] of retry.refs) if (!refs.has(key)) refs.set(key, ref);
-        for (const ref of collectOutcomeSourceRefs({ ok: true, result: {}, refs: [...retry.refs.values()], rowCount: 0, error: null })) {
-          turnSourceRefs.set(sourceRefKey(ref), ref);
-        }
-        subjects.push(...(retry.subjects ?? []));
-        coverage = mergeSearchCoverage(coverage, retry.searchCoverage ?? []);
-        loop = { ...retry, toolCalls: [...loop.toolCalls, ...retry.toolCalls] };
-      } catch {
-        void 0;
-      }
-    }
     const status = "complete" as const;
     const structured = toolContext.composedAnswer ?? loop.composedAnswer;
     const structuredIds = new Set(structured?.subjectIds ?? []);
@@ -595,18 +503,24 @@ export const POST = handler(async (req: NextRequest, { params }: Ctx) => {
     const visibleIds = new Set(storedSubjects.map((subject) => subject.id));
     const structuredFacts = structured?.facts.filter((fact) => visibleIds.has(fact.subjectId)) ?? [];
     const droppedFacts = (structured?.facts.length ?? 0) - structuredFacts.length;
-    const hasFinancial = storedSubjects.some((subject) =>
-      subject.kind !== "record" || (subject.recordKind === "expense" || subject.recordKind === "payment" || subject.recordKind === "adjustment")
+    const hasBalance = storedSubjects.some((subject) => subject.kind === "balance");
+    const lastConfirmedIndex = history.reduce(
+      (last, message, index) => (message.event?.type === "expense_confirmed" ? index : last),
+      -1
     );
+    const hasRecentReceipt = receipts.length > 0 || history
+      .slice(lastConfirmedIndex + 1)
+      .some((message) => message.hasReceipt === true);
     const receiptTurn = receipts.length > 0;
-    const mixedReceipt = receiptTurn && (storedSubjects.length > 0 || Boolean(structured));
-    const pureReceipt = receiptTurn && storedSubjects.length === 0 && hiddenCount === 0 && !structured;
+    const receiptContext = hasRecentReceipt;
+    const mixedReceipt = receiptContext && (storedSubjects.length > 0 || Boolean(structured));
+    const pureReceipt = receiptContext && storedSubjects.length === 0 && hiddenCount === 0 && !structured;
     const totalHidden = structured ? structured.hiddenCount + droppedFacts : hiddenCount;
     const answerRecord: ComposedAnswerRecord | null = structured
       ? {
-        note: receiptTurn
+        note: receiptContext
           ? printedReceiptText(structured.note).text || printedReceiptText(answer, true).text
-          : structuredFacts.length > 0 && hasFinancial ? "" : structured.note,
+          : sanitizeAnswerNote(structured.note, hasBalance),
         facts: structuredFacts,
         hiddenCount: structured.hiddenCount + droppedFacts,
       }

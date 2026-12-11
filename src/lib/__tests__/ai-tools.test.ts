@@ -2142,3 +2142,38 @@ describe("summarize payment direction", () => {
     });
   });
 });
+
+describe("propose_expense_draft nickname and multi-turn receipt support", () => {
+  it("matches unambiguous nickname and earlier conversation receipt", async () => {
+    mocks.sql
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([{ has_message_receipt: true, has_draft_receipt: false }]);
+    const outcome = await executeTool(
+      context({
+        viewerId: 833,
+        memberIds: new Set([6, 824, 833]),
+        memberNames: new Map([[6, "mitchmike"], [824, "airplane"], [833, "jeremy"]]),
+        memberUsernames: new Map([[6, "mitchmike"], [824, "plane"], [833, "jorm"]]),
+        userText: "Receipt attached\nairplane got chicken wings, me and mike shared everything else\nmike paid",
+        currentMessage: "mike paid",
+      }),
+      "propose_expense_draft",
+      JSON.stringify({
+        title: "Dragon City",
+        amountCents: 14954,
+        currency: "USD",
+        date: "2026-12-10",
+        payerId: 6,
+        splitMethod: "exact",
+        participants: [
+          { userId: 6, value: 8954 },
+          { userId: 833, value: 4000 },
+          { userId: 824, value: 2000 },
+        ],
+        sources: { title: "receipt", payer: "user", participants: "user" },
+      })
+    );
+    expect(outcome.ok).toBe(true);
+    expect(mocks.saveActiveDraft).toHaveBeenCalledTimes(1);
+  });
+});

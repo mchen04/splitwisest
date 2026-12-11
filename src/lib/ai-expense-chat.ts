@@ -1202,10 +1202,12 @@ export async function loadRouterWindow(
   ledgerExplanation?: string;
   event?: AiAppEvent;
   proposal?: NonNullable<ReturnType<typeof proposalHistoryNote>>;
+  hasReceipt?: boolean;
 }[]> {
   const after = afterMessageId ?? 0;
   const rows = await sql`
     SELECT m.role, m.body, m.status, m.source_refs, m.ledger_check, m.app_event, COALESCE(m.evidence_links, '[]'::jsonb) AS evidence_links,
+      EXISTS (SELECT 1 FROM ai_chat_attachments a WHERE a.message_id = m.id) AS has_receipt,
       m.proposal_draft_id, (d.state) AS proposal_state, (d.draft_json) AS proposal_draft_json,
       (d.proposal) AS proposal_json, (d.confirmed_expense_id) AS proposal_expense_id,
       (d.receipt_message_id) AS proposal_receipt_message_id,
@@ -1250,6 +1252,7 @@ export async function loadRouterWindow(
     ledgerExplanation?: string;
     event?: AiAppEvent;
     proposal?: NonNullable<ReturnType<typeof proposalHistoryNote>>;
+    hasReceipt?: boolean;
   }[] = [];
   for (let index = 0; index < orderedRows.length; index++) {
     const row = orderedRows[index];
@@ -1280,13 +1283,8 @@ export async function loadRouterWindow(
           .split("\n")
           .filter((text) => text.trim().length > 0)
         : undefined;
-    const hasFinancial = visibleSubjects.some((subject) =>
-      subject.kind !== "record" || (subject.recordKind === "expense" || subject.recordKind === "payment" || subject.recordKind === "adjustment")
-    );
-    const noteText = ledgerFacts?.length && hasFinancial
-      ? ""
-      : check?.answer
-      ? check.answer.facts.length > 0 ? "" : check.answer.note
+    const noteText = check?.answer
+      ? check.answer.note
       : check?.explanation !== undefined ? withoutFactMarkers(check.explanation) : "";
     const ledgerExplanation = check?.answer || check?.explanation !== undefined
       ? [
@@ -1299,6 +1297,7 @@ export async function loadRouterWindow(
       role,
       body: row.body as string,
       sourceRefs,
+      ...(row.has_receipt === true ? { hasReceipt: true } : {}),
       ...(check?.unsupported?.length
         ? { unverifiedFigures: check.unsupported }
         : {}),

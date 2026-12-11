@@ -1812,7 +1812,7 @@ describe("typed fact history and reload", () => {
     });
     const window = await loadRouterWindow(4, null, 20, 10, 1, 7);
     expect(window[0].ledgerFacts).toEqual(["Harbor Lights Diner, $46.37, paid by Mia · Dec 4, Eaters; your share $46.37"]);
-    expect(window[0].ledgerExplanation).toBe("Coverage note.");
+    expect(window[0].ledgerExplanation).toBe("Here are the records.\nCoverage note.");
   });
 });
 
@@ -1940,7 +1940,7 @@ describe("structured answer reload", () => {
       "Lunch on Dec 3: $35.00",
       "What-if: you would owe Bob $12.00 in Eaters · not in your ledger.",
     ]);
-    expect(window[0].ledgerExplanation).toBe("Coverage note.");
+    expect(window[0].ledgerExplanation).toBe("Here is the picture.\nCoverage note.");
   });
 });
 
