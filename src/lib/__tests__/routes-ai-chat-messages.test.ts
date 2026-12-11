@@ -418,7 +418,7 @@ describe("AI chat message turn", () => {
     expect(loopArgs.messages.some((message) => message.role === "assistant" && String(message.content).includes("Not ledger data: You owe Ben 700 cents in Eaters."))).toBe(true);
     const current = loopArgs.messages.at(-1)!;
     expect(JSON.stringify(current.content)).toContain("what about Cat?");
-    expect(mocks.loadRouterWindow).toHaveBeenCalledWith(4, null, 10, 16, 1, 7);
+    expect(mocks.loadRouterWindow).toHaveBeenCalledWith(4, null, 10, 20, 1, 7);
     const assistant = mocks.finalizeAssistantReply.mock.calls.at(-1)![0];
     expect(assistant.sourceRefs).toEqual(expect.arrayContaining([
       { ref: "group:7", groupId: 7 },

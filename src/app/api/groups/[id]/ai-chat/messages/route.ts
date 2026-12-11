@@ -262,7 +262,11 @@ export const POST = handler(async (req: NextRequest, { params }: Ctx) => {
     });
   }
 
+  const wantsStream = (req.headers.get("accept") ?? "").includes("text/event-stream");
+
+  async function executeTurn(onStage?: (label: string) => void): Promise<NextResponse> {
   try {
+    onStage?.(receipts.length > 0 ? "Reading receipt…" : "Thinking…");
     if (claimedThisAttempt) {
       const missing = missingAttachments(storedRequest?.attachments ?? [], receipts);
       for (const receipt of missing) {
@@ -433,6 +437,7 @@ export const POST = handler(async (req: NextRequest, { params }: Ctx) => {
         tools: TOOL_DEFINITIONS,
         context: toolContext,
         sourceRefs: turnSourceRefs,
+        ...(onStage ? { onStage } : {}),
       });
     } catch (error) {
       if (error instanceof RouterError) {
@@ -662,4 +667,45 @@ export const POST = handler(async (req: NextRequest, { params }: Ctx) => {
     }
     throw error;
   }
+  }
+
+  if (!wantsStream) {
+    return await executeTurn();
+  }
+
+  const encoder = new TextEncoder();
+  const stream = new ReadableStream<Uint8Array>({
+    async start(controller) {
+      const send = (event: string, data: unknown) => {
+        try {
+          controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
+        } catch {
+          void 0;
+        }
+      };
+      try {
+        const response = await executeTurn((label) => send("stage", { label }));
+        const payload = await response.json();
+        send("done", { status: response.status, payload });
+      } catch (error) {
+        const status = error instanceof ApiError || error instanceof DomainError ? error.status : 500;
+        const message = error instanceof Error ? error.message : "Request failed";
+        send("error", { status, error: message });
+      } finally {
+        try {
+          controller.close();
+        } catch {
+          void 0;
+        }
+      }
+    },
+  });
+
+  return new Response(stream, {
+    headers: {
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "Cache-Control": "no-cache, no-transform",
+      Connection: "keep-alive",
+    },
+  });
 });

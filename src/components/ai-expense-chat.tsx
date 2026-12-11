@@ -1549,6 +1549,7 @@ export function AiExpenseChatPane({
   const [preparingFiles, setPreparingFiles] = useState(0);
   const [sending, setSending] = useState(false);
   const [inFlightAttempt, setInFlightAttempt] = useState<SendAttempt<PickedFile> | null>(null);
+  const [thinkingStage, setThinkingStage] = useState<string | null>(null);
   const [reconciling, setReconciling] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [sendNotice, setSendNotice] = useState<SendNotice | null>(null);
@@ -1783,7 +1784,8 @@ export function AiExpenseChatPane({
       groupId,
       attempt,
       todayStr(),
-      Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC"
+      Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
+      (label) => setThinkingStage(label)
     );
   }
 
@@ -1922,6 +1924,7 @@ export function AiExpenseChatPane({
       return;
     }
     setInFlightAttempt(attempt);
+    setThinkingStage(attempt.files.length > 0 ? "Reading receipt…" : "Thinking…");
     if (textRef.current.trim() === attempt.body) {
       textRef.current = "";
       setText("");
@@ -1959,6 +1962,7 @@ export function AiExpenseChatPane({
       await handlePostFailure(err, attempt);
     } finally {
       setInFlightAttempt(null);
+      setThinkingStage(null);
       setSending(false);
     }
   }
@@ -2423,7 +2427,7 @@ export function AiExpenseChatPane({
             <div className="flex justify-start" role="status" aria-live="polite" data-testid="ai-thinking-indicator">
               <div className="inline-flex items-center gap-2 rounded-2xl rounded-bl-md bg-subtle px-3.5 py-2 text-body text-ink-soft">
                 <Sparkles className="h-4 w-4 shrink-0 animate-pulse text-accent" aria-hidden />
-                <span>{inFlightAttempt?.files.length ? "Reading receipt…" : "Thinking…"}</span>
+                <span>{thinkingStage ?? (inFlightAttempt?.files.length ? "Reading receipt…" : "Thinking…")}</span>
               </div>
             </div>
           )}

@@ -75,7 +75,7 @@ afterEach(() => {
 
 describe("compaction configuration", () => {
   it("uses safe defaults", () => {
-    expect(compactionConfig({})).toEqual({ triggerChars: 4000, minMessages: 8, recentWindow: 4 });
+    expect(compactionConfig({})).toEqual({ triggerChars: 16000, minMessages: 20, recentWindow: 10 });
   });
 
   it("reads bounded positive overrides", () => {
@@ -88,7 +88,7 @@ describe("compaction configuration", () => {
       AI_CHAT_COMPACT_TRIGGER_CHARS: "-1",
       AI_CHAT_COMPACT_MIN_MESSAGES: "nope",
       AI_CHAT_RECENT_WINDOW_MESSAGES: "0",
-    })).toEqual({ triggerChars: 4000, minMessages: 8, recentWindow: 4 });
+    })).toEqual({ triggerChars: 16000, minMessages: 20, recentWindow: 10 });
   });
 });
 
@@ -530,5 +530,41 @@ describe("summary counterparty resolution", () => {
       viewerId: 1,
     });
     expect(summary.lastCounterpartyUserId).toBeNull();
+  });
+
+  it("never compacts past an unconfirmed receipt message", async () => {
+    const oldEnv = { ...process.env };
+    process.env.AI_CHAT_COMPACT_MIN_MESSAGES = "2";
+    process.env.AI_CHAT_COMPACT_RECENT_WINDOW_MESSAGES = "2";
+    process.env.AI_CHAT_COMPACT_TRIGGER_CHARS = "100";
+    try {
+      const msgs = [
+        { id: 1, role: "user", body: "old question 1", chars: 20, has_receipt: false, is_confirmed: false },
+        { id: 2, role: "assistant", body: "old answer 1", chars: 20, has_receipt: false, is_confirmed: false },
+        { id: 3, role: "user", body: "Receipt attached", chars: 20, has_receipt: true, is_confirmed: false },
+        { id: 4, role: "assistant", body: "Dragon City $149.54", chars: 20, has_receipt: false, is_confirmed: false },
+        { id: 5, role: "user", body: "split 1", chars: 20, has_receipt: false, is_confirmed: false },
+        { id: 6, role: "assistant", body: "who paid?", chars: 20, has_receipt: false, is_confirmed: false },
+      ];
+      db.transaction
+        .mockResolvedValueOnce([[], [], msgs])
+        .mockResolvedValueOnce([[], [{
+          id: 9, version: 1, through_message_id: 2,
+          summary_json: { schemaVersion: 1, activeTopic: "general", lastCounterpartyUserId: null, openIntent: "old question [n]", userNotes: ["old question [n]"] },
+          source_refs: [], summary_chars: 110, source_message_count: 2, source_chars: 40, created_at: "2026-12-10T00:00:00Z",
+        }]]);
+      const result = await maybeCompactConversation({
+        conversationId: 7,
+        currentUserMessageId: 10,
+        viewerId: 1,
+        groupId: 6,
+        groupName: "Eaters",
+        members,
+      });
+      expect(result.compactedThisTurn).toBe(true);
+      expect(result.latest?.throughMessageId).toBe(2);
+    } finally {
+      process.env = oldEnv;
+    }
   });
 });
