@@ -420,7 +420,7 @@ function hasRecentInput() {
   return lastInputAt !== null && Date.now() - lastInputAt < SYNC_IDLE_MS;
 }
 
-function requestSync(afterCurrent = false) {
+export function requestSync(afterCurrent = false) {
   if (!syncLoopRunning || syncLoggedOut || syncInFlight && !afterCurrent) return;
   syncRequested = true;
   clearSyncTimer();

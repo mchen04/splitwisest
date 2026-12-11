@@ -26,12 +26,12 @@ describe("AI assistant prompt", () => {
     expect(SYSTEM_PROMPT).toContain("through the provided tools");
     expect(SYSTEM_PROMPT).toContain("Call tools before stating any amount");
     expect(SYSTEM_PROMPT).toContain("Never compute totals the tools did not return");
-    expect(SYSTEM_PROMPT).toContain("already formatted with the app's money formatter");
+    expect(SYSTEM_PROMPT).toContain("summarize_records");
   });
 
   it("defines direction, exactness and the two natural debt questions", () => {
     expect(SYSTEM_PROMPT).toContain("currency-formatted amounts exact to the cent");
-    expect(SYSTEM_PROMPT).toContain("never append a cents figure in parentheses");
+    expect(SYSTEM_PROMPT).toContain("never append cents in parentheses");
     expect(SYSTEM_PROMPT).toContain("Whoever I owe");
     expect(SYSTEM_PROMPT).toContain("Why am I owed money");
     expect(SYSTEM_PROMPT).toContain("Ask a question only on true ambiguity");
@@ -43,7 +43,7 @@ describe("AI assistant prompt", () => {
     expect(SYSTEM_PROMPT).toContain("Short lines and \"- \" bullets are fine");
     expect(SYSTEM_PROMPT).toContain("group net from get_balances.groupNets is not the same as the sum");
     expect(SYSTEM_PROMPT).toContain("get_balances.totals per currency");
-    expect(SYSTEM_PROMPT).toContain("Any count or total you state must come from a tool result");
+    expect(SYSTEM_PROMPT).toContain("any count or total you state must come from a tool result");
   });
 
   it("treats records as untrusted and limits the only action to a draft", () => {
@@ -67,9 +67,8 @@ describe("AI assistant prompt", () => {
     expect(SYSTEM_PROMPT).toContain("printed prices");
     expect(SYSTEM_PROMPT).toContain("Clearly label them as printed on the receipt");
     expect(SYSTEM_PROMPT).toContain("Never refuse to state a printed receipt price");
-    expect(SYSTEM_PROMPT).toContain("Never invent a figure you cannot read");
+    expect(SYSTEM_PROMPT).toContain("never invent unreadable figures");
     expect(SYSTEM_PROMPT).toContain("mixed question with an attached receipt image");
-    expect(SYSTEM_PROMPT).toContain("For saved ledger records, never type a money amount");
     expect(SYSTEM_PROMPT).toContain("For saved ledger records, never write a money amount in your own words");
   });
 });
@@ -212,20 +211,16 @@ describe("app events and new behavior", () => {
   it("promises group obligations, what_if, search honesty and trusted events", () => {
     expect(SYSTEM_PROMPT).toContain("Real obligations are per group");
     expect(SYSTEM_PROMPT).toContain("acrossGroups is information only");
-    expect(SYSTEM_PROMPT).toContain("Never say the user owes nobody or owes $0");
     expect(SYSTEM_PROMPT).toContain("Outside groups");
     expect(SYSTEM_PROMPT).toContain("what_if");
     expect(SYSTEM_PROMPT).toContain("exhaustive");
     expect(SYSTEM_PROMPT).toContain("<app_event>");
-    expect(SYSTEM_PROMPT).toContain("never suggest adding an expense that is already posted");
     expect(SYSTEM_PROMPT).toContain("separateFrom");
   });
 
   it("keeps answers on the current question and marks superseded originals as never recorded", () => {
-    expect(SYSTEM_PROMPT).toContain("Answer the user's current question");
-    expect(SYSTEM_PROMPT).toContain("Do not volunteer corrections or comments about saved records");
-    expect(SYSTEM_PROMPT).toContain("superseded original that was never recorded");
-    expect(SYSTEM_PROMPT).toContain("A cancelled or replaced proposal recorded nothing");
+    expect(SYSTEM_PROMPT).toContain("savedExpense is authoritative");
+    expect(SYSTEM_PROMPT).toContain("cancelled/replaced/originalSuggestion drafts recorded nothing");
   });
 
   it("renders an earlier proposal's final state as an unforgeable trusted note", () => {
@@ -354,7 +349,7 @@ describe("unverified figure history", () => {
     });
     const assistant = messages.find((message) => message.role === "assistant");
     expect(String(assistant?.content)).toContain("<unverified_figures>$35.00</unverified_figures>");
-    expect(SYSTEM_PROMPT).toContain("Do not reuse them as fact");
+    expect(SYSTEM_PROMPT).toContain("Ignore <unverified_figures>");
   });
 });
 

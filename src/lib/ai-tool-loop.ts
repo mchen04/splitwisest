@@ -109,6 +109,15 @@ async function withDeadline<T>(promise: Promise<T>, timeoutMs: number, onTimeout
   }
 }
 
+function stageLabelForTool(name: string): string {
+  if (name === "get_balances" || name === "explain_ledger") return "Checking balances…";
+  if (name === "search_records" || name === "get_record" || name === "summarize_records") return "Searching records…";
+  if (name === "what_if") return "Running what-if…";
+  if (name === "propose_expense_draft") return "Preparing expense preview…";
+  if (name === "compose_answer") return "Writing reply…";
+  return "Working…";
+}
+
 export async function runToolLoop(args: {
   messages: RouterMessage[];
   tools: RouterToolDefinition[];
@@ -118,6 +127,7 @@ export async function runToolLoop(args: {
   now?: () => number;
   sourceRefs?: Map<string, SourceRef>;
   toolChoice?: RouterToolChoice;
+  onStage?: (label: string) => void;
 }): Promise<ToolLoopResult> {
   const router = args.router ?? callRouter;
   const now = args.now ?? (() => Date.now());
@@ -264,6 +274,7 @@ export async function runToolLoop(args: {
         continue;
       }
       await args.context.recheckAccess();
+      args.onStage?.(stageLabelForTool(call.function.name));
       const callStarted = now();
       const remaining = deadlineMs - (now() - startedAt);
       if (remaining <= 0) {

@@ -55,9 +55,9 @@ export function compactionConfig(env: Record<string, string | undefined> = proce
     return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : fallback;
   };
   return {
-    triggerChars: read(env.AI_CHAT_COMPACT_TRIGGER_CHARS, 4000),
-    minMessages: read(env.AI_CHAT_COMPACT_MIN_MESSAGES, 8),
-    recentWindow: read(env.AI_CHAT_RECENT_WINDOW_MESSAGES, 4),
+    triggerChars: read(env.AI_CHAT_COMPACT_TRIGGER_CHARS, 16_000),
+    minMessages: read(env.AI_CHAT_COMPACT_MIN_MESSAGES, 20),
+    recentWindow: read(env.AI_CHAT_RECENT_WINDOW_MESSAGES, 10),
   };
 }
 
@@ -218,7 +218,10 @@ export async function maybeCompactConversation(args: {
     ORDER BY version DESC
     LIMIT 1`,
     tx`
-    SELECT id, role, body, source_refs, COALESCE(evidence_links, '[]'::jsonb) AS evidence_links, length(body) AS chars
+    SELECT id, role, body, source_refs, COALESCE(evidence_links, '[]'::jsonb) AS evidence_links,
+      length(body) AS chars,
+      EXISTS (SELECT 1 FROM ai_chat_attachments a WHERE a.message_id = ai_chat_messages.id) AS has_receipt,
+      (app_event->>'type' = 'expense_confirmed') AS is_confirmed
     FROM ai_chat_messages
     WHERE conversation_id = ${args.conversationId}
       AND status = 'complete'
@@ -242,11 +245,26 @@ export async function maybeCompactConversation(args: {
     source_refs?: unknown;
     evidence_links?: unknown;
     chars: number | string;
+    has_receipt?: boolean;
+    is_confirmed?: boolean;
   }[];
   if (uncompacted.length <= config.recentWindow) {
     return { latest: visibleLatest, compactedThisTurn: false, overheadMs: Date.now() - startedAt };
   }
-  const older = uncompacted.slice(0, uncompacted.length - config.recentWindow);
+  const lastConfirmedIndex = uncompacted.reduce(
+    (last, message, index) => (message.is_confirmed === true ? index : last),
+    -1
+  );
+  const activeReceiptIndex = uncompacted.findIndex(
+    (message, index) => index > lastConfirmedIndex && message.has_receipt === true
+  );
+  const maxCompactEnd = activeReceiptIndex >= 0
+    ? Math.min(uncompacted.length - config.recentWindow, activeReceiptIndex)
+    : uncompacted.length - config.recentWindow;
+  if (maxCompactEnd <= 0) {
+    return { latest: visibleLatest, compactedThisTurn: false, overheadMs: Date.now() - startedAt };
+  }
+  const older = uncompacted.slice(0, maxCompactEnd);
   const olderChars = older.reduce((sum, message) => sum + Number(message.chars), 0);
   if (!(olderChars >= config.triggerChars || older.length >= config.minMessages)) {
     return { latest: visibleLatest, compactedThisTurn: false, overheadMs: Date.now() - startedAt };
