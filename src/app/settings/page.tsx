@@ -2,12 +2,13 @@
 
 import { type ReactNode, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
-import { Copy, Check, KeyRound, LogOut, ShieldCheck, UserCog, Palette, Moon, Sun } from "lucide-react";
+import { Copy, Check, KeyRound, LogOut, ShieldCheck, UserCog, Palette, Moon, Sun, LifeBuoy } from "lucide-react";
 import { api, useApiData, useFormState } from "@/lib/client";
 import { useTheme } from "@/lib/theme";
 import { AppShell } from "@/components/shell";
 import { Avatar, Card, CardHeader, Button, Field, Input, ErrorNote, Segmented, confirmAction, failureReason } from "@/components/ui";
 import { NotificationSettingsCard } from "@/components/notification-settings";
+import { HelpLink } from "@/components/help-link";
 
 interface Me {
   id: number;
@@ -49,6 +50,7 @@ export default function SettingsPage() {
             <NotificationSettingsCard />
             <PasswordCard />
             <RecoveryCard />
+            <HelpCard />
           </div>
         </div>
       </div>
@@ -82,6 +84,20 @@ function AppearanceCard() {
             { value: "dark", label: <span className="flex items-center gap-1.5"><Moon className="h-4 w-4" /> Dark</span> },
           ]}
         />
+      </div>
+    </Card>
+  );
+}
+
+function HelpCard() {
+  return (
+    <Card>
+      <CardHeader title={<SettingsTitle icon={<LifeBuoy className="h-4 w-4" />}>Help</SettingsTitle>} />
+      <div className="space-y-3 px-4 py-4">
+        <p className="text-body text-ink-soft">Ask a question or report a problem. The form opens in a new tab.</p>
+        <HelpLink className="inline-flex min-h-[var(--control-h)] items-center justify-center rounded-xl border border-line bg-card px-4 py-1.5 text-body font-semibold text-ink shadow-card transition-colors hover:border-line-strong hover:bg-subtle focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent">
+          Get help
+        </HelpLink>
       </div>
     </Card>
   );

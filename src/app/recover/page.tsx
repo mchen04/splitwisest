@@ -6,6 +6,7 @@ import { useRouter } from "next/navigation";
 import { api, ApiClientError } from "@/lib/client";
 import { Button, Field, Input, ErrorNote } from "@/components/ui";
 import { AuthFrame } from "@/components/auth-frame";
+import { HelpLink } from "@/components/help-link";
 
 export default function RecoverPage() {
   const router = useRouter();
@@ -47,6 +48,9 @@ export default function RecoverPage() {
       </form>
       <p className="mt-6 border-t border-line pt-5 text-center text-body">
         <Link href="/login" className="font-semibold text-accent hover:text-accent-dark">Back to log in</Link>
+      </p>
+      <p className="mt-4 text-center text-body text-ink-soft">
+        No recovery code? <HelpLink className="font-semibold text-accent hover:text-accent-dark">Get help</HelpLink>
       </p>
     </AuthFrame>
   );
