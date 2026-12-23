@@ -6,6 +6,7 @@ Splitsies tracks shared expenses, group balances, and payments made outside the 
 It never moves money or connects to banks.
 Groups support multiple currencies, five expense split methods, custom nonmonetary units, recurring expenses, chat, and receipt attachments.
 The app also provides friend balances, an activity feed, CSV export, an inbox, and optional Web Push.
+Get help, in Settings and on the sign-in and recovery screens, opens the [feedback board](https://mchen-feedback.vercel.app)'s new-post form with the private option ticked.
 
 The stack uses Next.js App Router, React, TypeScript, Tailwind CSS, Neon PostgreSQL, and Vitest.
 

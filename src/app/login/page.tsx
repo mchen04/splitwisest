@@ -6,6 +6,7 @@ import { useRouter } from "next/navigation";
 import { api, ApiClientError } from "@/lib/client";
 import { Button, Field, Input, ErrorNote } from "@/components/ui";
 import { AuthFrame } from "@/components/auth-frame";
+import { HelpLink } from "@/components/help-link";
 
 export default function LoginPage() {
   const router = useRouter();
@@ -69,6 +70,9 @@ export default function LoginPage() {
           Create account
         </Link>
       </div>
+      <p className="mt-4 text-center text-body text-ink-soft">
+        Trouble signing in? <HelpLink className="font-semibold text-accent hover:text-accent-dark">Get help</HelpLink>
+      </p>
     </AuthFrame>
   );
 }
