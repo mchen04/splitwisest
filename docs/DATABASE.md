@@ -108,6 +108,16 @@ The guard snapshots `group_member_balance_cache` and `schema_migrations`; the ca
 The base migration creates the same table, functions, and triggers for new databases.
 To roll back, apply `20261205_group_balance_single_scan.sql` again; balance reads return to the canonical scan while the cache table and triggers remain.
 
+`20261225_group_balance_cache_lock.sql` serializes `refresh_group_balance_cache` with a dedicated two-argument transaction advisory lock (`174832, target_group_id`), drops the cache table's foreign keys on `users` and `groups` (replacing cascade cleanup with `group_balance_cache_groups_delete` and `group_balance_cache_members_delete` so cache refreshes never take `FOR KEY SHARE` locks on `users` or `groups`), replaces the delete-and-reinsert refresh with a diff upsert, orders multi-group trigger loops by `group_id`, skips custom-unit rows and non-balance column updates, and deduplicates multiple cache refreshes within a single modifying CTE statement.
+Apply it to an existing database that already has `20261208_group_balance_cache.sql`:
+
+```sh
+pnpm migrate:apply scripts/migrations/20261225_group_balance_cache_lock.sql
+```
+
+The guard snapshots `group_member_balance_cache` and `schema_migrations`, verifying no existing cache rows change while dropping the cache foreign keys, replacing functions, and adding the `BEFORE` dirty-marker triggers and `group_balance_cache_groups_delete`.
+To roll back completely, drop the eight `group_balance_cache_*_dirty` `BEFORE` triggers (and `group_balance_cache_mark_dirty()`), drop `group_balance_cache_groups_delete` (trigger and function), re-add the `group_id` and `user_id` `ON DELETE CASCADE` foreign keys on `group_member_balance_cache`, and reapply `20261208_group_balance_cache.sql` to restore the previous refresh and trigger functions.
+
 The Splitsies rename changes the name in system-written activity and notification text.
 Apply it to an existing database after the rename deploys:
 
