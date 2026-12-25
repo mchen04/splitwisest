@@ -1,3 +1,15 @@
+-- Drop cache FKs so refresh_group_balance_cache never acquires FOR KEY SHARE
+-- locks on users or groups while holding advisory lock (174832, group_id).
+-- Otherwise PostgreSQL's RI_FKey_check_upd / RI_FKey_check_ins deadlocks
+-- against concurrent PATCH /api/me username+display_name updates (FOR UPDATE
+-- on users -> advisory lock) or DELETE FROM groups. Cleanup is enforced under
+-- the advisory lock by group_balance_cache_members_delete and
+-- group_balance_cache_groups_delete.
+ALTER TABLE group_member_balance_cache
+  DROP CONSTRAINT IF EXISTS group_member_balance_cache_group_id_fkey;
+ALTER TABLE group_member_balance_cache
+  DROP CONSTRAINT IF EXISTS group_member_balance_cache_user_id_fkey;
+
 CREATE OR REPLACE FUNCTION group_balance_cache_mark_dirty()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -42,8 +54,8 @@ BEGIN
   IF NOT EXISTS (SELECT 1 FROM groups WHERE id = target_group_id) THEN
     DELETE FROM group_member_balance_cache WHERE group_id = target_group_id;
   ELSE
-    -- Diff-update existing rows instead of DELETE+INSERT so concurrent
-    -- username+display_name updates do not deadlock on users FK FOR KEY SHARE locks.
+    -- Diff-update existing rows instead of DELETE+INSERT to avoid dead tuples
+    -- and PK index churn for members whose net_cents did not change.
     WITH computed AS MATERIALIZED (
       SELECT b.user_id, b.net_cents
       FROM group_balance_rows_compute(target_group_id) b
@@ -540,6 +552,31 @@ BEGIN
   RETURN NULL;
 END;
 $$;
+
+CREATE OR REPLACE FUNCTION group_balance_cache_groups_delete()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+DECLARE
+  affected_group_id bigint;
+BEGIN
+  FOR affected_group_id IN
+    SELECT DISTINCT id
+    FROM old_rows
+    ORDER BY id
+  LOOP
+    PERFORM refresh_group_balance_cache(affected_group_id);
+  END LOOP;
+  RETURN NULL;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS group_balance_cache_groups_delete ON groups;
+CREATE TRIGGER group_balance_cache_groups_delete
+AFTER DELETE ON groups
+REFERENCING OLD TABLE AS old_rows
+FOR EACH STATEMENT
+EXECUTE FUNCTION group_balance_cache_groups_delete();
 
 DROP TRIGGER IF EXISTS group_balance_cache_expenses_dirty ON expenses;
 CREATE TRIGGER group_balance_cache_expenses_dirty

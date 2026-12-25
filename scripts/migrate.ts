@@ -355,11 +355,21 @@ async function main() {
 
   await sql`
     CREATE TABLE IF NOT EXISTS group_member_balance_cache (
-      group_id bigint NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
-      user_id bigint NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      group_id bigint NOT NULL,
+      user_id bigint NOT NULL,
       net_cents bigint NOT NULL DEFAULT 0,
       PRIMARY KEY (group_id, user_id)
     )
+  `;
+
+  await sql`
+    ALTER TABLE group_member_balance_cache
+    DROP CONSTRAINT IF EXISTS group_member_balance_cache_group_id_fkey
+  `;
+
+  await sql`
+    ALTER TABLE group_member_balance_cache
+    DROP CONSTRAINT IF EXISTS group_member_balance_cache_user_id_fkey
   `;
 
   await sql`
@@ -1043,6 +1053,26 @@ async function main() {
   `;
 
   await sql`
+    CREATE OR REPLACE FUNCTION group_balance_cache_groups_delete()
+    RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+    DECLARE
+      affected_group_id bigint;
+    BEGIN
+      FOR affected_group_id IN
+        SELECT DISTINCT id
+        FROM old_rows
+        ORDER BY id
+      LOOP
+        PERFORM refresh_group_balance_cache(affected_group_id);
+      END LOOP;
+      RETURN NULL;
+    END;
+    $$
+  `;
+
+  await sql`
     DROP TRIGGER IF EXISTS group_balance_cache_expenses_dirty ON expenses
   `;
 
@@ -1368,6 +1398,18 @@ async function main() {
     REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows
     FOR EACH STATEMENT
     EXECUTE FUNCTION group_balance_cache_groups_update()
+  `;
+
+  await sql`
+    DROP TRIGGER IF EXISTS group_balance_cache_groups_delete ON groups
+  `;
+
+  await sql`
+    CREATE TRIGGER group_balance_cache_groups_delete
+    AFTER DELETE ON groups
+    REFERENCING OLD TABLE AS old_rows
+    FOR EACH STATEMENT
+    EXECUTE FUNCTION group_balance_cache_groups_delete()
   `;
 
   await sql`
