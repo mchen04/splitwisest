@@ -130,7 +130,7 @@ pnpm migrate:apply scripts/migrations/20261225_group_unit_cache.sql
 
 The guard snapshots the four new unit cache tables and `schema_migrations`; the cache tables are new, so no existing rows change.
 The base migration creates the same tables, functions, and triggers for new databases.
-To roll back, first drop all 16 `group_unit_cache_*` triggers (`expenses`, `expense_shares`, `settlements`, `group_units`, `group_members`, and `groups`) so live writes stop refreshing the cache tables, then reapply `20261114_group_units.sql`, `20261115_units_member_unsettled.sql`, `20261115_units_obligation_sum.sql`, `20261115_group_unit_people.sql`, and `20261208_group_balance_cache.sql` in that order so custom-unit reads return to live scans while `group_balance_rows` keeps using `group_member_balance_cache`.
+To roll back, first drop all 16 `group_unit_cache_*` triggers (`expenses`, `expense_shares`, `settlements`, `group_units`, `group_members`, and `groups`) so live writes stop refreshing the cache tables, then reapply `20261114_group_units.sql`, `20261115_units_member_unsettled.sql`, `20261115_units_obligation_sum.sql`, `20261115_group_unit_people.sql`, `20261208_group_balance_cache.sql`, and `20261225_group_balance_cache_lock.sql` in that order so custom-unit reads return to live scans while `group_balance_rows` keeps using the locked `group_member_balance_cache`.
 
 The Splitsies rename changes the name in system-written activity and notification text.
 Apply it to an existing database after the rename deploys:
