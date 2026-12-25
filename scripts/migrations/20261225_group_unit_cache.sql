@@ -1,45 +1,45 @@
--- Derived custom-unit cache tables omit REFERENCES users(id) so advisory-locked
--- refreshes never take FOR KEY SHARE locks on users rows and cannot deadlock
--- with concurrent username/display_name updates.
+-- Derived custom-unit cache tables intentionally omit foreign keys to groups,
+-- group_units, and users. Deleting a group or unit therefore never takes row
+-- locks on cache tables before AFTER DELETE triggers acquire the unit cache
+-- advisory lock, and refreshes never take FOR KEY SHARE locks on parent rows,
+-- preventing AB/BA deadlocks with concurrent writes or deletes.
 CREATE TABLE IF NOT EXISTS group_unit_totals_cache (
-  group_id bigint NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+  group_id bigint NOT NULL,
   unit_id bigint NOT NULL,
   user_id bigint NOT NULL,
   paid_cents bigint NOT NULL DEFAULT 0,
   owed_cents bigint NOT NULL DEFAULT 0,
   settled_out_cents bigint NOT NULL DEFAULT 0,
   settled_in_cents bigint NOT NULL DEFAULT 0,
-  PRIMARY KEY (group_id, unit_id, user_id),
-  FOREIGN KEY (unit_id, group_id) REFERENCES group_units(id, group_id) ON DELETE CASCADE
+  PRIMARY KEY (group_id, unit_id, user_id)
 );
 
 CREATE TABLE IF NOT EXISTS group_unit_directed_cache (
-  group_id bigint NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+  group_id bigint NOT NULL,
   unit_id bigint NOT NULL,
   debtor_id bigint NOT NULL,
   creditor_id bigint NOT NULL,
   amount_cents bigint NOT NULL,
-  PRIMARY KEY (group_id, unit_id, debtor_id, creditor_id),
-  FOREIGN KEY (unit_id, group_id) REFERENCES group_units(id, group_id) ON DELETE CASCADE
+  PRIMARY KEY (group_id, unit_id, debtor_id, creditor_id)
 );
 
 CREATE TABLE IF NOT EXISTS group_unit_viewer_cache (
-  group_id bigint NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+  group_id bigint NOT NULL,
   user_id bigint NOT NULL,
   unit_id bigint NOT NULL,
   net_cents bigint NOT NULL DEFAULT 0,
   owes_cents bigint NOT NULL DEFAULT 0,
   owed_cents bigint NOT NULL DEFAULT 0,
-  PRIMARY KEY (group_id, user_id, unit_id),
-  FOREIGN KEY (unit_id, group_id) REFERENCES group_units(id, group_id) ON DELETE CASCADE
+  PRIMARY KEY (group_id, user_id, unit_id)
 );
 
-CREATE INDEX IF NOT EXISTS group_unit_viewer_cache_user_idx
-  ON group_unit_viewer_cache (user_id, group_id);
-
+-- former_user_ids holds non-member ids referenced by cached directed rows so
+-- group_unit_data() resolves their display names live from users without a
+-- racy users UPDATE trigger.
 CREATE TABLE IF NOT EXISTS group_unit_data_cache (
-  group_id bigint PRIMARY KEY REFERENCES groups(id) ON DELETE CASCADE,
-  data jsonb NOT NULL
+  group_id bigint PRIMARY KEY,
+  data jsonb NOT NULL,
+  former_user_ids bigint[] NOT NULL DEFAULT '{}'
 );
 
 CREATE OR REPLACE FUNCTION group_unit_totals_compute(target_group_id bigint)
@@ -193,8 +193,9 @@ BEGIN
   INSERT INTO group_unit_directed_cache (
     group_id, unit_id, debtor_id, creditor_id, amount_cents
   )
-  SELECT target_group_id, d.unit_id, d.debtor_id, d.creditor_id, d.amount_cents
-  FROM group_unit_directed_core(target_group_id, NULL, NULL) d;
+  SELECT target_group_id, d.unit_id, d.debtor_id, d.creditor_id, SUM(d.amount_cents)::bigint
+  FROM group_unit_directed_core(target_group_id, NULL, NULL) d
+  GROUP BY d.unit_id, d.debtor_id, d.creditor_id;
 
   INSERT INTO group_unit_viewer_cache (
     group_id, user_id, unit_id, net_cents, owes_cents, owed_cents
@@ -231,22 +232,7 @@ BEGIN
   LEFT JOIN owes ow ON ow.unit_id = p.unit_id AND ow.user_id = p.user_id
   LEFT JOIN owed od ON od.unit_id = p.unit_id AND od.user_id = p.user_id;
 
-  INSERT INTO group_unit_data_cache (group_id, data)
-  WITH people AS (
-    SELECT u.id, u.display_name
-    FROM users u
-    WHERE u.id IN (
-      SELECT t.user_id FROM group_unit_totals_cache t WHERE t.group_id = target_group_id
-      UNION
-      SELECT d.debtor_id FROM group_unit_directed_cache d WHERE d.group_id = target_group_id
-      UNION
-      SELECT d.creditor_id FROM group_unit_directed_cache d WHERE d.group_id = target_group_id
-    )
-    AND NOT EXISTS (
-      SELECT 1 FROM group_members gm
-      WHERE gm.group_id = target_group_id AND gm.user_id = u.id
-    )
-  )
+  INSERT INTO group_unit_data_cache (group_id, data, former_user_ids)
   SELECT
     target_group_id,
     jsonb_build_object(
@@ -269,12 +255,22 @@ BEGIN
           ORDER BY d.unit_id, d.debtor_id, d.creditor_id), '[]'::jsonb)
         FROM group_unit_directed_cache d WHERE d.group_id = target_group_id
       ),
-      'people', (
-        SELECT COALESCE(jsonb_agg(jsonb_build_object(
-          'userId', p.id, 'displayName', p.display_name) ORDER BY p.id), '[]'::jsonb)
-        FROM people p
+      'people', '[]'::jsonb
+    ),
+    COALESCE((
+      SELECT array_agg(involved.user_id ORDER BY involved.user_id)
+      FROM (
+        SELECT t.user_id FROM group_unit_totals_cache t WHERE t.group_id = target_group_id
+        UNION
+        SELECT d.debtor_id FROM group_unit_directed_cache d WHERE d.group_id = target_group_id
+        UNION
+        SELECT d.creditor_id FROM group_unit_directed_cache d WHERE d.group_id = target_group_id
+      ) involved
+      WHERE NOT EXISTS (
+        SELECT 1 FROM group_members gm
+        WHERE gm.group_id = target_group_id AND gm.user_id = involved.user_id
       )
-    );
+    ), '{}'::bigint[]);
 END;
 $$;
 
@@ -643,9 +639,7 @@ BEGIN
 END;
 $$;
 
--- Only former members appear in group_unit_data_cache.data->'people'; current
--- member display names are joined live from users by every reader.
-CREATE OR REPLACE FUNCTION group_unit_cache_users_update()
+CREATE OR REPLACE FUNCTION group_unit_cache_groups_delete()
 RETURNS trigger
 LANGUAGE plpgsql
 AS $$
@@ -653,16 +647,13 @@ DECLARE
   affected_group_id bigint;
 BEGIN
   FOR affected_group_id IN
-    SELECT DISTINCT v.group_id
-    FROM new_rows nr
-    JOIN old_rows orr ON orr.id = nr.id
-    JOIN group_unit_viewer_cache v ON v.user_id = nr.id
-    WHERE nr.display_name IS DISTINCT FROM orr.display_name
-      AND NOT EXISTS (
-        SELECT 1 FROM group_members gm
-        WHERE gm.group_id = v.group_id AND gm.user_id = nr.id
-      )
-    ORDER BY v.group_id
+    SELECT DISTINCT orr.id
+    FROM old_rows orr
+    WHERE EXISTS (SELECT 1 FROM group_unit_data_cache c WHERE c.group_id = orr.id)
+       OR EXISTS (SELECT 1 FROM group_unit_totals_cache t WHERE t.group_id = orr.id)
+       OR EXISTS (SELECT 1 FROM group_unit_directed_cache d WHERE d.group_id = orr.id)
+       OR EXISTS (SELECT 1 FROM group_unit_viewer_cache v WHERE v.group_id = orr.id)
+    ORDER BY orr.id
   LOOP
     PERFORM refresh_group_unit_cache(affected_group_id);
   END LOOP;
@@ -775,12 +766,12 @@ REFERENCING OLD TABLE AS old_rows
 FOR EACH STATEMENT
 EXECUTE FUNCTION group_unit_cache_members_delete();
 
-DROP TRIGGER IF EXISTS group_unit_cache_users_update ON users;
-CREATE TRIGGER group_unit_cache_users_update
-AFTER UPDATE ON users
-REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows
+DROP TRIGGER IF EXISTS group_unit_cache_groups_delete ON groups;
+CREATE TRIGGER group_unit_cache_groups_delete
+AFTER DELETE ON groups
+REFERENCING OLD TABLE AS old_rows
 FOR EACH STATEMENT
-EXECUTE FUNCTION group_unit_cache_users_update();
+EXECUTE FUNCTION group_unit_cache_groups_delete();
 
 INSERT INTO group_unit_totals_cache (
   group_id, unit_id, user_id, paid_cents, owed_cents, settled_out_cents, settled_in_cents
@@ -797,9 +788,10 @@ ON CONFLICT (group_id, unit_id, user_id) DO UPDATE SET
 INSERT INTO group_unit_directed_cache (
   group_id, unit_id, debtor_id, creditor_id, amount_cents
 )
-SELECT g.id, d.unit_id, d.debtor_id, d.creditor_id, d.amount_cents
+SELECT g.id, d.unit_id, d.debtor_id, d.creditor_id, SUM(d.amount_cents)::bigint
 FROM (SELECT DISTINCT group_id AS id FROM group_units) g
 CROSS JOIN LATERAL group_unit_directed_core(g.id, NULL, NULL) d
+GROUP BY g.id, d.unit_id, d.debtor_id, d.creditor_id
 ON CONFLICT (group_id, unit_id, debtor_id, creditor_id) DO UPDATE SET
   amount_cents = EXCLUDED.amount_cents;
 
@@ -840,7 +832,7 @@ ON CONFLICT (group_id, user_id, unit_id) DO UPDATE SET
   owes_cents = EXCLUDED.owes_cents,
   owed_cents = EXCLUDED.owed_cents;
 
-INSERT INTO group_unit_data_cache (group_id, data)
+INSERT INTO group_unit_data_cache (group_id, data, former_user_ids)
 SELECT
   g.id,
   jsonb_build_object(
@@ -863,25 +855,26 @@ SELECT
         ORDER BY d.unit_id, d.debtor_id, d.creditor_id), '[]'::jsonb)
       FROM group_unit_directed_cache d WHERE d.group_id = g.id
     ),
-    'people', (
-      SELECT COALESCE(jsonb_agg(jsonb_build_object(
-        'userId', u.id, 'displayName', u.display_name) ORDER BY u.id), '[]'::jsonb)
-      FROM users u
-      WHERE u.id IN (
-        SELECT t.user_id FROM group_unit_totals_cache t WHERE t.group_id = g.id
-        UNION
-        SELECT d.debtor_id FROM group_unit_directed_cache d WHERE d.group_id = g.id
-        UNION
-        SELECT d.creditor_id FROM group_unit_directed_cache d WHERE d.group_id = g.id
-      )
-      AND NOT EXISTS (
-        SELECT 1 FROM group_members gm
-        WHERE gm.group_id = g.id AND gm.user_id = u.id
-      )
+    'people', '[]'::jsonb
+  ),
+  COALESCE((
+    SELECT array_agg(involved.user_id ORDER BY involved.user_id)
+    FROM (
+      SELECT t.user_id FROM group_unit_totals_cache t WHERE t.group_id = g.id
+      UNION
+      SELECT d.debtor_id FROM group_unit_directed_cache d WHERE d.group_id = g.id
+      UNION
+      SELECT d.creditor_id FROM group_unit_directed_cache d WHERE d.group_id = g.id
+    ) involved
+    WHERE NOT EXISTS (
+      SELECT 1 FROM group_members gm
+      WHERE gm.group_id = g.id AND gm.user_id = involved.user_id
     )
-  )
+  ), '{}'::bigint[])
 FROM (SELECT DISTINCT group_id AS id FROM group_units) g
-ON CONFLICT (group_id) DO UPDATE SET data = EXCLUDED.data;
+ON CONFLICT (group_id) DO UPDATE SET
+  data = EXCLUDED.data,
+  former_user_ids = EXCLUDED.former_user_ids;
 
 CREATE OR REPLACE FUNCTION group_unit_totals(target_group_id bigint)
 RETURNS TABLE(unit_id bigint, unit_name text, user_id bigint, display_name text,
@@ -1001,7 +994,19 @@ RETURNS jsonb
 LANGUAGE sql
 STABLE
 AS $$
-  SELECT c.data
+  SELECT CASE
+    WHEN cardinality(c.former_user_ids) = 0 THEN c.data
+    ELSE jsonb_set(
+      c.data,
+      '{people}',
+      COALESCE((
+        SELECT jsonb_agg(jsonb_build_object(
+          'userId', u.id, 'displayName', u.display_name) ORDER BY u.id)
+        FROM users u
+        WHERE u.id = ANY(c.former_user_ids)
+      ), '[]'::jsonb)
+    )
+  END
   FROM group_unit_data_cache c
   WHERE c.group_id = target_group_id
 $$;

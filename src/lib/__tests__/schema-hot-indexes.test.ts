@@ -102,9 +102,33 @@ describe("hot query index migrations", () => {
       expect(directedNodes.some((node) => node["Function Name"] === "group_unit_directed_core" && (node["Actual Loops"] ?? 0) > 0)).toBe(false);
       expect(directedNodes.some((node) => forbiddenTables.has(node["Relation Name"] ?? ""))).toBe(false);
 
-      const dataRows = await sql`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT group_unit_data(21)`;
-      const dataPlan = dataRows[0]["QUERY PLAN"][0].Plan as PlanNode;
-      expect((dataPlan["Shared Hit Blocks"] ?? 0) + (dataPlan["Shared Read Blocks"] ?? 0)).toBeLessThanOrEqual(10);
+      // Scalar SQL functions with FROM clauses are not inlined into EXPLAIN plans;
+      // diff backend-local pg_stat_xact_user_tables before and after the call in one transaction.
+      const xactScanDelta = async (call: ReturnType<typeof sql>) => {
+        const queryStats = (tx: typeof sql) => tx`
+          SELECT relname, (seq_scan + idx_scan)::bigint AS scans
+          FROM pg_stat_xact_user_tables
+          WHERE relname IN ('group_unit_data_cache', 'group_unit_directed_cache', 'expenses', 'expense_shares', 'settlements')`;
+        const [beforeRows, , afterRows] = await sql.transaction((tx) => [
+          queryStats(tx as unknown as typeof sql),
+          call,
+          queryStats(tx as unknown as typeof sql),
+        ]);
+        const before = new Map(beforeRows.map((r) => [String(r.relname), Number(r.scans)]));
+        return new Map(afterRows.map((r) => [String(r.relname), Number(r.scans) - (before.get(String(r.relname)) ?? 0)]));
+      };
+
+      const dataScans = await xactScanDelta(sql`SELECT group_unit_data(21)`);
+      expect(dataScans.get("group_unit_data_cache") ?? 0).toBeGreaterThanOrEqual(1);
+      for (const table of forbiddenTables) {
+        expect(dataScans.get(table) ?? 0).toBe(0);
+      }
+
+      const obligationScans = await xactScanDelta(sql`SELECT unit_directed_obligation(21, 1, 1, 2)`);
+      expect(obligationScans.get("group_unit_directed_cache") ?? 0).toBeGreaterThanOrEqual(1);
+      for (const table of forbiddenTables) {
+        expect(obligationScans.get(table) ?? 0).toBe(0);
+      }
     });
 
     it("indexes messages addressed to either participant", async () => {
