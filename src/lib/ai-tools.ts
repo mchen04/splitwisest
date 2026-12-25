@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { createHash, createHmac, randomBytes } from "node:crypto";
+import type { NeonQueryFunctionInTransaction, NeonQueryInTransaction } from "@neondatabase/serverless";
 import { sql } from "./db";
 import { likeEscape } from "./api";
 import { friendObligations, type FriendObligation } from "./balances";
@@ -759,15 +760,41 @@ function sqlFilterBuilder(): { values: unknown[]; param: (value: unknown) => str
   };
 }
 
-async function runQuery<T extends Record<string, unknown>>(text: string, values: unknown[]): Promise<T[]> {
+function buildParameterizedQuery(
+  tx: NeonQueryFunctionInTransaction<false, false>,
+  text: string,
+  values: unknown[]
+): NeonQueryInTransaction {
   const numbers = [...text.matchAll(/\$(\d+)/g)].map((match) => Number(match[1]));
   const highest = numbers.reduce((max, value) => Math.max(max, value), 0);
   const params = Array.from({ length: highest }, (_, index) => values[index]);
-  const query = (sql as unknown as { query?: (queryText: string, queryParams: unknown[]) => Promise<T[]> }).query;
-  if (typeof query === "function") return (await query(text, params)) ?? [];
+  const query = (tx as unknown as { query?: (queryText: string, queryParams: unknown[]) => NeonQueryInTransaction }).query;
+  if (typeof query === "function") return query(text, params);
   const tagged = Object.assign([text], { raw: [text] }) as unknown as TemplateStringsArray;
-  const rows = await (sql as unknown as (template: TemplateStringsArray, ...args: unknown[]) => Promise<T[]>)(tagged, ...params);
+  return (tx as unknown as (template: TemplateStringsArray, ...args: unknown[]) => NeonQueryInTransaction)(tagged, ...params);
+}
+
+async function runQuery<T extends Record<string, unknown>>(text: string, values: unknown[]): Promise<T[]> {
+  const rows = await (buildParameterizedQuery(sql, text, values) as unknown as Promise<T[]>);
   return rows ?? [];
+}
+
+interface PlannedQuery<T> {
+  query: (tx: NeonQueryFunctionInTransaction<false, false>) => NeonQueryInTransaction;
+  map: (rows: Record<string, unknown>[]) => T;
+}
+
+async function executePlannedReads<T>(plans: PlannedQuery<T>[]): Promise<T[]> {
+  if (plans.length === 0) return [];
+  if (plans.length === 1) {
+    const rows = (await (plans[0].query(sql) as unknown as Promise<Record<string, unknown>[]>)) ?? [];
+    return [plans[0].map(rows)];
+  }
+  const results = await sql.transaction(
+    (tx) => plans.map((plan) => plan.query(tx)),
+    { readOnly: true }
+  ) as Record<string, unknown>[][];
+  return plans.map((plan, index) => plan.map(results[index] ?? []));
 }
 
 function expenseFilter(
@@ -854,12 +881,12 @@ function paymentFilter(ctx: ToolContext, args: z.infer<typeof searchSchema>, cur
   return { text: clauses.join(" AND "), values };
 }
 
-async function searchExpenses(ctx: ToolContext, args: z.infer<typeof searchSchema>, cursor: SearchCursorPos | null): Promise<SearchPage> {
+function planSearchExpenses(ctx: ToolContext, args: z.infer<typeof searchSchema>, cursor: SearchCursorPos | null): PlannedQuery<SearchPage> {
   const raw = args.query ?? null;
   const filter = expenseFilter(ctx, args, cursor);
   const rawParam = filter.values.length + 1;
   const limit = filter.values.length + 2;
-  const rows = await runQuery<Record<string, unknown>>(`
+  const text = `
     SELECT e.id, e.group_id, g.name AS group_name, e.title, e.amount_cents, e.currency,
       COUNT(*) OVER() AS total_count,
       e.converted_cents, to_char(e.expense_date, 'YYYY-MM-DD') AS date, e.payer_id,
@@ -898,31 +925,35 @@ async function searchExpenses(ctx: ToolContext, args: z.infer<typeof searchSchem
     JOIN users p ON p.id = e.payer_id
     WHERE ${filter.text}
     ORDER BY e.expense_date DESC NULLS LAST, e.id DESC
-    LIMIT $${limit}`, [...filter.values, raw, args.limit + 1]);
-  return toHits(rows.map((row) => ({
-    kind: "expense",
-    recordId: Number(row.id),
-    total_count: row.total_count,
-    groupId: Number(row.group_id),
-    label: `${row.title} (${row.date})`,
-    date: row.date,
-    title: row.title,
-    amountCents: Number(row.amount_cents),
-    currency: row.currency,
-    convertedCents: Number(row.converted_cents),
-    groupName: row.group_name,
-    payerId: Number(row.payer_id),
-    payerName: row.payer_name,
-    splitMethod: row.split_method,
-    notes: String(row.notes ?? "").slice(0, 400),
-    matched: row.matched ?? [],
-  })));
+    LIMIT $${limit}`;
+  const values = [...filter.values, raw, args.limit + 1];
+  return {
+    query: (tx) => buildParameterizedQuery(tx, text, values),
+    map: (rows) => toHits(rows.map((row) => ({
+      kind: "expense",
+      recordId: Number(row.id),
+      total_count: row.total_count,
+      groupId: Number(row.group_id),
+      label: `${row.title} (${row.date})`,
+      date: row.date,
+      title: row.title,
+      amountCents: Number(row.amount_cents),
+      currency: row.currency,
+      convertedCents: Number(row.converted_cents),
+      groupName: row.group_name,
+      payerId: Number(row.payer_id),
+      payerName: row.payer_name,
+      splitMethod: row.split_method,
+      notes: String(row.notes ?? "").slice(0, 400),
+      matched: row.matched ?? [],
+    }))),
+  };
 }
 
-async function searchPayments(ctx: ToolContext, args: z.infer<typeof searchSchema>, cursor: SearchCursorPos | null): Promise<SearchPage> {
+function planSearchPayments(ctx: ToolContext, args: z.infer<typeof searchSchema>, cursor: SearchCursorPos | null): PlannedQuery<SearchPage> {
   const filter = paymentFilter(ctx, args, cursor);
   const limit = filter.values.length + 1;
-  const rows = await runQuery<Record<string, unknown>>(`
+  const text = `
     SELECT s.id, s.group_id, g.name AS group_name, s.payer_id, p.display_name AS payer_name,
       COUNT(*) OVER() AS total_count,
       s.recipient_id, r.display_name AS recipient_name, s.amount_cents, s.currency,
@@ -933,600 +964,627 @@ async function searchPayments(ctx: ToolContext, args: z.infer<typeof searchSchem
     JOIN users r ON r.id = s.recipient_id
     WHERE ${filter.text}
     ORDER BY s.settled_date DESC NULLS LAST, s.id DESC
-    LIMIT $${limit}`, [...filter.values, args.limit + 1]);
-  const result = toHits(rows.map((row) => ({
-    kind: "payment",
-    recordId: Number(row.id),
-    total_count: row.total_count,
-    groupId: row.group_id === null ? null : Number(row.group_id),
-    label: paymentLabel({
-      viewerId: ctx.viewerId,
-      payerId: Number(row.payer_id),
-      recipientId: Number(row.recipient_id),
-      payerName: String(row.payer_name),
-      recipientName: String(row.recipient_name),
-      date: String(row.date),
-    }),
-    paymentCounterpartyId: Number(row.payer_id) === ctx.viewerId ? Number(row.recipient_id) : Number(row.payer_id),
-    date: row.date,
-    payerId: Number(row.payer_id),
-    payerName: row.payer_name,
-    recipientId: Number(row.recipient_id),
-    recipientName: row.recipient_name,
-    amountCents: Number(row.amount_cents),
-    currency: row.currency,
-    convertedCents: Number(row.converted_cents),
-    groupName: row.group_name ?? null,
-    note: String(row.note ?? "").slice(0, 400),
-  })));
-  return result;
-}
-
-async function searchAdjustments(ctx: ToolContext, args: z.infer<typeof searchSchema>, cursor: SearchCursorPos | null): Promise<SearchPage> {
-  const text = likeEscape(args.query ?? null);
-  const timeZone = viewerTimeZone(ctx.timeZone);
-  const rows = await sql`
-    SELECT go.id, go.group_id, g.name AS group_name, go.title, go.amount_cents, g.currency,
-      COUNT(*) OVER() AS total_count,
-      to_char(go.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS date,
-      COALESCE((
-        SELECT jsonb_agg(jsonb_build_object('side', goa.side, 'userId', goa.user_id, 'shareCents', goa.share_cents, 'name', u.display_name))
-        FROM group_obligation_allocations goa JOIN users u ON u.id = goa.user_id
-        WHERE goa.obligation_id = go.id
-      ), '[]'::jsonb) AS allocations
-    FROM group_obligations go
-    JOIN groups g ON g.id = go.group_id
-    JOIN group_members me ON me.group_id = go.group_id AND me.user_id = ${ctx.viewerId}
-    WHERE (${text}::text IS NULL OR go.title ILIKE '%' || ${text} || '%' ESCAPE '\\')
-      AND (${args.groupId ?? null}::bigint IS NULL OR go.group_id = ${args.groupId ?? null})
-      AND (${args.personId ?? null}::bigint IS NULL OR EXISTS (
-        SELECT 1 FROM group_obligation_allocations goa
-        WHERE goa.obligation_id = go.id AND goa.user_id = ${args.personId ?? null}
-      ))
-      AND (${args.from ?? null}::date IS NULL OR (go.created_at AT TIME ZONE ${timeZone})::date >= ${args.from ?? null}::date)
-      AND (${args.to ?? null}::date IS NULL OR (go.created_at AT TIME ZONE ${timeZone})::date <= ${args.to ?? null}::date)
-      AND (${args.minAmountCents ?? null}::bigint IS NULL OR go.amount_cents >= ${args.minAmountCents ?? null})
-      AND (${args.maxAmountCents ?? null}::bigint IS NULL OR go.amount_cents <= ${args.maxAmountCents ?? null})
-      AND (
-        ${cursor === null ? 1 : 0} = 1
-        OR (${cursor?.date ?? null}::date IS NULL AND go.created_at IS NULL AND go.id < ${cursor?.id ?? 0})
-        OR (${cursor?.date ?? null}::date IS NOT NULL AND (
-          (go.created_at AT TIME ZONE ${timeZone})::date < ${cursor?.date ?? null}::date
-          OR ((go.created_at AT TIME ZONE ${timeZone})::date = ${cursor?.date ?? null}::date AND go.id < ${cursor?.id ?? 0})
-        ))
-      )
-    ORDER BY (go.created_at AT TIME ZONE ${timeZone})::date DESC NULLS LAST, go.id DESC
-    LIMIT ${args.limit + 1}`;
-  return toHits(rows.map((row) => ({
-    kind: "adjustment",
-    recordId: Number(row.id),
-    total_count: row.total_count,
-    groupId: Number(row.group_id),
-    label: `Adjustment: ${row.title}`,
-    date: viewerDate(row.date, timeZone),
-    title: row.title,
-    amountCents: Number(row.amount_cents),
-    currency: row.currency,
-    groupName: row.group_name,
-    allocations: row.allocations,
-  })));
-}
-
-async function searchGroups(ctx: ToolContext, args: z.infer<typeof searchSchema>, cursor: SearchCursorPos | null): Promise<SearchPage> {
-  const text = likeEscape(args.query ?? null);
-  const rows = await sql`
-    SELECT g.id, g.name, g.currency,
-      COUNT(*) OVER() AS total_count
-    FROM groups g
-    JOIN group_members gm ON gm.group_id = g.id AND gm.user_id = ${ctx.viewerId}
-    WHERE (${text}::text IS NULL OR g.name ILIKE '%' || ${text} || '%' ESCAPE '\\')
-      AND (${args.groupId ?? null}::bigint IS NULL OR g.id = ${args.groupId ?? null})
-      AND (${args.personId ?? null}::bigint IS NULL OR EXISTS (
-        SELECT 1 FROM group_members them WHERE them.group_id = g.id AND them.user_id = ${args.personId ?? null}
-      ))
-      AND (${cursor === null ? 1 : 0} = 1 OR g.id < ${cursor?.id ?? 0})
-    ORDER BY g.id DESC
-    LIMIT ${args.limit + 1}`;
-  return toHits(rows.map((row) => ({
-    kind: "group",
-    recordId: Number(row.id),
-    total_count: row.total_count,
-    groupId: Number(row.id),
-    label: String(row.name),
-    date: null,
-    name: row.name,
-    currency: row.currency,
-  })));
-}
-
-async function searchPeople(ctx: ToolContext, args: z.infer<typeof searchSchema>, cursor: SearchCursorPos | null): Promise<SearchPage> {
-  const text = likeEscape(args.query ?? null);
-  const rows = await sql`
-    SELECT u.id, u.display_name, u.username,
-      COUNT(*) OVER() AS total_count
-    FROM users u
-    WHERE u.id <> ${ctx.viewerId} AND u.deleted_at IS NULL
-      AND (${text}::text IS NULL OR u.display_name ILIKE '%' || ${text} || '%' ESCAPE '\\'
-        OR u.username ILIKE '%' || ${text} || '%' ESCAPE '\\')
-      AND (
-        EXISTS (
-          SELECT 1 FROM group_members mine
-          JOIN group_members theirs ON theirs.group_id = mine.group_id AND theirs.user_id = u.id
-          WHERE mine.user_id = ${ctx.viewerId}
-        )
-        OR EXISTS (
-          SELECT 1 FROM friendships f
-          WHERE f.user_a = LEAST(${ctx.viewerId}, u.id) AND f.user_b = GREATEST(${ctx.viewerId}, u.id)
-        )
-      )
-      AND (${args.groupId ?? null}::bigint IS NULL OR EXISTS (
-        SELECT 1 FROM group_members me WHERE me.group_id = ${args.groupId ?? null} AND me.user_id = ${ctx.viewerId}
-      ))
-      AND (${args.groupId ?? null}::bigint IS NULL OR EXISTS (
-        SELECT 1 FROM group_members gm WHERE gm.group_id = ${args.groupId ?? null} AND gm.user_id = u.id
-      ))
-      AND (${args.personId ?? null}::bigint IS NULL OR u.id = ${args.personId ?? null})
-      AND (${cursor === null ? 1 : 0} = 1 OR u.id < ${cursor?.id ?? 0})
-    ORDER BY u.id DESC
-    LIMIT ${args.limit + 1}`;
-  return toHits(rows.map((row) => ({
-    kind: "person",
-    recordId: Number(row.id),
-    total_count: row.total_count,
-    groupId: null,
-    label: String(row.display_name),
-    date: null,
-    name: row.display_name,
-    username: row.username,
-  })));
-}
-
-async function searchMessages(ctx: ToolContext, args: z.infer<typeof searchSchema>, cursor: SearchCursorPos | null): Promise<SearchPage> {
-  const text = likeEscape(args.query ?? null);
-  const timeZone = viewerTimeZone(ctx.timeZone);
-  const rows = await sql`
-    SELECT m.id, m.channel, m.group_id, g.name AS group_name, m.sender_id, s.display_name AS sender_name,
-      COUNT(*) OVER() AS total_count,
-      left(m.body, 400) AS body, to_char(m.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS date,
-      CASE WHEN m.channel = 'dm' THEN CASE WHEN m.dm_a = ${ctx.viewerId} THEN m.dm_b ELSE m.dm_a END END AS friend_id,
-      other.display_name AS friend_name
-    FROM messages m
-    JOIN users s ON s.id = m.sender_id
-    LEFT JOIN groups g ON g.id = m.group_id
-    LEFT JOIN users other ON other.id = CASE WHEN m.channel = 'dm'
-      THEN CASE WHEN m.dm_a = ${ctx.viewerId} THEN m.dm_b ELSE m.dm_a END END
-    WHERE (
-        (m.channel = 'group' AND EXISTS (
-          SELECT 1 FROM group_members gm WHERE gm.group_id = m.group_id AND gm.user_id = ${ctx.viewerId}
-        ))
-        OR (m.channel = 'dm' AND (m.dm_a = ${ctx.viewerId} OR m.dm_b = ${ctx.viewerId})
-          AND EXISTS (SELECT 1 FROM friendships f WHERE f.user_a = m.dm_a AND f.user_b = m.dm_b))
-      )
-      AND (${text}::text IS NULL OR m.body ILIKE '%' || ${text} || '%' ESCAPE '\\'
-        OR s.display_name ILIKE '%' || ${text} || '%' ESCAPE '\\')
-      AND (${args.groupId ?? null}::bigint IS NULL OR m.group_id = ${args.groupId ?? null})
-      AND (${args.personId ?? null}::bigint IS NULL OR m.sender_id = ${args.personId ?? null}
-        OR (m.channel = 'dm' AND (m.dm_a = ${args.personId ?? null} OR m.dm_b = ${args.personId ?? null})))
-      AND (${args.from ?? null}::date IS NULL OR (m.created_at AT TIME ZONE ${timeZone})::date >= ${args.from ?? null}::date)
-      AND (${args.to ?? null}::date IS NULL OR (m.created_at AT TIME ZONE ${timeZone})::date <= ${args.to ?? null}::date)
-      AND (
-        ${cursor === null ? 1 : 0} = 1
-        OR (${cursor?.date ?? null}::date IS NULL AND m.created_at IS NULL AND m.id < ${cursor?.id ?? 0})
-        OR (${cursor?.date ?? null}::date IS NOT NULL AND (
-          (m.created_at AT TIME ZONE ${timeZone})::date < ${cursor?.date ?? null}::date
-          OR ((m.created_at AT TIME ZONE ${timeZone})::date = ${cursor?.date ?? null}::date AND m.id < ${cursor?.id ?? 0})
-        ))
-      )
-    ORDER BY (m.created_at AT TIME ZONE ${timeZone})::date DESC NULLS LAST, m.id DESC
-    LIMIT ${args.limit + 1}`;
-  return toHits(rows.map((row) => {
-    const groupId = row.group_id === null ? null : Number(row.group_id);
-    const date = viewerDate(row.date, timeZone);
-    const label = groupId !== null
-      ? `Message in ${row.group_name} (${shortDate(String(date ?? ""))})`
-      : `Message with ${row.friend_name} (${shortDate(String(date ?? ""))})`;
-    return {
-      kind: "message",
-      recordId: Number(row.id),
-      total_count: row.total_count,
-      groupId,
-      label,
-      date,
-      channel: row.channel,
-      senderId: Number(row.sender_id),
-      senderName: row.sender_name,
-      body: row.body,
-      untrusted: true,
-      friendId: row.friend_id === null ? null : Number(row.friend_id),
-      friendName: row.friend_name ?? null,
-      groupName: row.group_name ?? null,
-    };
-  }));
-}
-
-async function searchComments(ctx: ToolContext, args: z.infer<typeof searchSchema>, cursor: SearchCursorPos | null): Promise<SearchPage> {
-  const text = likeEscape(args.query ?? null);
-  const timeZone = viewerTimeZone(ctx.timeZone);
-  const rows = await sql`
-    SELECT c.id, c.expense_id, e.title AS expense_title, e.group_id, g.name AS group_name,
-      COUNT(*) OVER() AS total_count,
-      c.author_id, u.display_name AS author_name, left(c.body, 400) AS body,
-      to_char(c.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS date
-    FROM expense_comments c
-    JOIN expenses e ON e.id = c.expense_id
-    JOIN groups g ON g.id = e.group_id
-    JOIN users u ON u.id = c.author_id
-    JOIN group_members me ON me.group_id = e.group_id AND me.user_id = ${ctx.viewerId}
-    WHERE (${text}::text IS NULL OR c.body ILIKE '%' || ${text} || '%' ESCAPE '\\'
-        OR u.display_name ILIKE '%' || ${text} || '%' ESCAPE '\\'
-        OR e.title ILIKE '%' || ${text} || '%' ESCAPE '\\')
-      AND (${args.groupId ?? null}::bigint IS NULL OR e.group_id = ${args.groupId ?? null})
-      AND (${args.personId ?? null}::bigint IS NULL OR c.author_id = ${args.personId ?? null}
-        OR EXISTS (SELECT 1 FROM expense_shares es WHERE es.expense_id = e.id AND es.user_id = ${args.personId ?? null}))
-      AND (${args.from ?? null}::date IS NULL OR (c.created_at AT TIME ZONE ${timeZone})::date >= ${args.from ?? null}::date)
-      AND (${args.to ?? null}::date IS NULL OR (c.created_at AT TIME ZONE ${timeZone})::date <= ${args.to ?? null}::date)
-      AND (
-        ${cursor === null ? 1 : 0} = 1
-        OR (${cursor?.date ?? null}::date IS NULL AND c.created_at IS NULL AND c.id < ${cursor?.id ?? 0})
-        OR (${cursor?.date ?? null}::date IS NOT NULL AND (
-          (c.created_at AT TIME ZONE ${timeZone})::date < ${cursor?.date ?? null}::date
-          OR ((c.created_at AT TIME ZONE ${timeZone})::date = ${cursor?.date ?? null}::date AND c.id < ${cursor?.id ?? 0})
-        ))
-      )
-    ORDER BY (c.created_at AT TIME ZONE ${timeZone})::date DESC NULLS LAST, c.id DESC
-    LIMIT ${args.limit + 1}`;
-  return toHits(rows.map((row) => {
-    const date = viewerDate(row.date, timeZone);
-    return {
-      kind: "comment",
-      recordId: Number(row.id),
-      total_count: row.total_count,
-      groupId: Number(row.group_id),
-      label: `Comment on ${row.expense_title} (${shortDate(String(date ?? ""))})`,
-      date,
-      expenseId: Number(row.expense_id),
-      expenseTitle: row.expense_title,
-      authorId: Number(row.author_id),
-      authorName: row.author_name,
-      body: row.body,
-      untrusted: true,
-      groupName: row.group_name,
-    };
-  }));
-}
-
-async function searchReceipts(ctx: ToolContext, args: z.infer<typeof searchSchema>, cursor: SearchCursorPos | null): Promise<SearchPage> {
-  const text = likeEscape(args.query ?? null);
-  const timeZone = viewerTimeZone(ctx.timeZone);
-  const rows = await sql`
-    SELECT a.id, a.expense_id, e.title AS expense_title, e.group_id, g.name AS group_name,
-      COUNT(*) OVER() AS total_count,
-      a.filename, a.mime, length(a.data) AS size_bytes, to_char(a.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS date
-    FROM attachments a
-    JOIN expenses e ON e.id = a.expense_id
-    JOIN groups g ON g.id = e.group_id
-    JOIN group_members me ON me.group_id = e.group_id AND me.user_id = ${ctx.viewerId}
-    WHERE (${text}::text IS NULL OR a.filename ILIKE '%' || ${text} || '%' ESCAPE '\\'
-        OR a.mime ILIKE '%' || ${text} || '%' ESCAPE '\\'
-        OR e.title ILIKE '%' || ${text} || '%' ESCAPE '\\')
-      AND (${args.groupId ?? null}::bigint IS NULL OR e.group_id = ${args.groupId ?? null})
-      AND (${args.personId ?? null}::bigint IS NULL OR e.payer_id = ${args.personId ?? null})
-      AND (${args.from ?? null}::date IS NULL OR (a.created_at AT TIME ZONE ${timeZone})::date >= ${args.from ?? null}::date)
-      AND (${args.to ?? null}::date IS NULL OR (a.created_at AT TIME ZONE ${timeZone})::date <= ${args.to ?? null}::date)
-      AND (
-        ${cursor === null ? 1 : 0} = 1
-        OR (${cursor?.date ?? null}::date IS NULL AND a.created_at IS NULL AND a.id < ${cursor?.id ?? 0})
-        OR (${cursor?.date ?? null}::date IS NOT NULL AND (
-          (a.created_at AT TIME ZONE ${timeZone})::date < ${cursor?.date ?? null}::date
-          OR ((a.created_at AT TIME ZONE ${timeZone})::date = ${cursor?.date ?? null}::date AND a.id < ${cursor?.id ?? 0})
-        ))
-      )
-    ORDER BY (a.created_at AT TIME ZONE ${timeZone})::date DESC NULLS LAST, a.id DESC
-    LIMIT ${args.limit + 1}`;
-  return toHits(rows.map((row) => ({
-    kind: "receipt",
-    recordId: Number(row.id),
-    total_count: row.total_count,
-    groupId: Number(row.group_id),
-    label: `Receipt · ${row.filename}`,
-    date: viewerDate(row.date, timeZone),
-    expenseId: Number(row.expense_id),
-    expenseTitle: row.expense_title,
-    filename: row.filename,
-    mime: row.mime,
-    sizeBytes: Number(row.size_bytes),
-    untrusted: true,
-    groupName: row.group_name,
-  })));
-}
-
-async function searchRecurring(ctx: ToolContext, args: z.infer<typeof searchSchema>, cursor: SearchCursorPos | null): Promise<SearchPage> {
-  const text = likeEscape(args.query ?? null);
-  const rows = await sql`
-    SELECT r.id, r.group_id, g.name AS group_name, r.title, r.amount_cents, r.currency,
-      COUNT(*) OVER() AS total_count,
-      r.payer_id, p.display_name AS payer_name, r.cadence, r.active, r.unit_id, gu.name AS unit_name,
-      r.category_id, c.name AS category_name, left(r.notes, 400) AS notes,
-      r.participant_ids,
-      to_char(r.next_date, 'YYYY-MM-DD') AS date
-    FROM recurring_expenses r
-    JOIN groups g ON g.id = r.group_id
-    JOIN users p ON p.id = r.payer_id
-    JOIN group_members me ON me.group_id = r.group_id AND me.user_id = ${ctx.viewerId}
-    LEFT JOIN group_units gu ON gu.id = r.unit_id
-    LEFT JOIN categories c ON c.id = r.category_id
-    WHERE (${text}::text IS NULL OR r.title ILIKE '%' || ${text} || '%' ESCAPE '\\'
-        OR r.notes ILIKE '%' || ${text} || '%' ESCAPE '\\'
-        OR gu.name ILIKE '%' || ${text} || '%' ESCAPE '\\'
-        OR c.name ILIKE '%' || ${text} || '%' ESCAPE '\\')
-      AND (${args.groupId ?? null}::bigint IS NULL OR r.group_id = ${args.groupId ?? null})
-      AND (${args.personId ?? null}::bigint IS NULL OR r.payer_id = ${args.personId ?? null}
-        OR ${args.personId ?? null} = ANY(r.participant_ids))
-      AND (${args.from ?? null}::date IS NULL OR r.next_date >= ${args.from ?? null}::date)
-      AND (${args.to ?? null}::date IS NULL OR r.next_date <= ${args.to ?? null}::date)
-      AND (
-        ${cursor === null ? 1 : 0} = 1
-        OR (${cursor?.date ?? null}::date IS NULL AND r.next_date IS NULL AND r.id < ${cursor?.id ?? 0})
-        OR (${cursor?.date ?? null}::date IS NOT NULL AND (
-          r.next_date < ${cursor?.date ?? null}::date
-          OR (r.next_date = ${cursor?.date ?? null}::date AND r.id < ${cursor?.id ?? 0})
-          OR r.next_date IS NULL
-        ))
-      )
-    ORDER BY r.next_date DESC NULLS LAST, r.id DESC
-    LIMIT ${args.limit + 1}`;
-  return toHits(rows.map((row) => ({
-    kind: "recurring",
-    recordId: Number(row.id),
-    total_count: row.total_count,
-    groupId: Number(row.group_id),
-    label: `${row.title} (${row.cadence}, ${row.active ? "active" : "stopped"})`,
-    date: row.date,
-    title: row.title,
-    amountCents: Number(row.amount_cents),
-    currency: row.currency,
-    payerId: Number(row.payer_id),
-    payerName: row.payer_name,
-    categoryId: row.category_id === null ? null : Number(row.category_id),
-    categoryName: row.category_name ?? null,
-    unitId: row.unit_id === null ? null : Number(row.unit_id),
-    unitName: row.unit_name ?? null,
-    participantIds: ((row.participant_ids as unknown[] | null) ?? []).map(Number),
-    notes: row.notes,
-    untrusted: true,
-    cadence: row.cadence,
-    active: Boolean(row.active),
-    groupName: row.group_name,
-  })));
-}
-
-async function searchUnits(ctx: ToolContext, args: z.infer<typeof searchSchema>, cursor: SearchCursorPos | null): Promise<SearchPage> {
-  const text = likeEscape(args.query ?? null);
-  const timeZone = viewerTimeZone(ctx.timeZone);
-  const rows = await sql`
-    SELECT u.id, u.group_id, g.name AS group_name, u.name,
-      COUNT(*) OVER() AS total_count,
-      to_char(u.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS date
-    FROM group_units u
-    JOIN groups g ON g.id = u.group_id
-    JOIN group_members me ON me.group_id = u.group_id AND me.user_id = ${ctx.viewerId}
-    WHERE (${text}::text IS NULL OR u.name ILIKE '%' || ${text} || '%' ESCAPE '\\')
-      AND (${args.groupId ?? null}::bigint IS NULL OR u.group_id = ${args.groupId ?? null})
-      AND (${args.personId ?? null}::bigint IS NULL)
-      AND (${args.from ?? null}::date IS NULL OR (u.created_at AT TIME ZONE ${timeZone})::date >= ${args.from ?? null}::date)
-      AND (${args.to ?? null}::date IS NULL OR (u.created_at AT TIME ZONE ${timeZone})::date <= ${args.to ?? null}::date)
-      AND (
-        ${cursor === null ? 1 : 0} = 1
-        OR (${cursor?.date ?? null}::date IS NULL AND u.created_at IS NULL AND u.id < ${cursor?.id ?? 0})
-        OR (${cursor?.date ?? null}::date IS NOT NULL AND (
-          (u.created_at AT TIME ZONE ${timeZone})::date < ${cursor?.date ?? null}::date
-          OR ((u.created_at AT TIME ZONE ${timeZone})::date = ${cursor?.date ?? null}::date AND u.id < ${cursor?.id ?? 0})
-        ))
-      )
-    ORDER BY (u.created_at AT TIME ZONE ${timeZone})::date DESC NULLS LAST, u.id DESC
-    LIMIT ${args.limit + 1}`;
-  return toHits(rows.map((row) => ({
-    kind: "unit",
-    recordId: Number(row.id),
-    total_count: row.total_count,
-    groupId: Number(row.group_id),
-    label: `${row.name} (unit)`,
-    date: viewerDate(row.date, timeZone),
-    name: row.name,
-    groupName: row.group_name,
-  })));
-}
-
-async function searchActivity(ctx: ToolContext, args: z.infer<typeof searchSchema>, cursor: SearchCursorPos | null): Promise<SearchPage> {
-  const text = likeEscape(args.query ?? null);
-  const timeZone = viewerTimeZone(ctx.timeZone);
-  const rows = await sql`
-    SELECT a.id, a.group_id, g.name AS group_name, a.actor_id, u.display_name AS actor_name,
-      COUNT(*) OVER() AS total_count,
-      a.type, a.summary, left(a.summary, 300) AS summary_short,
-      to_char(a.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS date
-    FROM activity a
-    JOIN users u ON u.id = a.actor_id
-    LEFT JOIN groups g ON g.id = a.group_id
-    WHERE (
-        a.group_id IN (SELECT group_id FROM group_members WHERE user_id = ${ctx.viewerId})
-        OR (a.group_id IS NULL AND a.actor_id = ${ctx.viewerId})
-        OR (a.group_id IS NULL AND a.data->'visibleUserIds' ? ${ctx.viewerId}::text)
-      )
-      AND (${text}::text IS NULL OR a.summary ILIKE '%' || ${text} || '%' ESCAPE '\\'
-        OR u.display_name ILIKE '%' || ${text} || '%' ESCAPE '\\'
-        OR a.type ILIKE '%' || ${text} || '%' ESCAPE '\\')
-      AND (${args.groupId ?? null}::bigint IS NULL OR a.group_id = ${args.groupId ?? null})
-      AND (${args.personId ?? null}::bigint IS NULL OR a.actor_id = ${args.personId ?? null})
-      AND (${args.from ?? null}::date IS NULL OR (a.created_at AT TIME ZONE ${timeZone})::date >= ${args.from ?? null}::date)
-      AND (${args.to ?? null}::date IS NULL OR (a.created_at AT TIME ZONE ${timeZone})::date <= ${args.to ?? null}::date)
-      AND (
-        ${cursor === null ? 1 : 0} = 1
-        OR (${cursor?.date ?? null}::date IS NULL AND a.created_at IS NULL AND a.id < ${cursor?.id ?? 0})
-        OR (${cursor?.date ?? null}::date IS NOT NULL AND (
-          (a.created_at AT TIME ZONE ${timeZone})::date < ${cursor?.date ?? null}::date
-          OR ((a.created_at AT TIME ZONE ${timeZone})::date = ${cursor?.date ?? null}::date AND a.id < ${cursor?.id ?? 0})
-        ))
-      )
-    ORDER BY (a.created_at AT TIME ZONE ${timeZone})::date DESC NULLS LAST, a.id DESC
-    LIMIT ${args.limit + 1}`;
-  return toHits(rows.map((row) => {
-    const date = viewerDate(row.date, timeZone);
-    return {
-      kind: "activity",
+    LIMIT $${limit}`;
+  const values = [...filter.values, args.limit + 1];
+  return {
+    query: (tx) => buildParameterizedQuery(tx, text, values),
+    map: (rows) => toHits(rows.map((row) => ({
+      kind: "payment",
       recordId: Number(row.id),
       total_count: row.total_count,
       groupId: row.group_id === null ? null : Number(row.group_id),
-      label: `Activity: ${String(row.summary).slice(0, 80)} (${shortDate(String(date ?? ""))})`,
-      date,
-      type: row.type,
-      summary: row.summary_short,
-      untrusted: true,
-      actorId: Number(row.actor_id),
-      actorName: row.actor_name,
+      label: paymentLabel({
+        viewerId: ctx.viewerId,
+        payerId: Number(row.payer_id),
+        recipientId: Number(row.recipient_id),
+        payerName: String(row.payer_name),
+        recipientName: String(row.recipient_name),
+        date: String(row.date),
+      }),
+      paymentCounterpartyId: Number(row.payer_id) === ctx.viewerId ? Number(row.recipient_id) : Number(row.payer_id),
+      date: row.date,
+      payerId: Number(row.payer_id),
+      payerName: row.payer_name,
+      recipientId: Number(row.recipient_id),
+      recipientName: row.recipient_name,
+      amountCents: Number(row.amount_cents),
+      currency: row.currency,
+      convertedCents: Number(row.converted_cents),
       groupName: row.group_name ?? null,
-    };
-  }));
+      note: String(row.note ?? "").slice(0, 400),
+    }))),
+  };
 }
 
-async function searchNotifications(ctx: ToolContext, args: z.infer<typeof searchSchema>, cursor: SearchCursorPos | null): Promise<SearchPage> {
+function planSearchAdjustments(ctx: ToolContext, args: z.infer<typeof searchSchema>, cursor: SearchCursorPos | null): PlannedQuery<SearchPage> {
   const text = likeEscape(args.query ?? null);
   const timeZone = viewerTimeZone(ctx.timeZone);
-  const rows = await sql`
-    SELECT n.id, n.group_id, g.name AS group_name, n.peer_id, n.category, n.type,
-      COUNT(*) OVER() AS total_count,
-      left(n.title, 200) AS title, left(n.body, 400) AS body, n.read_at,
-      to_char(n.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS date
-    FROM notifications n
-    LEFT JOIN groups g ON g.id = n.group_id
-    WHERE n.user_id = ${ctx.viewerId} AND notification_visible(n)
-      AND (${text}::text IS NULL OR n.title ILIKE '%' || ${text} || '%' ESCAPE '\\'
-        OR n.body ILIKE '%' || ${text} || '%' ESCAPE '\\')
-      AND (${args.groupId ?? null}::bigint IS NULL OR n.group_id = ${args.groupId ?? null})
-      AND (${args.personId ?? null}::bigint IS NULL OR n.peer_id = ${args.personId ?? null})
-      AND (${args.from ?? null}::date IS NULL OR (n.created_at AT TIME ZONE ${timeZone})::date >= ${args.from ?? null}::date)
-      AND (${args.to ?? null}::date IS NULL OR (n.created_at AT TIME ZONE ${timeZone})::date <= ${args.to ?? null}::date)
-      AND (
-        ${cursor === null ? 1 : 0} = 1
-        OR (${cursor?.date ?? null}::date IS NULL AND n.created_at IS NULL AND n.id < ${cursor?.id ?? 0})
-        OR (${cursor?.date ?? null}::date IS NOT NULL AND (
-          (n.created_at AT TIME ZONE ${timeZone})::date < ${cursor?.date ?? null}::date
-          OR ((n.created_at AT TIME ZONE ${timeZone})::date = ${cursor?.date ?? null}::date AND n.id < ${cursor?.id ?? 0})
+  return {
+    query: (tx) => tx`
+      SELECT go.id, go.group_id, g.name AS group_name, go.title, go.amount_cents, g.currency,
+        COUNT(*) OVER() AS total_count,
+        to_char(go.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS date,
+        COALESCE((
+          SELECT jsonb_agg(jsonb_build_object('side', goa.side, 'userId', goa.user_id, 'shareCents', goa.share_cents, 'name', u.display_name))
+          FROM group_obligation_allocations goa JOIN users u ON u.id = goa.user_id
+          WHERE goa.obligation_id = go.id
+        ), '[]'::jsonb) AS allocations
+      FROM group_obligations go
+      JOIN groups g ON g.id = go.group_id
+      JOIN group_members me ON me.group_id = go.group_id AND me.user_id = ${ctx.viewerId}
+      WHERE (${text}::text IS NULL OR go.title ILIKE '%' || ${text} || '%' ESCAPE '\\')
+        AND (${args.groupId ?? null}::bigint IS NULL OR go.group_id = ${args.groupId ?? null})
+        AND (${args.personId ?? null}::bigint IS NULL OR EXISTS (
+          SELECT 1 FROM group_obligation_allocations goa
+          WHERE goa.obligation_id = go.id AND goa.user_id = ${args.personId ?? null}
         ))
-      )
-    ORDER BY (n.created_at AT TIME ZONE ${timeZone})::date DESC NULLS LAST, n.id DESC
-    LIMIT ${args.limit + 1}`;
-  return toHits(rows.map((row) => {
-    const date = viewerDate(row.date, timeZone);
-    return {
-      kind: "notification",
+        AND (${args.from ?? null}::date IS NULL OR (go.created_at AT TIME ZONE ${timeZone})::date >= ${args.from ?? null}::date)
+        AND (${args.to ?? null}::date IS NULL OR (go.created_at AT TIME ZONE ${timeZone})::date <= ${args.to ?? null}::date)
+        AND (${args.minAmountCents ?? null}::bigint IS NULL OR go.amount_cents >= ${args.minAmountCents ?? null})
+        AND (${args.maxAmountCents ?? null}::bigint IS NULL OR go.amount_cents <= ${args.maxAmountCents ?? null})
+        AND (
+          ${cursor === null ? 1 : 0} = 1
+          OR (${cursor?.date ?? null}::date IS NULL AND go.created_at IS NULL AND go.id < ${cursor?.id ?? 0})
+          OR (${cursor?.date ?? null}::date IS NOT NULL AND (
+            (go.created_at AT TIME ZONE ${timeZone})::date < ${cursor?.date ?? null}::date
+            OR ((go.created_at AT TIME ZONE ${timeZone})::date = ${cursor?.date ?? null}::date AND go.id < ${cursor?.id ?? 0})
+          ))
+        )
+      ORDER BY (go.created_at AT TIME ZONE ${timeZone})::date DESC NULLS LAST, go.id DESC
+      LIMIT ${args.limit + 1}`,
+    map: (rows) => toHits(rows.map((row) => ({
+      kind: "adjustment",
       recordId: Number(row.id),
       total_count: row.total_count,
-      groupId: null,
-      label: `${row.title} (${shortDate(String(date ?? ""))})`,
-      date,
-      title: row.title,
-      body: row.body,
-      untrusted: true,
-      category: row.category,
-      type: row.type,
-      read: row.read_at !== null,
-      groupName: row.group_name ?? null,
-    };
-  }));
-}
-
-async function searchNudges(ctx: ToolContext, args: z.infer<typeof searchSchema>, cursor: SearchCursorPos | null): Promise<SearchPage> {
-  const text = likeEscape(args.query ?? null);
-  const timeZone = viewerTimeZone(ctx.timeZone);
-  const rows = await sql`
-    SELECT n.id, n.group_id, g.name AS group_name, n.from_id, u.display_name AS from_name,
-      COUNT(*) OVER() AS total_count,
-      left(n.note, 300) AS note, n.seen_at,
-      to_char(n.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS date
-    FROM nudges n
-    JOIN users u ON u.id = n.from_id
-    LEFT JOIN groups g ON g.id = n.group_id
-    WHERE n.to_id = ${ctx.viewerId}
-      AND (${text}::text IS NULL OR n.note ILIKE '%' || ${text} || '%' ESCAPE '\\'
-        OR u.display_name ILIKE '%' || ${text} || '%' ESCAPE '\\')
-      AND (${args.groupId ?? null}::bigint IS NULL OR n.group_id = ${args.groupId ?? null})
-      AND (${args.personId ?? null}::bigint IS NULL OR n.from_id = ${args.personId ?? null})
-      AND (${args.from ?? null}::date IS NULL OR (n.created_at AT TIME ZONE ${timeZone})::date >= ${args.from ?? null}::date)
-      AND (${args.to ?? null}::date IS NULL OR (n.created_at AT TIME ZONE ${timeZone})::date <= ${args.to ?? null}::date)
-      AND (
-        ${cursor === null ? 1 : 0} = 1
-        OR (${cursor?.date ?? null}::date IS NULL AND n.created_at IS NULL AND n.id < ${cursor?.id ?? 0})
-        OR (${cursor?.date ?? null}::date IS NOT NULL AND (
-          (n.created_at AT TIME ZONE ${timeZone})::date < ${cursor?.date ?? null}::date
-          OR ((n.created_at AT TIME ZONE ${timeZone})::date = ${cursor?.date ?? null}::date AND n.id < ${cursor?.id ?? 0})
-        ))
-      )
-    ORDER BY (n.created_at AT TIME ZONE ${timeZone})::date DESC NULLS LAST, n.id DESC
-    LIMIT ${args.limit + 1}`;
-  return toHits(rows.map((row) => {
-    const date = viewerDate(row.date, timeZone);
-    return {
-      kind: "nudge",
-      recordId: Number(row.id),
-      total_count: row.total_count,
-      groupId: null,
-      label: `Nudge from ${row.from_name} (${shortDate(String(date ?? ""))})`,
-      date,
-      fromId: Number(row.from_id),
-      fromName: row.from_name,
-      note: row.note,
-      untrusted: true,
-      seen: row.seen_at !== null,
-      groupName: row.group_name ?? null,
-    };
-  }));
-}
-
-async function searchFriendRequests(ctx: ToolContext, args: z.infer<typeof searchSchema>, cursor: SearchCursorPos | null): Promise<SearchPage> {
-  const text = likeEscape(args.query ?? null);
-  const timeZone = viewerTimeZone(ctx.timeZone);
-  const rows = await sql`
-    SELECT fr.id, fr.from_id, fr.to_id, u.id AS other_id, u.display_name, u.username,
-      CASE WHEN fr.to_id = ${ctx.viewerId} THEN 'incoming' ELSE 'outgoing' END AS direction,
-      to_char(fr.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS date,
-      COUNT(*) OVER() AS total_count
-    FROM friend_requests fr
-    JOIN users u ON u.id = CASE WHEN fr.to_id = ${ctx.viewerId} THEN fr.from_id ELSE fr.to_id END
-    WHERE (fr.from_id = ${ctx.viewerId} OR fr.to_id = ${ctx.viewerId})
-      AND (${text}::text IS NULL OR u.display_name ILIKE '%' || ${text} || '%' ESCAPE '\\'
-        OR u.username ILIKE '%' || ${text} || '%' ESCAPE '\\')
-      AND (${args.groupId ?? null}::bigint IS NULL)
-      AND (${args.personId ?? null}::bigint IS NULL OR u.id = ${args.personId ?? null})
-      AND (${args.from ?? null}::date IS NULL OR (fr.created_at AT TIME ZONE ${timeZone})::date >= ${args.from ?? null}::date)
-      AND (${args.to ?? null}::date IS NULL OR (fr.created_at AT TIME ZONE ${timeZone})::date <= ${args.to ?? null}::date)
-      AND (
-        ${cursor === null ? 1 : 0} = 1
-        OR (${cursor?.date ?? null}::date IS NULL AND fr.created_at IS NULL AND fr.id < ${cursor?.id ?? 0})
-        OR (${cursor?.date ?? null}::date IS NOT NULL AND (
-          (fr.created_at AT TIME ZONE ${timeZone})::date < ${cursor?.date ?? null}::date
-          OR ((fr.created_at AT TIME ZONE ${timeZone})::date = ${cursor?.date ?? null}::date AND fr.id < ${cursor?.id ?? 0})
-        ))
-      )
-    ORDER BY (fr.created_at AT TIME ZONE ${timeZone})::date DESC NULLS LAST, fr.id DESC
-    LIMIT ${args.limit + 1}`;
-  return toHits(rows.map((row) => {
-    const direction = String(row.direction);
-    return {
-      kind: "friend_request",
-      recordId: Number(row.id),
-      total_count: row.total_count,
-      groupId: null,
-      label: direction === "incoming"
-        ? `Friend request from ${row.display_name}`
-        : `Friend request to ${row.display_name}`,
+      groupId: Number(row.group_id),
+      label: `Adjustment: ${row.title}`,
       date: viewerDate(row.date, timeZone),
-      direction,
-      otherId: Number(row.other_id),
-      displayName: row.display_name,
+      title: row.title,
+      amountCents: Number(row.amount_cents),
+      currency: row.currency,
+      groupName: row.group_name,
+      allocations: row.allocations,
+    }))),
+  };
+}
+
+function planSearchGroups(ctx: ToolContext, args: z.infer<typeof searchSchema>, cursor: SearchCursorPos | null): PlannedQuery<SearchPage> {
+  const text = likeEscape(args.query ?? null);
+  return {
+    query: (tx) => tx`
+      SELECT g.id, g.name, g.currency,
+        COUNT(*) OVER() AS total_count
+      FROM groups g
+      JOIN group_members gm ON gm.group_id = g.id AND gm.user_id = ${ctx.viewerId}
+      WHERE (${text}::text IS NULL OR g.name ILIKE '%' || ${text} || '%' ESCAPE '\\')
+        AND (${args.groupId ?? null}::bigint IS NULL OR g.id = ${args.groupId ?? null})
+        AND (${args.personId ?? null}::bigint IS NULL OR EXISTS (
+          SELECT 1 FROM group_members them WHERE them.group_id = g.id AND them.user_id = ${args.personId ?? null}
+        ))
+        AND (${cursor === null ? 1 : 0} = 1 OR g.id < ${cursor?.id ?? 0})
+      ORDER BY g.id DESC
+      LIMIT ${args.limit + 1}`,
+    map: (rows) => toHits(rows.map((row) => ({
+      kind: "group",
+      recordId: Number(row.id),
+      total_count: row.total_count,
+      groupId: Number(row.id),
+      label: String(row.name),
+      date: null,
+      name: row.name,
+      currency: row.currency,
+    }))),
+  };
+}
+
+function planSearchPeople(ctx: ToolContext, args: z.infer<typeof searchSchema>, cursor: SearchCursorPos | null): PlannedQuery<SearchPage> {
+  const text = likeEscape(args.query ?? null);
+  return {
+    query: (tx) => tx`
+      SELECT u.id, u.display_name, u.username,
+        COUNT(*) OVER() AS total_count
+      FROM users u
+      WHERE u.id <> ${ctx.viewerId} AND u.deleted_at IS NULL
+        AND (${text}::text IS NULL OR u.display_name ILIKE '%' || ${text} || '%' ESCAPE '\\'
+          OR u.username ILIKE '%' || ${text} || '%' ESCAPE '\\')
+        AND (
+          EXISTS (
+            SELECT 1 FROM group_members mine
+            JOIN group_members theirs ON theirs.group_id = mine.group_id AND theirs.user_id = u.id
+            WHERE mine.user_id = ${ctx.viewerId}
+          )
+          OR EXISTS (
+            SELECT 1 FROM friendships f
+            WHERE f.user_a = LEAST(${ctx.viewerId}, u.id) AND f.user_b = GREATEST(${ctx.viewerId}, u.id)
+          )
+        )
+        AND (${args.groupId ?? null}::bigint IS NULL OR EXISTS (
+          SELECT 1 FROM group_members me WHERE me.group_id = ${args.groupId ?? null} AND me.user_id = ${ctx.viewerId}
+        ))
+        AND (${args.groupId ?? null}::bigint IS NULL OR EXISTS (
+          SELECT 1 FROM group_members gm WHERE gm.group_id = ${args.groupId ?? null} AND gm.user_id = u.id
+        ))
+        AND (${args.personId ?? null}::bigint IS NULL OR u.id = ${args.personId ?? null})
+        AND (${cursor === null ? 1 : 0} = 1 OR u.id < ${cursor?.id ?? 0})
+      ORDER BY u.id DESC
+      LIMIT ${args.limit + 1}`,
+    map: (rows) => toHits(rows.map((row) => ({
+      kind: "person",
+      recordId: Number(row.id),
+      total_count: row.total_count,
+      groupId: null,
+      label: String(row.display_name),
+      date: null,
+      name: row.display_name,
       username: row.username,
-    };
-  }));
+    }))),
+  };
+}
+
+function planSearchMessages(ctx: ToolContext, args: z.infer<typeof searchSchema>, cursor: SearchCursorPos | null): PlannedQuery<SearchPage> {
+  const text = likeEscape(args.query ?? null);
+  const timeZone = viewerTimeZone(ctx.timeZone);
+  return {
+    query: (tx) => tx`
+      SELECT m.id, m.channel, m.group_id, g.name AS group_name, m.sender_id, s.display_name AS sender_name,
+        COUNT(*) OVER() AS total_count,
+        left(m.body, 400) AS body, to_char(m.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS date,
+        CASE WHEN m.channel = 'dm' THEN CASE WHEN m.dm_a = ${ctx.viewerId} THEN m.dm_b ELSE m.dm_a END END AS friend_id,
+        other.display_name AS friend_name
+      FROM messages m
+      JOIN users s ON s.id = m.sender_id
+      LEFT JOIN groups g ON g.id = m.group_id
+      LEFT JOIN users other ON other.id = CASE WHEN m.channel = 'dm'
+        THEN CASE WHEN m.dm_a = ${ctx.viewerId} THEN m.dm_b ELSE m.dm_a END END
+      WHERE (
+          (m.channel = 'group' AND EXISTS (
+            SELECT 1 FROM group_members gm WHERE gm.group_id = m.group_id AND gm.user_id = ${ctx.viewerId}
+          ))
+          OR (m.channel = 'dm' AND (m.dm_a = ${ctx.viewerId} OR m.dm_b = ${ctx.viewerId})
+            AND EXISTS (SELECT 1 FROM friendships f WHERE f.user_a = m.dm_a AND f.user_b = m.dm_b))
+        )
+        AND (${text}::text IS NULL OR m.body ILIKE '%' || ${text} || '%' ESCAPE '\\'
+          OR s.display_name ILIKE '%' || ${text} || '%' ESCAPE '\\')
+        AND (${args.groupId ?? null}::bigint IS NULL OR m.group_id = ${args.groupId ?? null})
+        AND (${args.personId ?? null}::bigint IS NULL OR m.sender_id = ${args.personId ?? null}
+          OR (m.channel = 'dm' AND (m.dm_a = ${args.personId ?? null} OR m.dm_b = ${args.personId ?? null})))
+        AND (${args.from ?? null}::date IS NULL OR (m.created_at AT TIME ZONE ${timeZone})::date >= ${args.from ?? null}::date)
+        AND (${args.to ?? null}::date IS NULL OR (m.created_at AT TIME ZONE ${timeZone})::date <= ${args.to ?? null}::date)
+        AND (
+          ${cursor === null ? 1 : 0} = 1
+          OR (${cursor?.date ?? null}::date IS NULL AND m.created_at IS NULL AND m.id < ${cursor?.id ?? 0})
+          OR (${cursor?.date ?? null}::date IS NOT NULL AND (
+            (m.created_at AT TIME ZONE ${timeZone})::date < ${cursor?.date ?? null}::date
+            OR ((m.created_at AT TIME ZONE ${timeZone})::date = ${cursor?.date ?? null}::date AND m.id < ${cursor?.id ?? 0})
+          ))
+        )
+      ORDER BY (m.created_at AT TIME ZONE ${timeZone})::date DESC NULLS LAST, m.id DESC
+      LIMIT ${args.limit + 1}`,
+    map: (rows) => toHits(rows.map((row) => {
+      const groupId = row.group_id === null ? null : Number(row.group_id);
+      const date = viewerDate(row.date, timeZone);
+      const label = groupId !== null
+        ? `Message in ${row.group_name} (${shortDate(String(date ?? ""))})`
+        : `Message with ${row.friend_name} (${shortDate(String(date ?? ""))})`;
+      return {
+        kind: "message",
+        recordId: Number(row.id),
+        total_count: row.total_count,
+        groupId,
+        label,
+        date,
+        channel: row.channel,
+        senderId: Number(row.sender_id),
+        senderName: row.sender_name,
+        body: row.body,
+        untrusted: true,
+        friendId: row.friend_id === null ? null : Number(row.friend_id),
+        friendName: row.friend_name ?? null,
+        groupName: row.group_name ?? null,
+      };
+    })),
+  };
+}
+
+function planSearchComments(ctx: ToolContext, args: z.infer<typeof searchSchema>, cursor: SearchCursorPos | null): PlannedQuery<SearchPage> {
+  const text = likeEscape(args.query ?? null);
+  const timeZone = viewerTimeZone(ctx.timeZone);
+  return {
+    query: (tx) => tx`
+      SELECT c.id, c.expense_id, e.title AS expense_title, e.group_id, g.name AS group_name,
+        COUNT(*) OVER() AS total_count,
+        c.author_id, u.display_name AS author_name, left(c.body, 400) AS body,
+        to_char(c.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS date
+      FROM expense_comments c
+      JOIN expenses e ON e.id = c.expense_id
+      JOIN groups g ON g.id = e.group_id
+      JOIN users u ON u.id = c.author_id
+      JOIN group_members me ON me.group_id = e.group_id AND me.user_id = ${ctx.viewerId}
+      WHERE (${text}::text IS NULL OR c.body ILIKE '%' || ${text} || '%' ESCAPE '\\'
+          OR u.display_name ILIKE '%' || ${text} || '%' ESCAPE '\\'
+          OR e.title ILIKE '%' || ${text} || '%' ESCAPE '\\')
+        AND (${args.groupId ?? null}::bigint IS NULL OR e.group_id = ${args.groupId ?? null})
+        AND (${args.personId ?? null}::bigint IS NULL OR c.author_id = ${args.personId ?? null}
+          OR EXISTS (SELECT 1 FROM expense_shares es WHERE es.expense_id = e.id AND es.user_id = ${args.personId ?? null}))
+        AND (${args.from ?? null}::date IS NULL OR (c.created_at AT TIME ZONE ${timeZone})::date >= ${args.from ?? null}::date)
+        AND (${args.to ?? null}::date IS NULL OR (c.created_at AT TIME ZONE ${timeZone})::date <= ${args.to ?? null}::date)
+        AND (
+          ${cursor === null ? 1 : 0} = 1
+          OR (${cursor?.date ?? null}::date IS NULL AND c.created_at IS NULL AND c.id < ${cursor?.id ?? 0})
+          OR (${cursor?.date ?? null}::date IS NOT NULL AND (
+            (c.created_at AT TIME ZONE ${timeZone})::date < ${cursor?.date ?? null}::date
+            OR ((c.created_at AT TIME ZONE ${timeZone})::date = ${cursor?.date ?? null}::date AND c.id < ${cursor?.id ?? 0})
+          ))
+        )
+      ORDER BY (c.created_at AT TIME ZONE ${timeZone})::date DESC NULLS LAST, c.id DESC
+      LIMIT ${args.limit + 1}`,
+    map: (rows) => toHits(rows.map((row) => {
+      const date = viewerDate(row.date, timeZone);
+      return {
+        kind: "comment",
+        recordId: Number(row.id),
+        total_count: row.total_count,
+        groupId: Number(row.group_id),
+        label: `Comment on ${row.expense_title} (${shortDate(String(date ?? ""))})`,
+        date,
+        expenseId: Number(row.expense_id),
+        expenseTitle: row.expense_title,
+        authorId: Number(row.author_id),
+        authorName: row.author_name,
+        body: row.body,
+        untrusted: true,
+        groupName: row.group_name,
+      };
+    })),
+  };
+}
+
+function planSearchReceipts(ctx: ToolContext, args: z.infer<typeof searchSchema>, cursor: SearchCursorPos | null): PlannedQuery<SearchPage> {
+  const text = likeEscape(args.query ?? null);
+  const timeZone = viewerTimeZone(ctx.timeZone);
+  return {
+    query: (tx) => tx`
+      SELECT a.id, a.expense_id, e.title AS expense_title, e.group_id, g.name AS group_name,
+        COUNT(*) OVER() AS total_count,
+        a.filename, a.mime, length(a.data) AS size_bytes, to_char(a.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS date
+      FROM attachments a
+      JOIN expenses e ON e.id = a.expense_id
+      JOIN groups g ON g.id = e.group_id
+      JOIN group_members me ON me.group_id = e.group_id AND me.user_id = ${ctx.viewerId}
+      WHERE (${text}::text IS NULL OR a.filename ILIKE '%' || ${text} || '%' ESCAPE '\\'
+          OR a.mime ILIKE '%' || ${text} || '%' ESCAPE '\\'
+          OR e.title ILIKE '%' || ${text} || '%' ESCAPE '\\')
+        AND (${args.groupId ?? null}::bigint IS NULL OR e.group_id = ${args.groupId ?? null})
+        AND (${args.personId ?? null}::bigint IS NULL OR e.payer_id = ${args.personId ?? null})
+        AND (${args.from ?? null}::date IS NULL OR (a.created_at AT TIME ZONE ${timeZone})::date >= ${args.from ?? null}::date)
+        AND (${args.to ?? null}::date IS NULL OR (a.created_at AT TIME ZONE ${timeZone})::date <= ${args.to ?? null}::date)
+        AND (
+          ${cursor === null ? 1 : 0} = 1
+          OR (${cursor?.date ?? null}::date IS NULL AND a.created_at IS NULL AND a.id < ${cursor?.id ?? 0})
+          OR (${cursor?.date ?? null}::date IS NOT NULL AND (
+            (a.created_at AT TIME ZONE ${timeZone})::date < ${cursor?.date ?? null}::date
+            OR ((a.created_at AT TIME ZONE ${timeZone})::date = ${cursor?.date ?? null}::date AND a.id < ${cursor?.id ?? 0})
+          ))
+        )
+      ORDER BY (a.created_at AT TIME ZONE ${timeZone})::date DESC NULLS LAST, a.id DESC
+      LIMIT ${args.limit + 1}`,
+    map: (rows) => toHits(rows.map((row) => ({
+      kind: "receipt",
+      recordId: Number(row.id),
+      total_count: row.total_count,
+      groupId: Number(row.group_id),
+      label: `Receipt · ${row.filename}`,
+      date: viewerDate(row.date, timeZone),
+      expenseId: Number(row.expense_id),
+      expenseTitle: row.expense_title,
+      filename: row.filename,
+      mime: row.mime,
+      sizeBytes: Number(row.size_bytes),
+      untrusted: true,
+      groupName: row.group_name,
+    }))),
+  };
+}
+
+function planSearchRecurring(ctx: ToolContext, args: z.infer<typeof searchSchema>, cursor: SearchCursorPos | null): PlannedQuery<SearchPage> {
+  const text = likeEscape(args.query ?? null);
+  return {
+    query: (tx) => tx`
+      SELECT r.id, r.group_id, g.name AS group_name, r.title, r.amount_cents, r.currency,
+        COUNT(*) OVER() AS total_count,
+        r.payer_id, p.display_name AS payer_name, r.cadence, r.active, r.unit_id, gu.name AS unit_name,
+        r.category_id, c.name AS category_name, left(r.notes, 400) AS notes,
+        r.participant_ids,
+        to_char(r.next_date, 'YYYY-MM-DD') AS date
+      FROM recurring_expenses r
+      JOIN groups g ON g.id = r.group_id
+      JOIN users p ON p.id = r.payer_id
+      JOIN group_members me ON me.group_id = r.group_id AND me.user_id = ${ctx.viewerId}
+      LEFT JOIN group_units gu ON gu.id = r.unit_id
+      LEFT JOIN categories c ON c.id = r.category_id
+      WHERE (${text}::text IS NULL OR r.title ILIKE '%' || ${text} || '%' ESCAPE '\\'
+          OR r.notes ILIKE '%' || ${text} || '%' ESCAPE '\\'
+          OR gu.name ILIKE '%' || ${text} || '%' ESCAPE '\\'
+          OR c.name ILIKE '%' || ${text} || '%' ESCAPE '\\')
+        AND (${args.groupId ?? null}::bigint IS NULL OR r.group_id = ${args.groupId ?? null})
+        AND (${args.personId ?? null}::bigint IS NULL OR r.payer_id = ${args.personId ?? null}
+          OR ${args.personId ?? null} = ANY(r.participant_ids))
+        AND (${args.from ?? null}::date IS NULL OR r.next_date >= ${args.from ?? null}::date)
+        AND (${args.to ?? null}::date IS NULL OR r.next_date <= ${args.to ?? null}::date)
+        AND (
+          ${cursor === null ? 1 : 0} = 1
+          OR (${cursor?.date ?? null}::date IS NULL AND r.next_date IS NULL AND r.id < ${cursor?.id ?? 0})
+          OR (${cursor?.date ?? null}::date IS NOT NULL AND (
+            r.next_date < ${cursor?.date ?? null}::date
+            OR (r.next_date = ${cursor?.date ?? null}::date AND r.id < ${cursor?.id ?? 0})
+            OR r.next_date IS NULL
+          ))
+        )
+      ORDER BY r.next_date DESC NULLS LAST, r.id DESC
+      LIMIT ${args.limit + 1}`,
+    map: (rows) => toHits(rows.map((row) => ({
+      kind: "recurring",
+      recordId: Number(row.id),
+      total_count: row.total_count,
+      groupId: Number(row.group_id),
+      label: `${row.title} (${row.cadence}, ${row.active ? "active" : "stopped"})`,
+      date: row.date,
+      title: row.title,
+      amountCents: Number(row.amount_cents),
+      currency: row.currency,
+      payerId: Number(row.payer_id),
+      payerName: row.payer_name,
+      categoryId: row.category_id === null ? null : Number(row.category_id),
+      categoryName: row.category_name ?? null,
+      unitId: row.unit_id === null ? null : Number(row.unit_id),
+      unitName: row.unit_name ?? null,
+      participantIds: ((row.participant_ids as unknown[] | null) ?? []).map(Number),
+      notes: row.notes,
+      untrusted: true,
+      cadence: row.cadence,
+      active: Boolean(row.active),
+      groupName: row.group_name,
+    }))),
+  };
+}
+
+function planSearchUnits(ctx: ToolContext, args: z.infer<typeof searchSchema>, cursor: SearchCursorPos | null): PlannedQuery<SearchPage> {
+  const text = likeEscape(args.query ?? null);
+  const timeZone = viewerTimeZone(ctx.timeZone);
+  return {
+    query: (tx) => tx`
+      SELECT u.id, u.group_id, g.name AS group_name, u.name,
+        COUNT(*) OVER() AS total_count,
+        to_char(u.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS date
+      FROM group_units u
+      JOIN groups g ON g.id = u.group_id
+      JOIN group_members me ON me.group_id = u.group_id AND me.user_id = ${ctx.viewerId}
+      WHERE (${text}::text IS NULL OR u.name ILIKE '%' || ${text} || '%' ESCAPE '\\')
+        AND (${args.groupId ?? null}::bigint IS NULL OR u.group_id = ${args.groupId ?? null})
+        AND (${args.personId ?? null}::bigint IS NULL)
+        AND (${args.from ?? null}::date IS NULL OR (u.created_at AT TIME ZONE ${timeZone})::date >= ${args.from ?? null}::date)
+        AND (${args.to ?? null}::date IS NULL OR (u.created_at AT TIME ZONE ${timeZone})::date <= ${args.to ?? null}::date)
+        AND (
+          ${cursor === null ? 1 : 0} = 1
+          OR (${cursor?.date ?? null}::date IS NULL AND u.created_at IS NULL AND u.id < ${cursor?.id ?? 0})
+          OR (${cursor?.date ?? null}::date IS NOT NULL AND (
+            (u.created_at AT TIME ZONE ${timeZone})::date < ${cursor?.date ?? null}::date
+            OR ((u.created_at AT TIME ZONE ${timeZone})::date = ${cursor?.date ?? null}::date AND u.id < ${cursor?.id ?? 0})
+          ))
+        )
+      ORDER BY (u.created_at AT TIME ZONE ${timeZone})::date DESC NULLS LAST, u.id DESC
+      LIMIT ${args.limit + 1}`,
+    map: (rows) => toHits(rows.map((row) => ({
+      kind: "unit",
+      recordId: Number(row.id),
+      total_count: row.total_count,
+      groupId: Number(row.group_id),
+      label: `${row.name} (unit)`,
+      date: viewerDate(row.date, timeZone),
+      name: row.name,
+      groupName: row.group_name,
+    }))),
+  };
+}
+
+function planSearchActivity(ctx: ToolContext, args: z.infer<typeof searchSchema>, cursor: SearchCursorPos | null): PlannedQuery<SearchPage> {
+  const text = likeEscape(args.query ?? null);
+  const timeZone = viewerTimeZone(ctx.timeZone);
+  return {
+    query: (tx) => tx`
+      SELECT a.id, a.group_id, g.name AS group_name, a.actor_id, u.display_name AS actor_name,
+        COUNT(*) OVER() AS total_count,
+        a.type, a.summary, left(a.summary, 300) AS summary_short,
+        to_char(a.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS date
+      FROM activity a
+      JOIN users u ON u.id = a.actor_id
+      LEFT JOIN groups g ON g.id = a.group_id
+      WHERE (
+          a.group_id IN (SELECT group_id FROM group_members WHERE user_id = ${ctx.viewerId})
+          OR (a.group_id IS NULL AND a.actor_id = ${ctx.viewerId})
+          OR (a.group_id IS NULL AND a.data->'visibleUserIds' ? ${ctx.viewerId}::text)
+        )
+        AND (${text}::text IS NULL OR a.summary ILIKE '%' || ${text} || '%' ESCAPE '\\'
+          OR u.display_name ILIKE '%' || ${text} || '%' ESCAPE '\\'
+          OR a.type ILIKE '%' || ${text} || '%' ESCAPE '\\')
+        AND (${args.groupId ?? null}::bigint IS NULL OR a.group_id = ${args.groupId ?? null})
+        AND (${args.personId ?? null}::bigint IS NULL OR a.actor_id = ${args.personId ?? null})
+        AND (${args.from ?? null}::date IS NULL OR (a.created_at AT TIME ZONE ${timeZone})::date >= ${args.from ?? null}::date)
+        AND (${args.to ?? null}::date IS NULL OR (a.created_at AT TIME ZONE ${timeZone})::date <= ${args.to ?? null}::date)
+        AND (
+          ${cursor === null ? 1 : 0} = 1
+          OR (${cursor?.date ?? null}::date IS NULL AND a.created_at IS NULL AND a.id < ${cursor?.id ?? 0})
+          OR (${cursor?.date ?? null}::date IS NOT NULL AND (
+            (a.created_at AT TIME ZONE ${timeZone})::date < ${cursor?.date ?? null}::date
+            OR ((a.created_at AT TIME ZONE ${timeZone})::date = ${cursor?.date ?? null}::date AND a.id < ${cursor?.id ?? 0})
+          ))
+        )
+      ORDER BY (a.created_at AT TIME ZONE ${timeZone})::date DESC NULLS LAST, a.id DESC
+      LIMIT ${args.limit + 1}`,
+    map: (rows) => toHits(rows.map((row) => {
+      const date = viewerDate(row.date, timeZone);
+      return {
+        kind: "activity",
+        recordId: Number(row.id),
+        total_count: row.total_count,
+        groupId: row.group_id === null ? null : Number(row.group_id),
+        label: `Activity: ${String(row.summary).slice(0, 80)} (${shortDate(String(date ?? ""))})`,
+        date,
+        type: row.type,
+        summary: row.summary_short,
+        untrusted: true,
+        actorId: Number(row.actor_id),
+        actorName: row.actor_name,
+        groupName: row.group_name ?? null,
+      };
+    })),
+  };
+}
+
+function planSearchNotifications(ctx: ToolContext, args: z.infer<typeof searchSchema>, cursor: SearchCursorPos | null): PlannedQuery<SearchPage> {
+  const text = likeEscape(args.query ?? null);
+  const timeZone = viewerTimeZone(ctx.timeZone);
+  return {
+    query: (tx) => tx`
+      SELECT n.id, n.group_id, g.name AS group_name, n.peer_id, n.category, n.type,
+        COUNT(*) OVER() AS total_count,
+        left(n.title, 200) AS title, left(n.body, 400) AS body, n.read_at,
+        to_char(n.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS date
+      FROM notifications n
+      LEFT JOIN groups g ON g.id = n.group_id
+      WHERE n.user_id = ${ctx.viewerId} AND notification_visible(n)
+        AND (${text}::text IS NULL OR n.title ILIKE '%' || ${text} || '%' ESCAPE '\\'
+          OR n.body ILIKE '%' || ${text} || '%' ESCAPE '\\')
+        AND (${args.groupId ?? null}::bigint IS NULL OR n.group_id = ${args.groupId ?? null})
+        AND (${args.personId ?? null}::bigint IS NULL OR n.peer_id = ${args.personId ?? null})
+        AND (${args.from ?? null}::date IS NULL OR (n.created_at AT TIME ZONE ${timeZone})::date >= ${args.from ?? null}::date)
+        AND (${args.to ?? null}::date IS NULL OR (n.created_at AT TIME ZONE ${timeZone})::date <= ${args.to ?? null}::date)
+        AND (
+          ${cursor === null ? 1 : 0} = 1
+          OR (${cursor?.date ?? null}::date IS NULL AND n.created_at IS NULL AND n.id < ${cursor?.id ?? 0})
+          OR (${cursor?.date ?? null}::date IS NOT NULL AND (
+            (n.created_at AT TIME ZONE ${timeZone})::date < ${cursor?.date ?? null}::date
+            OR ((n.created_at AT TIME ZONE ${timeZone})::date = ${cursor?.date ?? null}::date AND n.id < ${cursor?.id ?? 0})
+          ))
+        )
+      ORDER BY (n.created_at AT TIME ZONE ${timeZone})::date DESC NULLS LAST, n.id DESC
+      LIMIT ${args.limit + 1}`,
+    map: (rows) => toHits(rows.map((row) => {
+      const date = viewerDate(row.date, timeZone);
+      return {
+        kind: "notification",
+        recordId: Number(row.id),
+        total_count: row.total_count,
+        groupId: null,
+        label: `${row.title} (${shortDate(String(date ?? ""))})`,
+        date,
+        title: row.title,
+        body: row.body,
+        untrusted: true,
+        category: row.category,
+        type: row.type,
+        read: row.read_at !== null,
+        groupName: row.group_name ?? null,
+      };
+    })),
+  };
+}
+
+function planSearchNudges(ctx: ToolContext, args: z.infer<typeof searchSchema>, cursor: SearchCursorPos | null): PlannedQuery<SearchPage> {
+  const text = likeEscape(args.query ?? null);
+  const timeZone = viewerTimeZone(ctx.timeZone);
+  return {
+    query: (tx) => tx`
+      SELECT n.id, n.group_id, g.name AS group_name, n.from_id, u.display_name AS from_name,
+        COUNT(*) OVER() AS total_count,
+        left(n.note, 300) AS note, n.seen_at,
+        to_char(n.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS date
+      FROM nudges n
+      JOIN users u ON u.id = n.from_id
+      LEFT JOIN groups g ON g.id = n.group_id
+      WHERE n.to_id = ${ctx.viewerId}
+        AND (${text}::text IS NULL OR n.note ILIKE '%' || ${text} || '%' ESCAPE '\\'
+          OR u.display_name ILIKE '%' || ${text} || '%' ESCAPE '\\')
+        AND (${args.groupId ?? null}::bigint IS NULL OR n.group_id = ${args.groupId ?? null})
+        AND (${args.personId ?? null}::bigint IS NULL OR n.from_id = ${args.personId ?? null})
+        AND (${args.from ?? null}::date IS NULL OR (n.created_at AT TIME ZONE ${timeZone})::date >= ${args.from ?? null}::date)
+        AND (${args.to ?? null}::date IS NULL OR (n.created_at AT TIME ZONE ${timeZone})::date <= ${args.to ?? null}::date)
+        AND (
+          ${cursor === null ? 1 : 0} = 1
+          OR (${cursor?.date ?? null}::date IS NULL AND n.created_at IS NULL AND n.id < ${cursor?.id ?? 0})
+          OR (${cursor?.date ?? null}::date IS NOT NULL AND (
+            (n.created_at AT TIME ZONE ${timeZone})::date < ${cursor?.date ?? null}::date
+            OR ((n.created_at AT TIME ZONE ${timeZone})::date = ${cursor?.date ?? null}::date AND n.id < ${cursor?.id ?? 0})
+          ))
+        )
+      ORDER BY (n.created_at AT TIME ZONE ${timeZone})::date DESC NULLS LAST, n.id DESC
+      LIMIT ${args.limit + 1}`,
+    map: (rows) => toHits(rows.map((row) => {
+      const date = viewerDate(row.date, timeZone);
+      return {
+        kind: "nudge",
+        recordId: Number(row.id),
+        total_count: row.total_count,
+        groupId: null,
+        label: `Nudge from ${row.from_name} (${shortDate(String(date ?? ""))})`,
+        date,
+        fromId: Number(row.from_id),
+        fromName: row.from_name,
+        note: row.note,
+        untrusted: true,
+        seen: row.seen_at !== null,
+        groupName: row.group_name ?? null,
+      };
+    })),
+  };
+}
+
+function planSearchFriendRequests(ctx: ToolContext, args: z.infer<typeof searchSchema>, cursor: SearchCursorPos | null): PlannedQuery<SearchPage> {
+  const text = likeEscape(args.query ?? null);
+  const timeZone = viewerTimeZone(ctx.timeZone);
+  return {
+    query: (tx) => tx`
+      SELECT fr.id, fr.from_id, fr.to_id, u.id AS other_id, u.display_name, u.username,
+        CASE WHEN fr.to_id = ${ctx.viewerId} THEN 'incoming' ELSE 'outgoing' END AS direction,
+        to_char(fr.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS date,
+        COUNT(*) OVER() AS total_count
+      FROM friend_requests fr
+      JOIN users u ON u.id = CASE WHEN fr.to_id = ${ctx.viewerId} THEN fr.from_id ELSE fr.to_id END
+      WHERE (fr.from_id = ${ctx.viewerId} OR fr.to_id = ${ctx.viewerId})
+        AND (${text}::text IS NULL OR u.display_name ILIKE '%' || ${text} || '%' ESCAPE '\\'
+          OR u.username ILIKE '%' || ${text} || '%' ESCAPE '\\')
+        AND (${args.groupId ?? null}::bigint IS NULL)
+        AND (${args.personId ?? null}::bigint IS NULL OR u.id = ${args.personId ?? null})
+        AND (${args.from ?? null}::date IS NULL OR (fr.created_at AT TIME ZONE ${timeZone})::date >= ${args.from ?? null}::date)
+        AND (${args.to ?? null}::date IS NULL OR (fr.created_at AT TIME ZONE ${timeZone})::date <= ${args.to ?? null}::date)
+        AND (
+          ${cursor === null ? 1 : 0} = 1
+          OR (${cursor?.date ?? null}::date IS NULL AND fr.created_at IS NULL AND fr.id < ${cursor?.id ?? 0})
+          OR (${cursor?.date ?? null}::date IS NOT NULL AND (
+            (fr.created_at AT TIME ZONE ${timeZone})::date < ${cursor?.date ?? null}::date
+            OR ((fr.created_at AT TIME ZONE ${timeZone})::date = ${cursor?.date ?? null}::date AND fr.id < ${cursor?.id ?? 0})
+          ))
+        )
+      ORDER BY (fr.created_at AT TIME ZONE ${timeZone})::date DESC NULLS LAST, fr.id DESC
+      LIMIT ${args.limit + 1}`,
+    map: (rows) => toHits(rows.map((row) => {
+      const direction = String(row.direction);
+      return {
+        kind: "friend_request",
+        recordId: Number(row.id),
+        total_count: row.total_count,
+        groupId: null,
+        label: direction === "incoming"
+          ? `Friend request from ${row.display_name}`
+          : `Friend request to ${row.display_name}`,
+        date: viewerDate(row.date, timeZone),
+        direction,
+        otherId: Number(row.other_id),
+        displayName: row.display_name,
+        username: row.username,
+      };
+    })),
+  };
 }
 
 function hitSubjects(ctx: ToolContext, hit: SearchHit): EvidenceSubject[] {
@@ -1644,78 +1702,105 @@ function subjectPerson(ctx: ToolContext, id: number, name: string, username: str
   });
 }
 
-async function loadExpenseShares(ctx: ToolContext, subjects: EvidenceSubject[]): Promise<EvidenceSubject[]> {
-  const expenseIds = subjects
-    .filter((subject): subject is Extract<EvidenceSubject, { kind: "record" }> => subject.kind === "record" && subject.recordKind === "expense")
-    .map((subject) => subject.recordId);
-  if (expenseIds.length === 0) return subjects;
-  if (expenseIds.length > 5) return subjects;
-  const shareRows = (await sql`
-    SELECT es.expense_id, es.user_id, es.share_cents
-    FROM expense_shares es
-    WHERE es.expense_id = ANY(${expenseIds}::bigint[])
-    ORDER BY es.expense_id, es.user_id`) ?? [];
-  const peopleIds = [...new Set([
-    ...shareRows.map((row) => Number(row.user_id)),
-    ...subjects.filter((subject) => subject.kind === "record").map((subject) => subject.payer?.id ?? 0),
-  ])].filter((id) => id > 0);
-  const userRows = peopleIds.length === 0
-    ? []
-    : (await sql`SELECT id, display_name, username FROM users WHERE id = ANY(${peopleIds}::bigint[])`) ?? [];
-  const users = new Map<number, { name: string; username: string | null }>(userRows.map((row) => [Number(row.id), {
-    name: String(row.display_name),
-    username: typeof row.username === "string" ? row.username : ctx.memberUsernames?.get(Number(row.id)) ?? null,
-  }]));
-  const payerRows = (await sql`
-    SELECT e.id, e.payer_id, u.display_name, u.username
-    FROM expenses e JOIN users u ON u.id = e.payer_id
-    WHERE e.id = ANY(${expenseIds}::bigint[])`) ?? [];
-  const payerByExpense = new Map<number, { id: number; name: string; username: string | null }>();
-  for (const row of payerRows) {
-    const payer = {
-      id: Number(row.payer_id),
-      name: String(row.display_name),
-      username: typeof row.username === "string" ? row.username : ctx.memberUsernames?.get(Number(row.payer_id)) ?? null,
-    };
-    payerByExpense.set(Number(row.id), payer);
-    if (!users.has(payer.id)) users.set(payer.id, { name: payer.name, username: payer.username });
+async function hydrateExpenseSubjects(
+  ctx: ToolContext,
+  subjects: EvidenceSubject[],
+  ids: number[],
+): Promise<EvidenceSubject[]> {
+  const unique = [...new Set(ids)];
+  if (unique.length === 0) return subjects;
+  const targetSet = new Set(unique);
+  const rows = (await sql`
+    SELECT e.id AS expense_id, e.payer_id, p.display_name AS payer_name, p.username AS payer_username,
+      es.user_id AS share_user_id, u.display_name AS share_name, u.username AS share_username, es.share_cents
+    FROM expenses e
+    JOIN users p ON p.id = e.payer_id
+    LEFT JOIN expense_shares es ON es.expense_id = e.id
+    LEFT JOIN users u ON u.id = es.user_id
+    WHERE e.id = ANY(${unique}::bigint[])
+    ORDER BY e.id, es.user_id`) ?? [];
+  const users = new Map<number, { name: string; username: string | null }>();
+  const payers = new Map<number, { id: number; name: string; username: string | null }>();
+  const rawShares = new Map<number, { userId: number; name: string; username: string | null; cents: number }[]>();
+  for (const subject of subjects) {
+    if (subject.kind === "record" && subject.recordKind === "expense" && targetSet.has(subject.recordId) && subject.payer) {
+      users.set(subject.payer.id, {
+        name: subject.payer.name,
+        username: subject.payer.username ?? ctx.memberUsernames?.get(subject.payer.id) ?? null,
+      });
+    }
+  }
+  for (const row of rows) {
+    const expenseId = Number(row.expense_id);
+    const payerId = Number(row.payer_id);
+    if (!Number.isSafeInteger(expenseId) || !Number.isSafeInteger(payerId) || typeof row.payer_name !== "string") continue;
+    if (!payers.has(expenseId)) {
+      const payer = {
+        id: payerId,
+        name: String(row.payer_name),
+        username: typeof row.payer_username === "string"
+          ? row.payer_username
+          : ctx.memberUsernames?.get(payerId) ?? null,
+      };
+      payers.set(expenseId, payer);
+      users.set(payerId, { name: payer.name, username: payer.username });
+    }
+    if (row.share_user_id === null || row.share_user_id === undefined || row.share_cents === null) continue;
+    const userId = Number(row.share_user_id);
+    const name = typeof row.share_name === "string" ? row.share_name : `Member ${userId}`;
+    const username = typeof row.share_username === "string"
+      ? row.share_username
+      : ctx.memberUsernames?.get(userId) ?? null;
+    if (!users.has(userId)) users.set(userId, { name, username });
+    const list = rawShares.get(expenseId) ?? [];
+    list.push({ userId, name, username, cents: Number(row.share_cents) });
+    rawShares.set(expenseId, list);
   }
   const duplicates = duplicateNames(ctx, [...users.entries()].map(([id, user]) => ({ id, name: user.name })));
   const sharesByExpense = new Map<number, EvidenceShare[]>();
-  for (const row of shareRows) {
-    const expenseId = Number(row.expense_id);
-    const userId = Number(row.user_id);
-    const user = users.get(userId);
-    const list = sharesByExpense.get(expenseId) ?? [];
-    list.push({
-      person: evidencePerson({
-        id: userId,
-        name: user?.name ?? `Member ${userId}`,
-        username: user?.username ?? null,
-        sameName: duplicates.has(user?.name ?? ""),
-      }),
-      cents: Number(row.share_cents),
-    });
-    sharesByExpense.set(expenseId, list);
+  for (const [expenseId, entries] of rawShares.entries()) {
+    sharesByExpense.set(expenseId, entries.map((entry) => {
+      const user = users.get(entry.userId);
+      const name = user?.name ?? entry.name;
+      return {
+        person: evidencePerson({
+          id: entry.userId,
+          name,
+          username: user?.username ?? entry.username,
+          sameName: duplicates.has(name),
+        }),
+        cents: entry.cents,
+      };
+    }));
   }
   return subjects.map((subject) => {
-    if (subject.kind !== "record" || subject.recordKind !== "expense") return subject;
-    const payerFallback = payerByExpense.get(subject.recordId);
-    const payerId = subject.payer?.id ?? payerFallback?.id ?? null;
+    if (subject.kind !== "record" || subject.recordKind !== "expense" || !targetSet.has(subject.recordId)) return subject;
+    const payer = payers.get(subject.recordId);
+    const payerId = payer?.id ?? subject.payer?.id ?? null;
     const payerUser = payerId !== null ? users.get(payerId) : null;
+    const payerName = payer?.name ?? payerUser?.name ?? subject.payer?.name ?? (payerId !== null ? `Member ${payerId}` : "");
     return {
       ...subject,
       payer: payerId !== null
         ? evidencePerson({
           id: payerId,
-          name: payerUser?.name ?? subject.payer?.name ?? payerFallback?.name ?? `Member ${payerId}`,
-          username: payerUser?.username ?? null,
-          sameName: duplicates.has(payerUser?.name ?? subject.payer?.name ?? ""),
+          name: payerName,
+          username: payer?.username ?? payerUser?.username ?? subject.payer?.username ?? null,
+          sameName: duplicates.has(payerName),
         })
         : null,
-      shares: sharesByExpense.get(subject.recordId) ?? [],
+      shares: sharesByExpense.get(subject.recordId) ?? subject.shares,
     };
   });
+}
+
+async function loadExpenseShares(ctx: ToolContext, subjects: EvidenceSubject[]): Promise<EvidenceSubject[]> {
+  const expenseIds = subjects
+    .filter((subject): subject is Extract<EvidenceSubject, { kind: "record" }> =>
+      subject.kind === "record" && subject.recordKind === "expense")
+    .map((subject) => subject.recordId);
+  if (expenseIds.length === 0 || expenseIds.length > 5) return subjects;
+  return hydrateExpenseSubjects(ctx, subjects, expenseIds);
 }
 
 export async function hydrateSelectedSubjects(
@@ -1724,58 +1809,12 @@ export async function hydrateSelectedSubjects(
 ): Promise<EvidenceSubject[]> {
   const ids = subjects
     .filter((subject): subject is Extract<EvidenceSubject, { kind: "record" }> =>
-      subject.kind === "record" && subject.recordKind === "expense")
+      subject.kind === "record" &&
+      subject.recordKind === "expense" &&
+      (subject.payer === null || subject.shares.length === 0))
     .map((subject) => subject.recordId);
   if (ids.length === 0) return subjects;
-  const rows = (await sql`
-    SELECT e.id AS expense_id, e.payer_id, p.display_name AS payer_name, p.username AS payer_username,
-      es.user_id AS share_user_id, u.display_name AS share_name, u.username AS share_username, es.share_cents
-    FROM expenses e
-    JOIN users p ON p.id = e.payer_id
-    LEFT JOIN expense_shares es ON es.expense_id = e.id
-    LEFT JOIN users u ON u.id = es.user_id
-    WHERE e.id = ANY(${ids}::bigint[])
-    ORDER BY e.id, es.user_id`) ?? [];
-  const payers = new Map<number, { id: number; name: string; username: string | null }>();
-  const shares = new Map<number, EvidenceShare[]>();
-  for (const row of rows) {
-    const expenseId = Number(row.expense_id);
-    const payerId = Number(row.payer_id);
-    if (!Number.isSafeInteger(expenseId) || !Number.isSafeInteger(payerId) || typeof row.payer_name !== "string") continue;
-    if (!payers.has(expenseId)) {
-      payers.set(expenseId, {
-        id: payerId,
-        name: String(row.payer_name),
-        username: typeof row.payer_username === "string"
-          ? row.payer_username
-          : ctx.memberUsernames?.get(payerId) ?? null,
-      });
-    }
-    if (row.share_user_id === null || row.share_user_id === undefined || row.share_cents === null) continue;
-    const userId = Number(row.share_user_id);
-    const list = shares.get(expenseId) ?? [];
-    list.push({
-      person: subjectPerson(
-        ctx,
-        userId,
-        typeof row.share_name === "string" ? row.share_name : `Member ${userId}`,
-        typeof row.share_username === "string" ? row.share_username : null
-      ),
-      cents: Number(row.share_cents),
-    });
-    shares.set(expenseId, list);
-  }
-  return subjects.map((subject) => {
-    if (subject.kind !== "record" || subject.recordKind !== "expense") return subject;
-    const payer = payers.get(subject.recordId);
-    return {
-      ...subject,
-      payer: payer
-        ? subjectPerson(ctx, payer.id, payer.name, payer.username)
-        : subject.payer,
-      shares: shares.get(subject.recordId) ?? subject.shares,
-    };
-  });
+  return hydrateExpenseSubjects(ctx, subjects, ids);
 }
 
 const SEARCH_RESULT_CHAR_CAP = 8_000;
@@ -1823,23 +1862,28 @@ async function searchRecords(ctx: ToolContext, args: z.infer<typeof searchSchema
   const positions = afterToken
     ? positionsFromAfter(afterToken, kinds)
     : null;
+  const plans: PlannedQuery<SearchPage>[] = [];
   for (const kind of kinds) {
     const position = positions ? positions.get(kind) ?? null : null;
     if (position === "done") continue;
-    const result = kind === "expense" ? await searchExpenses(ctx, args, position)
-      : kind === "payment" ? await searchPayments(ctx, args, position)
-        : kind === "adjustment" ? await searchAdjustments(ctx, args, position)
-          : kind === "group" ? await searchGroups(ctx, args, position)
-            : kind === "person" ? await searchPeople(ctx, args, position)
-              : kind === "message" ? await searchMessages(ctx, args, position)
-                : kind === "comment" ? await searchComments(ctx, args, position)
-                  : kind === "receipt" ? await searchReceipts(ctx, args, position)
-                    : kind === "recurring" ? await searchRecurring(ctx, args, position)
-                      : kind === "unit" ? await searchUnits(ctx, args, position)
-                        : kind === "activity" ? await searchActivity(ctx, args, position)
-                          : kind === "notification" ? await searchNotifications(ctx, args, position)
-                            : kind === "nudge" ? await searchNudges(ctx, args, position)
-                              : await searchFriendRequests(ctx, args, position);
+    const plan = kind === "expense" ? planSearchExpenses(ctx, args, position)
+      : kind === "payment" ? planSearchPayments(ctx, args, position)
+        : kind === "adjustment" ? planSearchAdjustments(ctx, args, position)
+          : kind === "group" ? planSearchGroups(ctx, args, position)
+            : kind === "person" ? planSearchPeople(ctx, args, position)
+              : kind === "message" ? planSearchMessages(ctx, args, position)
+                : kind === "comment" ? planSearchComments(ctx, args, position)
+                  : kind === "receipt" ? planSearchReceipts(ctx, args, position)
+                    : kind === "recurring" ? planSearchRecurring(ctx, args, position)
+                      : kind === "unit" ? planSearchUnits(ctx, args, position)
+                        : kind === "activity" ? planSearchActivity(ctx, args, position)
+                          : kind === "notification" ? planSearchNotifications(ctx, args, position)
+                            : kind === "nudge" ? planSearchNudges(ctx, args, position)
+                              : planSearchFriendRequests(ctx, args, position);
+    plans.push(plan);
+  }
+  const pages = await executePlannedReads(plans);
+  for (const result of pages) {
     hits.push(...result.hits);
     refs.push(...result.refs);
     computedTotal += result.total;
@@ -1963,15 +2007,15 @@ function summarySearchArgs(args: z.infer<typeof summarizeSchema>, kind: z.infer<
   } as z.infer<typeof searchSchema>;
 }
 
-async function summarizeExpenses(
+function planSummarizeExpenses(
   ctx: ToolContext,
   args: z.infer<typeof summarizeSchema>,
   searchArgs: z.infer<typeof searchSchema>
-): Promise<SummaryPart> {
+): PlannedQuery<SummaryPart> {
   const filter = expenseFilter(ctx, searchArgs, null);
   const viewer = `$${filter.values.length + 1}`;
   const measure = args.measure === "your_share" ? "COALESCE(es.share_cents, 0)" : "e.amount_cents";
-  const rows = await runQuery<Record<string, unknown>>(`
+  const text = `
     WITH matched AS (
       SELECT e.id, e.title, to_char(e.expense_date, 'YYYY-MM-DD') AS date, e.amount_cents,
         e.currency, e.group_id, g.name AS group_name, ${measure} AS measure_cents,
@@ -1993,20 +2037,23 @@ async function summarizeExpenses(
       ) s) AS sample,
       (SELECT COALESCE(jsonb_agg(r ORDER BY r.date DESC NULLS LAST, r.id DESC), '[]'::jsonb) FROM (
         SELECT id, title, date, amount_cents, measure_cents, currency, group_id, group_name, has_share FROM matched
-      ) r) AS all_refs`,
-  [...filter.values, ctx.viewerId]);
-  return summaryPart(rows[0], "expense", ctx.viewerId);
+      ) r) AS all_refs`;
+  const values = [...filter.values, ctx.viewerId];
+  return {
+    query: (tx) => buildParameterizedQuery(tx, text, values),
+    map: (rows) => summaryPart(rows[0], "expense", ctx.viewerId),
+  };
 }
 
-async function summarizePayments(
+function planSummarizePayments(
   ctx: ToolContext,
   args: z.infer<typeof summarizeSchema>,
   searchArgs: z.infer<typeof searchSchema>
-): Promise<SummaryPart> {
+): PlannedQuery<SummaryPart> {
   const filter = paymentFilter(ctx, searchArgs, null);
   const viewer = `$${filter.values.length + 1}`;
   const shareClause = args.measure === "your_share" ? `AND (s.payer_id = ${viewer} OR s.recipient_id = ${viewer})` : "";
-  const rows = await runQuery<Record<string, unknown>>(`
+  const text = `
     WITH matched AS (
       SELECT s.id, s.payer_id, p.display_name AS payer_name, s.recipient_id, r.display_name AS recipient_name,
         to_char(s.settled_date, 'YYYY-MM-DD') AS date, s.amount_cents, s.currency, s.group_id, g.name AS group_name,
@@ -2028,9 +2075,12 @@ async function summarizePayments(
       ) s) AS sample,
       (SELECT COALESCE(jsonb_agg(r ORDER BY r.date DESC NULLS LAST, r.id DESC), '[]'::jsonb) FROM (
         SELECT id, payer_id, payer_name, recipient_id, recipient_name, date, amount_cents, measure_cents, currency, group_id, group_name FROM matched
-      ) r) AS all_refs`,
-  [...filter.values, ctx.viewerId]);
-  return summaryPart(rows[0], "payment", ctx.viewerId);
+      ) r) AS all_refs`;
+  const values = [...filter.values, ctx.viewerId];
+  return {
+    query: (tx) => buildParameterizedQuery(tx, text, values),
+    map: (rows) => summaryPart(rows[0], "payment", ctx.viewerId),
+  };
 }
 
 function summaryPart(row: Record<string, unknown> | undefined, kind: "expense" | "payment", viewerId: number): SummaryPart {
@@ -2385,9 +2435,10 @@ async function summarizePaidBy(ctx: ToolContext, args: z.infer<typeof summarizeS
 async function summarizeRecords(ctx: ToolContext, args: z.infer<typeof summarizeSchema>): Promise<ToolOutcome> {
   if (args.measure === "paid_by") return summarizePaidBy(ctx, args);
   const searchArgs = summarySearchArgs(args, "all");
-  const parts: SummaryPart[] = [];
-  if (args.kind !== "payment") parts.push(await summarizeExpenses(ctx, args, searchArgs));
-  if (args.kind !== "expense") parts.push(await summarizePayments(ctx, args, searchArgs));
+  const summaryPlans: PlannedQuery<SummaryPart>[] = [];
+  if (args.kind !== "payment") summaryPlans.push(planSummarizeExpenses(ctx, args, searchArgs));
+  if (args.kind !== "expense") summaryPlans.push(planSummarizePayments(ctx, args, searchArgs));
+  const parts = await executePlannedReads(summaryPlans);
   const byCurrency = new Map<string, { count: number; totalCents: number }>();
   const shareCounts = new Map<string, number>();
   const currencyRefs = new Map<string, string[]>();

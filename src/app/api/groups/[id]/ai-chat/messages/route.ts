@@ -1,35 +1,28 @@
 import { randomUUID } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { ApiError, badRequest, handler } from "@/lib/api";
-import { requireUser } from "@/lib/auth";
+import { requireSessionToken, requireUser } from "@/lib/auth";
 import { parseGroupId } from "@/lib/groups";
 import { attachmentBytesMatchMime, safeAttachmentFilename } from "@/lib/attachments";
 import { DomainError } from "@/lib/errors";
 import {
   buildRouterMessages,
   viewerToday,
-  MAX_HISTORY_MESSAGES,
   MAX_USER_MESSAGE_CHARS,
 } from "@/lib/ai-expense-prompt";
 import { viewerTimeZone } from "@/lib/viewer-time";
 import { RouterError, type RouterMeta } from "@/lib/ai-router";
-import { compactionConfig, maybeCompactConversation } from "@/lib/ai-chat-compaction";
 import {
   AI_CHAT_CLAIM_TTL_MS,
-  appendMessage,
-  claimUserMessage,
-  ensureConversation,
   finalizeAssistantReply,
   findClientRequestReply,
-  insertChatAttachment,
+  insertChatAttachments,
   loadActiveDraft,
-  loadAiChatContext,
-  loadConversationMessages,
-  loadRouterWindow,
-  loadStoredRequest,
+  loadAiChatTurnEntryForToken,
+  loadPreRouterState,
+  loadTurnResponse,
   requireAiChatGroup,
-  storedRequestMatches,
-  type ClaimResult,
+  startAiChatUserTurn,
 } from "@/lib/ai-expense-chat";
 import { runToolLoop, type ToolAudit } from "@/lib/ai-tool-loop";
 import {
@@ -57,12 +50,13 @@ import {
   mergeSourceRefs,
   mergeMessageLinks,
   namedRecordLinks,
+  parseRef,
   refInfo,
   renderAnswerMarkers,
   resolveStoredSourceRefs,
   sourceRefsAccessible,
-  sourceRefsToRefInfos,
   sourceRefKey,
+  type RefInfo,
   type RefKind,
   type SourceRef,
 } from "@/lib/ai-answer-links";
@@ -116,9 +110,11 @@ function missingAttachments(
 }
 
 export const POST = handler(async (req: NextRequest, { params }: Ctx) => {
-  const user = await requireUser();
-  const groupId = parseGroupId((await params).id);
-  const group = await requireAiChatGroup(groupId, user.id);
+  const token = await requireSessionToken();
+  const rawId = (await params).id;
+  if (!Number.isInteger(Number(rawId))) await requireUser();
+  const groupId = parseGroupId(rawId);
+  const { user, group, context } = await loadAiChatTurnEntryForToken(token, groupId);
 
   const contentLength = Number(req.headers.get("content-length") ?? 0);
   if (Number.isFinite(contentLength) && contentLength > MAX_REQUEST_BYTES) {
@@ -176,51 +172,38 @@ export const POST = handler(async (req: NextRequest, { params }: Ctx) => {
 
   if (!process.env.MROUTER_PASSWORD) throw new ApiError("AI chat is temporarily unavailable.", 503);
 
-  const conversationId = await ensureConversation(groupId, user.id);
   const messageBody = text || "Receipt attached";
-  let userMessageId: number;
-  let attemptToken: string | null = null;
-  let claimedThisAttempt = true;
-  let storedRequest: Awaited<ReturnType<typeof loadStoredRequest>> = null;
-  if (clientRequestId) {
-    storedRequest = await loadStoredRequest(conversationId, clientRequestId);
-    if (storedRequest && !storedRequestMatches(storedRequest, messageBody, receipts)) {
-      throw new DomainError("This request was already sent with different content.", 409);
-    }
-    attemptToken = randomUUID();
-    const claim: ClaimResult = await claimUserMessage({
-      conversationId,
-      body: messageBody,
-      clientRequestId,
-      attemptToken,
-      claimTtlMs: AI_CHAT_CLAIM_TTL_MS,
-    });
-    userMessageId = claim.id;
-    claimedThisAttempt = claim.claimed;
-    if (!claimedThisAttempt) {
-      const replyId = await findClientRequestReply(conversationId, clientRequestId);
-      if (replyId !== null) {
-        return await turnResponse({
-          groupId,
-          userId: user.id,
-          conversationId,
-          idempotent: true,
-          replyMessageId: replyId,
-          clientRequestId,
-        });
-      }
-      return NextResponse.json({
-        status: "pending",
+  const attemptToken = clientRequestId ? randomUUID() : null;
+  const started = await startAiChatUserTurn({
+    groupId,
+    userId: user.id,
+    body: messageBody,
+    clientRequestId,
+    attemptToken,
+    receipts,
+    claimTtlMs: AI_CHAT_CLAIM_TTL_MS,
+  });
+  const conversationId = started.conversationId;
+  const userMessageId = started.userMessageId;
+  const claimedThisAttempt = started.claimed;
+  const storedRequest = started.storedRequest;
+  if (!claimedThisAttempt && clientRequestId) {
+    const replyId = await findClientRequestReply(conversationId, clientRequestId);
+    if (replyId !== null) {
+      return await turnResponse({
+        groupId,
+        userId: user.id,
+        conversationId,
+        idempotent: true,
+        replyMessageId: replyId,
         clientRequestId,
-        retryAfterMs: Math.max(1000, claim.retryAfterMs),
-      }, { status: 202 });
+      });
     }
-  } else {
-    userMessageId = await appendMessage({
-      conversationId,
-      role: "user",
-      body: messageBody,
-    });
+    return NextResponse.json({
+      status: "pending",
+      clientRequestId,
+      retryAfterMs: Math.max(1000, started.retryAfterMs),
+    }, { status: 202 });
   }
 
   async function turnResponse(args: {
@@ -241,10 +224,10 @@ export const POST = handler(async (req: NextRequest, { params }: Ctx) => {
       historyMessagesSent: number;
     };
   }): Promise<NextResponse> {
-    const page = await loadConversationMessages(args.conversationId, args.groupId, args.userId, 50);
+    const page = await loadTurnResponse(args.conversationId, args.groupId, args.userId, 50);
     return NextResponse.json({
       messages: page.messages,
-      activeDraft: await loadActiveDraft(args.conversationId, args.userId, args.groupId),
+      activeDraft: page.activeDraft,
       route: args.route ?? null,
       tools: args.tools ?? [],
       hasMore: page.hasMore,
@@ -269,8 +252,8 @@ export const POST = handler(async (req: NextRequest, { params }: Ctx) => {
     onStage?.(receipts.length > 0 ? "Reading receipt…" : "Thinking…");
     if (claimedThisAttempt) {
       const missing = missingAttachments(storedRequest?.attachments ?? [], receipts);
-      for (const receipt of missing) {
-        await insertChatAttachment({
+      if (missing.length > 0) {
+        await insertChatAttachments(missing.map((receipt) => ({
           conversationId,
           messageId: userMessageId,
           groupId,
@@ -278,13 +261,11 @@ export const POST = handler(async (req: NextRequest, { params }: Ctx) => {
           filename: receipt.filename,
           mime: receipt.mime,
           data: receipt.data,
-        });
+        })));
       }
     }
 
-    const context = await loadAiChatContext(groupId, user.id, group.name, group.currency);
-    const config = compactionConfig();
-    const compaction = await maybeCompactConversation({
+    const { compaction, history, activeDraft } = await loadPreRouterState({
       conversationId,
       currentUserMessageId: userMessageId,
       viewerId: user.id,
@@ -293,16 +274,7 @@ export const POST = handler(async (req: NextRequest, { params }: Ctx) => {
       members: context.members,
     });
     const throughMessageId = compaction.latest?.throughMessageId ?? null;
-    const history = await loadRouterWindow(
-      conversationId,
-      throughMessageId,
-      userMessageId,
-      compaction.latest ? config.recentWindow : MAX_HISTORY_MESSAGES,
-      user.id,
-      groupId
-    );
     const summary = compaction.latest?.summary ?? null;
-    const activeDraft = await loadActiveDraft(conversationId, user.id, groupId);
 
     async function complete(args: {
       body: string;
@@ -498,7 +470,26 @@ export const POST = handler(async (req: NextRequest, { params }: Ctx) => {
         .filter((ref) => ref.label)
         .map((ref) => [`${ref.ref}:${ref.groupId ?? "null"}`, { ref: ref.ref, groupId: ref.groupId }])
     ).values()];
-    const accessible = await accessibleRefs([...returned.values(), ...subjectInfos], user.id);
+    const allSourceRefs = mergeSourceRefs(
+      [{ ref: `group:${groupId}`, groupId }],
+      ...history.map((message) => message.sourceRefs ?? []),
+      compaction.latest?.sourceRefs ?? [],
+      activeDraft?.sourceRefs ?? [],
+      [...turnSourceRefs.values()]
+    );
+    const personSourceRefs = mergeSourceRefs(allSourceRefs.filter((source) => source.ref.startsWith("person:")));
+    const personEntries = personSourceRefs
+      .map((source) => {
+        const parsed = parseRef(source.ref);
+        return parsed && parsed.kind === "person"
+          ? { source, info: refInfo("person", parsed.id, source.ref, source.groupId) }
+          : null;
+      })
+      .filter((entry): entry is { source: SourceRef; info: RefInfo } => entry !== null);
+    const accessTargets = [...returned.values(), ...subjectInfos, ...personEntries.map((entry) => entry.info)];
+    const accessible = accessTargets.length > 0
+      ? await accessibleRefs(accessTargets, user.id)
+      : new Set<string>();
     const storedSubjects = filterSubjectsForAccess(hydratedSelection, accessible);
     const hiddenCount = selection.hiddenCount + Math.max(0, hydratedSelection.length - storedSubjects.length);
     const drafted = proposedDraftId === null ? null : await loadActiveDraft(conversationId, user.id, groupId);
@@ -573,13 +564,6 @@ export const POST = handler(async (req: NextRequest, { params }: Ctx) => {
     const markerLinks = renderAnswerMarkers(answer, returned, accessible).links;
     const named = namedRecordLinks(composed.body, [...returned.values(), ...subjectInfos], accessible, 12);
     const links = mergeMessageLinks(markerLinks, [], accessible, 12, named);
-    const allSourceRefs = mergeSourceRefs(
-      [{ ref: `group:${groupId}`, groupId }],
-      ...history.map((message) => message.sourceRefs ?? []),
-      compaction.latest?.sourceRefs ?? [],
-      activeDraft?.sourceRefs ?? [],
-      [...turnSourceRefs.values()]
-    );
     const requiredSourceRefs = await resolveStoredSourceRefs(
       allSourceRefs.filter((source) => !source.ref.startsWith("person:")),
       user.id,
@@ -597,19 +581,9 @@ export const POST = handler(async (req: NextRequest, { params }: Ctx) => {
         historyMessagesSent: history.length,
       });
     }
-    const personSourceRefs = mergeSourceRefs(allSourceRefs.filter((source) => source.ref.startsWith("person:")));
-    const keptPersons: SourceRef[] = [];
-    const personAccessible = async (entries: SourceRef[], viewerId: number) => {
-      const infos = sourceRefsToRefInfos(entries);
-      if (infos === null) return false;
-      if (infos.length === 0) return true;
-      const personAccess = await accessibleRefs(infos, viewerId);
-      return infos.every((info) => personAccess.has(info.ref));
-    };
-    for (const source of personSourceRefs) {
-      const resolved = await resolveStoredSourceRefs([source], user.id, personAccessible);
-      if (resolved) keptPersons.push(...resolved);
-    }
+    const keptPersons = personEntries
+      .filter((entry) => accessible.has(entry.info.ref))
+      .map((entry) => entry.source);
     const storedSourceRefs = mergeSourceRefs(requiredSourceRefs, keptPersons);
 
     const mainBody = composed.body || "I could not finish that answer. Please ask again.";

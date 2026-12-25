@@ -1,4 +1,5 @@
 import { sql } from "./db";
+import type { NeonQueryFunctionInTransaction } from "@neondatabase/serverless";
 import {
   inferTopic,
   matchMemberIds,
@@ -162,7 +163,7 @@ export function buildCompactionSummary(args: {
   return summary;
 }
 
-function mapCompaction(row: Record<string, unknown> | undefined): CompactionRecord | null {
+export function mapCompactionRow(row: Record<string, unknown> | undefined): CompactionRecord | null {
   if (!row) return null;
   const summary = parseCompactionSummary(row.summary_json);
   if (!summary) return null;
@@ -190,7 +191,7 @@ export async function loadLatestCompaction(conversationId: number): Promise<Comp
     WHERE conversation_id = ${conversationId}
     ORDER BY version DESC
     LIMIT 1`;
-  return mapCompaction(rows[0]);
+  return mapCompactionRow(rows[0]);
 }
 
 async function visibleCompaction(record: CompactionRecord | null, viewerId: number): Promise<CompactionRecord | null> {
@@ -198,23 +199,18 @@ async function visibleCompaction(record: CompactionRecord | null, viewerId: numb
   return (await sourceRefsAccessible(record.sourceRefs, viewerId)) ? record : null;
 }
 
-export async function maybeCompactConversation(args: {
-  conversationId: number;
-  currentUserMessageId: number;
-  viewerId: number;
-  groupId: number;
-  groupName: string;
-  members: MemberRef[];
-}): Promise<CompactionResult> {
-  const startedAt = Date.now();
-  const config = compactionConfig();
-  const [, compactionRows, messageRows] = await sql.transaction((tx) => [
-    tx`SELECT pg_advisory_xact_lock(${COMPACTION_LOCK_KEY}::int, ${args.conversationId}::int)`,
+export function compactionReadQueries(
+  tx: NeonQueryFunctionInTransaction<false, false>,
+  conversationId: number,
+  currentUserMessageId: number,
+) {
+  return [
+    tx`SELECT pg_advisory_xact_lock(${COMPACTION_LOCK_KEY}::int, ${conversationId}::int)`,
     tx`
     SELECT id, version, through_message_id, summary_json, source_refs, summary_chars,
       source_message_count, source_chars, created_at
     FROM ai_chat_compactions
-    WHERE conversation_id = ${args.conversationId}
+    WHERE conversation_id = ${conversationId}
     ORDER BY version DESC
     LIMIT 1`,
     tx`
@@ -223,22 +219,34 @@ export async function maybeCompactConversation(args: {
       EXISTS (SELECT 1 FROM ai_chat_attachments a WHERE a.message_id = ai_chat_messages.id) AS has_receipt,
       (app_event->>'type' = 'expense_confirmed') AS is_confirmed
     FROM ai_chat_messages
-    WHERE conversation_id = ${args.conversationId}
+    WHERE conversation_id = ${conversationId}
       AND status = 'complete'
-      AND id < ${args.currentUserMessageId}
+      AND id < ${currentUserMessageId}
       AND id > COALESCE((
         SELECT through_message_id FROM ai_chat_compactions
-        WHERE conversation_id = ${args.conversationId}
+        WHERE conversation_id = ${conversationId}
           AND source_refs IS NOT NULL
         ORDER BY version DESC
         LIMIT 1
       ), 0)
     ORDER BY id`,
-  ]);
-  const latest = mapCompaction(compactionRows[0] as Record<string, unknown> | undefined);
-  const latestVersionAny = compactionRows[0] ? Number(compactionRows[0].version) : 0;
-  const visibleLatest = await visibleCompaction(latest, args.viewerId);
-  const uncompacted = messageRows as {
+  ] as const;
+}
+
+export async function finishCompactionFromRows(args: {
+  conversationId: number;
+  viewerId: number;
+  groupId: number;
+  members: MemberRef[];
+  startedAt: number;
+  latestRow: Record<string, unknown> | undefined;
+  latest: CompactionRecord | null;
+  visibleLatest: CompactionRecord | null;
+  messageRows: Record<string, unknown>[];
+}): Promise<CompactionResult> {
+  const config = compactionConfig();
+  const latestVersionAny = args.latestRow ? Number(args.latestRow.version) : 0;
+  const uncompacted = args.messageRows as {
     id: number | string;
     role: string;
     body: string;
@@ -249,7 +257,7 @@ export async function maybeCompactConversation(args: {
     is_confirmed?: boolean;
   }[];
   if (uncompacted.length <= config.recentWindow) {
-    return { latest: visibleLatest, compactedThisTurn: false, overheadMs: Date.now() - startedAt };
+    return { latest: args.visibleLatest, compactedThisTurn: false, overheadMs: Date.now() - args.startedAt };
   }
   const lastConfirmedIndex = uncompacted.reduce(
     (last, message, index) => (message.is_confirmed === true ? index : last),
@@ -262,15 +270,15 @@ export async function maybeCompactConversation(args: {
     ? Math.min(uncompacted.length - config.recentWindow, activeReceiptIndex)
     : uncompacted.length - config.recentWindow;
   if (maxCompactEnd <= 0) {
-    return { latest: visibleLatest, compactedThisTurn: false, overheadMs: Date.now() - startedAt };
+    return { latest: args.visibleLatest, compactedThisTurn: false, overheadMs: Date.now() - args.startedAt };
   }
   const older = uncompacted.slice(0, maxCompactEnd);
   const olderChars = older.reduce((sum, message) => sum + Number(message.chars), 0);
   if (!(olderChars >= config.triggerChars || older.length >= config.minMessages)) {
-    return { latest: visibleLatest, compactedThisTurn: false, overheadMs: Date.now() - startedAt };
+    return { latest: args.visibleLatest, compactedThisTurn: false, overheadMs: Date.now() - args.startedAt };
   }
   const summary = buildCompactionSummary({
-    previous: latest?.summary ?? null,
+    previous: args.latest?.summary ?? null,
     messages: older.map((message) => ({ role: message.role as "user" | "assistant", body: message.body })),
     members: args.members,
     viewerId: args.viewerId,
@@ -285,7 +293,7 @@ export async function maybeCompactConversation(args: {
     );
     if (parsed !== null) messageRefs.push(parsed);
   }
-  const summaryRefs = mergeSourceRefs(visibleLatest?.sourceRefs ?? [], ...messageRefs);
+  const summaryRefs = mergeSourceRefs(args.visibleLatest?.sourceRefs ?? [], ...messageRefs);
   const summaryRefsJson = JSON.stringify(summaryRefs);
   const throughMessageId = Number(older[older.length - 1].id);
   const [, insertRows] = await sql.transaction((tx) => [
@@ -308,14 +316,42 @@ export async function maybeCompactConversation(args: {
   if (inserted.length === 0) {
     const refreshed = await loadLatestCompaction(args.conversationId);
     return {
-      latest: await visibleCompaction(refreshed ?? latest, args.viewerId),
+      latest: await visibleCompaction(refreshed ?? args.latest, args.viewerId),
       compactedThisTurn: false,
-      overheadMs: Date.now() - startedAt,
+      overheadMs: Date.now() - args.startedAt,
     };
   }
   return {
-    latest: await visibleCompaction(mapCompaction(inserted[0]), args.viewerId),
+    latest: await visibleCompaction(mapCompactionRow(inserted[0]), args.viewerId),
     compactedThisTurn: true,
-    overheadMs: Date.now() - startedAt,
+    overheadMs: Date.now() - args.startedAt,
   };
+}
+
+export async function maybeCompactConversation(args: {
+  conversationId: number;
+  currentUserMessageId: number;
+  viewerId: number;
+  groupId: number;
+  groupName: string;
+  members: MemberRef[];
+}): Promise<CompactionResult> {
+  const startedAt = Date.now();
+  const [, compactionRows, messageRows] = await sql.transaction((tx) => [
+    ...compactionReadQueries(tx, args.conversationId, args.currentUserMessageId),
+  ]);
+  const latestRow = compactionRows[0] as Record<string, unknown> | undefined;
+  const latest = mapCompactionRow(latestRow);
+  const visibleLatest = await visibleCompaction(latest, args.viewerId);
+  return finishCompactionFromRows({
+    conversationId: args.conversationId,
+    viewerId: args.viewerId,
+    groupId: args.groupId,
+    members: args.members,
+    startedAt,
+    latestRow,
+    latest,
+    visibleLatest,
+    messageRows: messageRows as Record<string, unknown>[],
+  });
 }

@@ -1,6 +1,15 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const db = vi.hoisted(() => ({ sql: vi.fn() }));
+const db = vi.hoisted(() => {
+  const sql = vi.fn();
+  const transaction = vi.fn(async (run: unknown, _opts?: unknown) => {
+    void _opts;
+    const queries = typeof run === "function" ? run(sql) : run;
+    return Promise.all(queries as Promise<unknown>[]);
+  });
+  Object.assign(sql, { transaction });
+  return { sql, transaction };
+});
 vi.mock("../db", () => ({ sql: db.sql }));
 
 import {
@@ -176,6 +185,12 @@ function returned(...refs: RefInfo[]) {
 
 beforeEach(() => {
   db.sql.mockReset();
+  db.transaction.mockReset();
+  db.transaction.mockImplementation(async (run: unknown, _opts?: unknown) => {
+    void _opts;
+    const queries = typeof run === "function" ? run(db.sql) : run;
+    return Promise.all(queries as Promise<unknown>[]);
+  });
 });
 
 describe("answer markers", () => {
@@ -716,5 +731,62 @@ describe("marker titles in paragraphs and bullets", () => {
       .toBe("Taxi from the airport ($30.00 total).");
     expect(renderAnswerMarkers("- [[expense:14121]], paid by Mia", refs, accessible).body)
       .toBe("- Dock Diner, paid by Mia");
+  });
+});
+
+describe("batched read-only ref access transactions", () => {
+  it("batches multi-kind accessibleRefs checks into one read-only transaction and skips the viewer self-person ref", async () => {
+    db.sql
+      .mockResolvedValueOnce([{ id: "5", group_id: "7" }])
+      .mockResolvedValueOnce([{ id: "8", group_id: "7" }])
+      .mockResolvedValueOnce([{ id: "7" }])
+      .mockResolvedValueOnce([{ id: "2" }])
+      .mockResolvedValueOnce([{ id: "10", group_id: "7" }])
+      .mockResolvedValueOnce([{ id: "9", channel: "group", group_id: "7" }]);
+    const accessible = await accessibleRefs([
+      refInfo("expense", 5, "Dinner", 7),
+      refInfo("payment", 8, "Payment", 7),
+      refInfo("group", 7, "Eaters", 7),
+      refInfo("person", 1, "Mia", null),
+      refInfo("person", 2, "Ben", null),
+      refInfo("comment", 10, "Comment", 7),
+      refInfo("message", 9, "Message", 7),
+    ], 1);
+    expect(db.transaction).toHaveBeenCalledTimes(1);
+    expect(db.transaction.mock.calls[0][1]).toEqual({ readOnly: true });
+    expect([...accessible].sort()).toEqual([
+      "comment:10", "expense:5", "group:7", "message:9", "payment:8", "person:2",
+    ]);
+    expect(accessible.has("person:1")).toBe(false);
+    const peopleCall = db.sql.mock.calls.find((call) =>
+      (call[0] as TemplateStringsArray).join("?").includes("FROM users u")
+    );
+    expect(peopleCall?.slice(1).flat(Infinity)).toEqual([2, 1, 1, 1, 1]);
+  });
+
+  it("skips querying users when the only person ref is the viewer", async () => {
+    const accessible = await accessibleRefs([refInfo("person", 1, "Mia", null)], 1);
+    expect(accessible.size).toBe(0);
+    expect(db.sql).not.toHaveBeenCalled();
+    expect(db.transaction).not.toHaveBeenCalled();
+  });
+
+  it("batches multi-kind null-group resolution in resolveStoredSourceRefs into one read-only transaction", async () => {
+    db.sql
+      .mockResolvedValueOnce([{ id: "5", group_id: "7", group_name: "Eaters" }])
+      .mockResolvedValueOnce([{ id: "6", group_id: "8", group_name: "Home" }])
+      .mockResolvedValueOnce([{ id: "9", group_id: "7", group_name: "Eaters" }]);
+    const resolved = await resolveStoredSourceRefs([
+      { ref: "expense:5", groupId: null },
+      { ref: "adjustment:6", groupId: null },
+      { ref: "message:9", groupId: null },
+    ], 1, async () => true);
+    expect(db.transaction).toHaveBeenCalledTimes(1);
+    expect(db.transaction.mock.calls[0][1]).toEqual({ readOnly: true });
+    expect(resolved).toEqual([
+      { ref: "expense:5", groupId: 7, groupName: "Eaters" },
+      { ref: "adjustment:6", groupId: 8, groupName: "Home" },
+      { ref: "message:9", groupId: 7, groupName: "Eaters" },
+    ]);
   });
 });

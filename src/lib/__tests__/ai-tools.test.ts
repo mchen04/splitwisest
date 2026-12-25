@@ -1,14 +1,24 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const mocks = vi.hoisted(() => ({
-  sql: vi.fn(),
-  parseDraftInput: vi.fn(),
-  saveActiveDraft: vi.fn(),
-  loadActiveDraft: vi.fn(),
-  cancelDraftById: vi.fn(),
-  friendObligations: vi.fn(),
-  computeCanonicalDebtTrace: vi.fn(),
-}));
+const mocks = vi.hoisted(() => {
+  const sql = vi.fn();
+  const transaction = vi.fn(async (run: unknown, _opts?: unknown) => {
+    void _opts;
+    const queries = typeof run === "function" ? run(sql) : run;
+    return Promise.all(queries as Promise<unknown>[]);
+  });
+  Object.assign(sql, { transaction });
+  return {
+    sql,
+    transaction,
+    parseDraftInput: vi.fn(),
+    saveActiveDraft: vi.fn(),
+    loadActiveDraft: vi.fn(),
+    cancelDraftById: vi.fn(),
+    friendObligations: vi.fn(),
+    computeCanonicalDebtTrace: vi.fn(),
+  };
+});
 
 vi.mock("../db", () => ({ sql: mocks.sql }));
 vi.mock("../ai-expense-chat", () => ({
@@ -24,7 +34,7 @@ vi.mock("../ai-answer-links", async (original) => {
   return { ...real, sourceRefsAccessible: vi.fn(async () => true) };
 });
 
-import { collectOutcomeRefs, collectOutcomeSourceRefs, executeTool, validateToolArgs, type ToolContext } from "../ai-tools";
+import { collectOutcomeRefs, collectOutcomeSourceRefs, executeTool, hydrateSelectedSubjects, validateToolArgs, type ToolContext } from "../ai-tools";
 import { mergeMessageLinks, namedRecordLinks, renderAnswerMarkers, sourceRefsAccessible } from "../ai-answer-links";
 
 function context(overrides: Partial<ToolContext> = {}): ToolContext {
@@ -67,7 +77,14 @@ function expenseRow(overrides: Record<string, unknown> = {}) {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mocks.sql.mockReset();
   mocks.sql.mockResolvedValue([]);
+  mocks.transaction.mockReset();
+  mocks.transaction.mockImplementation(async (run: unknown, _opts?: unknown) => {
+    void _opts;
+    const queries = typeof run === "function" ? run(mocks.sql) : run;
+    return Promise.all(queries as Promise<unknown>[]);
+  });
   mocks.parseDraftInput.mockImplementation((raw: unknown) => raw);
   mocks.saveActiveDraft.mockResolvedValue(9);
   mocks.loadActiveDraft.mockResolvedValue(null);
@@ -2175,5 +2192,58 @@ describe("propose_expense_draft nickname and multi-turn receipt support", () => 
     );
     expect(outcome.ok).toBe(true);
     expect(mocks.saveActiveDraft).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("batched search, joined expense shares, and selective hydration", () => {
+  it("runs all 14 search_records kind=all queries inside one read-only transaction", async () => {
+    const outcome = await executeTool(context(), "search_records", JSON.stringify({ kind: "all", query: "dinner" }));
+    expect(outcome.ok).toBe(true);
+    expect(mocks.transaction).toHaveBeenCalledTimes(1);
+    expect(mocks.transaction.mock.calls[0][1]).toEqual({ readOnly: true });
+    expect(mocks.sql).toHaveBeenCalledTimes(14);
+  });
+
+  it("loads expense shares and payers in one joined query after search_records", async () => {
+    mocks.sql
+      .mockResolvedValueOnce([expenseRow({ id: 5, title: "Dinner", total_count: 1 })])
+      .mockResolvedValueOnce([
+        { expense_id: 5, payer_id: 1, payer_name: "Mia", payer_username: "mia", share_user_id: 1, share_name: "Mia", share_username: "mia", share_cents: 1000 },
+        { expense_id: 5, payer_id: 1, payer_name: "Mia", payer_username: "mia", share_user_id: 2, share_name: "Ben", share_username: "ben", share_cents: 1000 },
+      ]);
+    const outcome = await executeTool(context(), "search_records", JSON.stringify({ kind: "expense", query: "dinner" }));
+    expect(outcome.ok).toBe(true);
+    expect(mocks.sql).toHaveBeenCalledTimes(2);
+    const subject = outcome.subjects?.[0];
+    expect(subject).toMatchObject({
+      kind: "record",
+      recordId: 5,
+      payer: { id: 1, name: "Mia" },
+      shares: [
+        { person: { id: 1, name: "Mia" }, cents: 1000 },
+        { person: { id: 2, name: "Ben" }, cents: 1000 },
+      ],
+    });
+  });
+
+  it("skips hydrateSelectedSubjects when payer and shares are already populated", async () => {
+    const hydrated = {
+      kind: "record" as const,
+      id: "r5",
+      recordKind: "expense",
+      recordId: 5,
+      title: "Dinner",
+      date: "2026-12-04",
+      group: { id: 7, name: "Eaters" },
+      currency: "USD",
+      amountCents: 2000,
+      payer: { id: 1, name: "Mia" },
+      shares: [{ person: { id: 1, name: "Mia" }, cents: 1000 }],
+      href: "/groups/7?expense=5",
+      receiptHref: null,
+    };
+    const result = await hydrateSelectedSubjects(context(), [hydrated]);
+    expect(result).toEqual([hydrated]);
+    expect(mocks.sql).not.toHaveBeenCalled();
   });
 });

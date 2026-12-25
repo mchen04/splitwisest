@@ -15,7 +15,14 @@ import {
   type AiDraftInput,
   type AiDraftPreview,
 } from "./ai-expense-draft";
-import type { AiChatGroupContext } from "./ai-expense-prompt";
+import { MAX_HISTORY_MESSAGES, type AiChatGroupContext } from "./ai-expense-prompt";
+import {
+  compactionConfig,
+  compactionReadQueries,
+  finishCompactionFromRows,
+  mapCompactionRow,
+  type CompactionResult,
+} from "./ai-chat-compaction";
 import type { DebtEvidenceLink } from "./ai-debt-explanation";
 import type { EvidenceItem } from "./ai-answer-links";
 import { composeFactAnswer, filterSubjectsForAccess, renderStoredAnswer, storedBreakdown, subjectRefs, withoutFactMarkers, type ComposedAnswerRecord, type EvidenceSubject } from "./ai-evidence";
@@ -32,7 +39,6 @@ import {
   refInfo,
   sourceRefKey,
   sourceRefsBatchAccessible,
-  sourceRefsBatchAccessibleStrict,
   sourceRefsAccessible,
   sourceRefsFromEvidenceLinks,
   sourceRefsToRefInfos,
@@ -318,17 +324,59 @@ function aiChatContextFromRows(
 }
 
 export async function loadAiChatContext(groupId: number, userId: number, groupName: string, currency: string): Promise<AiChatGroupContext> {
-  const members = await sql`
-    SELECT u.id, u.display_name, u.username
-    FROM group_members gm
-    JOIN users u ON u.id = gm.user_id
-    WHERE gm.group_id = ${groupId}
-    ORDER BY u.display_name, u.id`;
-  const categories = await sql`
-    SELECT id, name, icon FROM categories
-    WHERE owner_id IS NULL OR owner_id = ${userId}
-    ORDER BY owner_id NULLS FIRST, name`;
+  const [members, categories] = await sql.transaction((tx) => [
+    tx`SELECT u.id, u.display_name, u.username
+      FROM group_members gm
+      JOIN users u ON u.id = gm.user_id
+      WHERE gm.group_id = ${groupId}
+      ORDER BY u.display_name, u.id`,
+    tx`SELECT id, name, icon FROM categories
+      WHERE owner_id IS NULL OR owner_id = ${userId}
+      ORDER BY owner_id NULLS FIRST, name`,
+  ], { readOnly: true });
   return aiChatContextFromRows(groupId, groupName, currency, members, categories);
+}
+
+export interface AiChatTurnEntry {
+  user: SessionUser;
+  group: AiChatGroup;
+  context: AiChatGroupContext;
+}
+
+export async function loadAiChatTurnEntryForToken(
+  token: string,
+  groupId: number,
+): Promise<AiChatTurnEntry> {
+  const viewer = sessionViewer(token);
+  const [users, groups, memberRows, categoryRows] = await sql.transaction((tx) => [
+    tx`SELECT u.id, u.username, u.display_name, u.invite_code
+      FROM (${viewer}) v JOIN users u ON u.id = v.user_id`,
+    tx`SELECT g.id, g.name, g.currency, g.ai_expense_chat_enabled,
+      EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = g.id AND gm.user_id = ${viewer}) AS is_member,
+      EXISTS (SELECT 1 FROM users u WHERE u.id = ${viewer} AND u.deleted_at IS NULL) AS is_active
+      FROM groups g WHERE g.id = ${groupId}`,
+    tx`SELECT u.id, u.display_name, u.username
+      FROM group_members gm JOIN users u ON u.id = gm.user_id
+      WHERE gm.group_id = ${groupId}
+      ORDER BY u.display_name, u.id`,
+    tx`SELECT id, name, icon FROM categories
+      WHERE owner_id IS NULL OR owner_id = ${viewer}
+      ORDER BY owner_id NULLS FIRST, name`,
+  ], { readOnly: true });
+  const user = users[0];
+  if (!user) throw new AuthError();
+  await markSessionOwner(Number(user.id));
+  const group = assertAiChatAccess(groups[0] as AiChatAccessRow | undefined);
+  return {
+    user: {
+      id: Number(user.id),
+      username: user.username as string,
+      displayName: user.display_name as string,
+      inviteCode: user.invite_code as string,
+    },
+    group,
+    context: aiChatContextFromRows(group.id, group.name, group.currency, memberRows, categoryRows),
+  };
 }
 
 export interface AiChatDraftTarget {
@@ -917,40 +965,80 @@ function filterDisplayLinks(messages: AiChatMessage[]): void {
   }
 }
 
-async function recheckDisplayEvidence(messages: AiChatMessage[], viewerId: number): Promise<void> {
+function collectDisplayEvidenceInfos(
+  messages: AiChatMessage[],
+  dependencies: Set<string>[],
+  viewerId: number,
+  knownMemberGroupIds?: ReadonlySet<number>,
+): Map<string, RefInfo> {
   const infos = new Map<string, RefInfo>();
-  const dependencies = messages.map((message) =>
-    new Set((message.sourceRefs ?? []).map((source) => sourceRefKey(source)))
-  );
+  const isKnownGroup = (kind: RefKind, id: number) =>
+    kind === "group" && knownMemberGroupIds?.has(id) === true;
   messages.forEach((message, index) => {
     const deps = dependencies[index];
     for (const link of message.links) {
       const parsed = storedLinkRef(link);
       if (!parsed) continue;
       if (parsed.kind === "balances") {
-        if (parsed.groupId !== null && !deps.has(sourceRefKey({ ref: `group:${parsed.groupId}`, groupId: parsed.groupId }))) {
-          infos.set(`group:${parsed.groupId}`, refInfo("group", parsed.groupId, link.label, parsed.groupId));
+        if (
+          parsed.groupId !== null &&
+          !isKnownGroup("group", parsed.groupId) &&
+          !deps.has(sourceRefKey({ ref: `group:${parsed.groupId}`, groupId: parsed.groupId }))
+        ) {
+          const info = refInfo("group", parsed.groupId, link.label, parsed.groupId);
+          infos.set(sourceRefKey({ ref: info.ref, groupId: info.groupId }), info);
         }
         continue;
       }
-      if (!deps.has(sourceRefKey({ ref: `${parsed.kind}:${parsed.id}`, groupId: parsed.groupId }))) {
-        infos.set(`${parsed.kind}:${parsed.id}`, refInfo(parsed.kind, parsed.id, link.label, parsed.groupId));
+      if (parsed.kind === "person" && parsed.id === viewerId) continue;
+      if (isKnownGroup(parsed.kind, parsed.id)) continue;
+      const key = sourceRefKey({ ref: `${parsed.kind}:${parsed.id}`, groupId: parsed.groupId });
+      if (!deps.has(key)) {
+        infos.set(key, refInfo(parsed.kind, parsed.id, link.label, parsed.groupId));
       }
     }
     for (const fact of message.check?.facts ?? []) {
       for (const item of fact.evidence) {
         const ref = evidenceRef(item);
-        if (ref && !deps.has(sourceRefKey({ ref: ref.ref, groupId: ref.groupId }))) infos.set(ref.ref, ref);
+        if (!ref) continue;
+        if (ref.kind === "person" && ref.recordId === viewerId) continue;
+        if (ref.recordId !== null && isKnownGroup(ref.kind, ref.recordId)) continue;
+        const key = sourceRefKey({ ref: ref.ref, groupId: ref.groupId });
+        if (!deps.has(key)) infos.set(key, ref);
       }
     }
     for (const entry of subjectRefs(message.check?.subjects ?? [])) {
-      if (!deps.has(sourceRefKey({ ref: entry.ref, groupId: entry.groupId }))) {
-        infos.set(entry.ref, refInfo(entry.kind as RefKind, Number(entry.recordId), entry.label, entry.groupId));
+      const recordId = Number(entry.recordId);
+      if (entry.kind === "person" && recordId === viewerId) continue;
+      if (isKnownGroup(entry.kind as RefKind, recordId)) continue;
+      const key = sourceRefKey({ ref: entry.ref, groupId: entry.groupId });
+      // Person refs in source_refs are skipped by sourceRefsBatchAccessible, so recheck
+      // non-viewer people referenced by subjects even when present in deps.
+      if (entry.kind === "person" || !deps.has(key)) {
+        infos.set(key, refInfo(entry.kind as RefKind, recordId, entry.label, entry.groupId));
       }
     }
   });
-  if (infos.size === 0) return;
-  const accessible = await accessibleRefs([...infos.values()], viewerId);
+  return infos;
+}
+
+function applyDisplayEvidenceAccess(
+  messages: AiChatMessage[],
+  dependencies: Set<string>[],
+  accessible: ReadonlySet<string>,
+  knownMemberGroupIds?: ReadonlySet<number>,
+): void {
+  const hasRef = (kind: RefKind, id: number) =>
+    (kind === "group" && knownMemberGroupIds?.has(id) === true) ||
+    accessible.has(`${kind}:${id}`);
+  const accessibleWithKnown = new Set<string>(accessible);
+  for (const groupId of knownMemberGroupIds ?? []) {
+    accessibleWithKnown.add(`group:${groupId}`);
+  }
+  const accessiblePeople = new Set<string>();
+  for (const ref of accessible) {
+    if (ref.startsWith("person:")) accessiblePeople.add(ref);
+  }
   messages.forEach((message, index) => {
     const deps = dependencies[index];
     message.links = message.links.filter((link) => {
@@ -959,18 +1047,19 @@ async function recheckDisplayEvidence(messages: AiChatMessage[], viewerId: numbe
       if (parsed.kind === "balances") {
         if (parsed.groupId === null) return false;
         return deps.has(sourceRefKey({ ref: `group:${parsed.groupId}`, groupId: parsed.groupId })) ||
-          accessible.has(`group:${parsed.groupId}`);
+          hasRef("group", parsed.groupId);
       }
       return deps.has(sourceRefKey({ ref: `${parsed.kind}:${parsed.id}`, groupId: parsed.groupId })) ||
-        accessible.has(`${parsed.kind}:${parsed.id}`);
+        hasRef(parsed.kind, parsed.id);
     });
     if (message.check) {
       message.check.facts = (message.check.facts ?? []).map((fact) => ({
         ...fact,
         evidence: fact.evidence.filter((item) => {
           const ref = evidenceRef(item);
-          if (!ref) return false;
-          return deps.has(sourceRefKey({ ref: ref.ref, groupId: ref.groupId })) || accessible.has(ref.ref);
+          if (!ref || ref.recordId === null) return false;
+          return deps.has(sourceRefKey({ ref: ref.ref, groupId: ref.groupId })) ||
+            hasRef(ref.kind, ref.recordId);
         }),
       }));
       if (message.check.subjects) {
@@ -978,14 +1067,33 @@ async function recheckDisplayEvidence(messages: AiChatMessage[], viewerId: numbe
         const before = message.check.subjects.length;
         const visible = filterSubjectsForAccess(
           message.check.subjects,
-          new Set([...accessible, ...depRefs]),
-          accessible
+          new Set([...accessibleWithKnown, ...depRefs]),
+          accessiblePeople
         );
         message.check.subjects = visible;
         message.check.hiddenCount = (message.check.hiddenCount ?? 0) + Math.max(0, before - visible.length);
       }
     }
   });
+}
+
+async function recheckDisplayEvidence(
+  messages: AiChatMessage[],
+  viewerId: number,
+  precomputedAccess?: ReadonlySet<string>,
+  knownMemberGroupIds?: ReadonlySet<number>,
+): Promise<void> {
+  const dependencies = messages.map((message) =>
+    new Set((message.sourceRefs ?? []).map((source) => sourceRefKey(source)))
+  );
+  const infos = collectDisplayEvidenceInfos(messages, dependencies, viewerId, knownMemberGroupIds);
+  if (infos.size === 0 && !precomputedAccess) return;
+  if (infos.size === 0) {
+    applyDisplayEvidenceAccess(messages, dependencies, precomputedAccess!, knownMemberGroupIds);
+    return;
+  }
+  const accessible = precomputedAccess ?? await accessibleRefs([...infos.values()], viewerId);
+  applyDisplayEvidenceAccess(messages, dependencies, accessible, knownMemberGroupIds);
 }
 
 export function conversationMessagesQuery(
@@ -1055,12 +1163,23 @@ export async function loadConversationMessages(
   return mapConversationMessages(rows, groupId, viewerId, limit);
 }
 
-export async function mapConversationMessages(
+interface PreparedConversationPage {
+  messages: AiChatMessage[];
+  hasMore: boolean;
+  sourceRefsByMessage: (SourceRef[] | null)[];
+  sourceInfosByMessage: (RefInfo[] | null)[];
+  evidenceRefsByMessage: SourceRef[][];
+  evidenceInfosByMessage: (RefInfo[] | null)[];
+  unionInfos: RefInfo[];
+}
+
+function prepareConversationMessages(
   rows: Awaited<ReturnType<typeof conversationMessagesQuery>>,
   groupId: number,
   viewerId: number,
   limit: number,
-): Promise<{ messages: AiChatMessage[]; hasMore: boolean }> {
+  knownMemberGroupIds?: ReadonlySet<number>,
+): PreparedConversationPage {
   const hasMore = rows.length > limit;
   const page = hasMore ? rows.slice(0, limit) : rows;
   const sourceRows = new Map(page.map((row) => [Number(row.id), row]));
@@ -1119,16 +1238,67 @@ export async function mapConversationMessages(
       groupId
     );
   });
-  const allowedByMessage = await sourceRefsBatchAccessible(sourceRefsByMessage, viewerId);
+  const sourceInfosByMessage = sourceRefsByMessage.map((entry) =>
+    entry === null ? null : sourceRefsToRefInfos(entry)
+  );
   const evidenceRefsByMessage = messages.map((message, index) => {
-    if (message.role !== "assistant" || !allowedByMessage[index]) return [];
+    if (message.role !== "assistant" || sourceInfosByMessage[index] === null) return [];
     const row = sourceRows.get(message.id);
     return messageEvidenceRefs({ evidence_refs: row?.evidence_refs });
   });
-  const evidenceInfos = sourceRefsToRefInfos(evidenceRefsByMessage.flat());
-  const readableEvidence = evidenceInfos === null || evidenceInfos.length === 0
-    ? new Set<string>()
-    : await accessibleRefs(evidenceInfos, viewerId);
+  const evidenceInfosByMessage = evidenceRefsByMessage.map((refs) =>
+    refs.length === 0 ? [] : sourceRefsToRefInfos(refs)
+  );
+
+  const isKnownGroup = (info: RefInfo) =>
+    info.kind === "group" && info.recordId !== null && knownMemberGroupIds?.has(info.recordId) === true;
+  const unionMap = new Map<string, RefInfo>();
+  const addInfo = (info: RefInfo) => {
+    if (info.kind === "person" && info.recordId === viewerId) return;
+    if (isKnownGroup(info)) return;
+    unionMap.set(sourceRefKey({ ref: info.ref, groupId: info.groupId }), info);
+  };
+  for (const infos of sourceInfosByMessage) {
+    for (const info of infos ?? []) {
+      if (info.kind !== "person") addInfo(info);
+    }
+  }
+  for (const infos of evidenceInfosByMessage) {
+    for (const info of infos ?? []) addInfo(info);
+  }
+  const tentativeDeps = sourceRefsByMessage.map((refs) =>
+    new Set((refs ?? []).map((source) => sourceRefKey(source)))
+  );
+  for (const info of collectDisplayEvidenceInfos(messages, tentativeDeps, viewerId, knownMemberGroupIds).values()) {
+    addInfo(info);
+  }
+
+  return {
+    messages,
+    hasMore,
+    sourceRefsByMessage,
+    sourceInfosByMessage,
+    evidenceRefsByMessage,
+    evidenceInfosByMessage,
+    unionInfos: [...unionMap.values()],
+  };
+}
+
+async function finishConversationMessages(
+  prepared: PreparedConversationPage,
+  viewerId: number,
+  accessible: ReadonlySet<string>,
+  knownMemberGroupIds?: ReadonlySet<number>,
+): Promise<{ messages: AiChatMessage[]; hasMore: boolean }> {
+  const { messages, hasMore, sourceRefsByMessage, sourceInfosByMessage, evidenceRefsByMessage, evidenceInfosByMessage } = prepared;
+  const isKnownGroup = (info: RefInfo) =>
+    info.kind === "group" && info.recordId !== null && knownMemberGroupIds?.has(info.recordId) === true;
+  const isAccessibleInfo = (info: RefInfo) =>
+    isKnownGroup(info) || accessible.has(info.ref);
+  const allowedByMessage = sourceInfosByMessage.map((infos) =>
+    infos !== null && infos.every((info) => info.kind === "person" || isAccessibleInfo(info))
+  );
+
   for (let index = 0; index < messages.length; index++) {
     const message = messages[index];
     if (message.role !== "assistant") continue;
@@ -1144,8 +1314,14 @@ export async function mapConversationMessages(
     } else {
       message.sourceRefs = sourceRefs ?? [];
     }
-    const readableRefs = allowed
-      ? evidenceRefsByMessage[index].filter((source) => readableEvidence.has(source.ref))
+    const evidenceInfos = evidenceInfosByMessage[index];
+    const readableRefs = allowed && evidenceInfos !== null
+      ? evidenceRefsByMessage[index].filter((source) => {
+        const parsed = parseRef(source.ref);
+        if (!parsed) return false;
+        if (parsed.kind === "group" && knownMemberGroupIds?.has(parsed.id) === true) return true;
+        return accessible.has(source.ref);
+      })
       : [];
     message.sourceCount = readableRefs.length;
     const contributors = sourceContributorKeys(message.check);
@@ -1158,7 +1334,7 @@ export async function mapConversationMessages(
     }
   }
   filterDisplayLinks(messages);
-  await recheckDisplayEvidence(messages, viewerId);
+  await recheckDisplayEvidence(messages, viewerId, accessible, knownMemberGroupIds);
   for (const message of messages) {
     if (message.check?.answer) {
       const visibleIds = new Set((message.check.subjects ?? []).map((subject) => subject.id));
@@ -1186,14 +1362,60 @@ export async function mapConversationMessages(
   return { messages, hasMore };
 }
 
-export async function loadRouterWindow(
-  conversationId: number,
-  afterMessageId: number | null,
-  currentUserMessageId: number,
-  limit: number,
+export async function mapConversationMessages(
+  rows: Awaited<ReturnType<typeof conversationMessagesQuery>>,
+  groupId: number,
   viewerId: number,
-  groupId: number
-): Promise<{
+  limit: number,
+  knownMemberGroupIds?: ReadonlySet<number>,
+): Promise<{ messages: AiChatMessage[]; hasMore: boolean }> {
+  const prepared = prepareConversationMessages(rows, groupId, viewerId, limit, knownMemberGroupIds);
+  const accessible = prepared.unionInfos.length > 0
+    ? await accessibleRefs(prepared.unionInfos, viewerId)
+    : new Set<string>();
+  return finishConversationMessages(prepared, viewerId, accessible, knownMemberGroupIds);
+}
+
+export async function loadTurnResponse(
+  conversationId: number,
+  groupId: number,
+  viewerId: number,
+  limit = 50,
+  knownMemberGroupIds: ReadonlySet<number> = new Set([groupId]),
+): Promise<{ messages: AiChatMessage[]; hasMore: boolean; activeDraft: AiChatDraftResponse | null }> {
+  const [messageRows, draftRows] = await sql.transaction((tx) => [
+    conversationMessagesQuery(tx, conversationId, viewerId, limit),
+    activeDraftQuery(tx, conversationId, viewerId),
+  ], { readOnly: true });
+  const prepared = prepareConversationMessages(messageRows, groupId, viewerId, limit, knownMemberGroupIds);
+  const draftRow = draftRows[0] as AiChatDraftRow | undefined;
+  const draftRefs = draftRow ? draftSourceRefs(draftRow, groupId) : null;
+  const draftInfos = draftRefs ? sourceRefsToRefInfos(draftRefs) : null;
+  const unionMap = new Map<string, RefInfo>(
+    prepared.unionInfos.map((info) => [sourceRefKey({ ref: info.ref, groupId: info.groupId }), info])
+  );
+  for (const info of draftInfos ?? []) {
+    if (info.kind === "person" && info.recordId === viewerId) continue;
+    if (info.kind === "group" && info.recordId !== null && knownMemberGroupIds.has(info.recordId)) continue;
+    unionMap.set(sourceRefKey({ ref: info.ref, groupId: info.groupId }), info);
+  }
+  const union = [...unionMap.values()];
+  const accessible = union.length > 0
+    ? await accessibleRefs(union, viewerId)
+    : new Set<string>();
+  const page = await finishConversationMessages(prepared, viewerId, accessible, knownMemberGroupIds);
+  let activeDraft: AiChatDraftResponse | null = null;
+  if (draftRow && draftInfos !== null) {
+    const draftAllowed = draftInfos.every((info) =>
+      (info.kind === "group" && info.recordId !== null && knownMemberGroupIds.has(info.recordId)) ||
+      accessible.has(info.ref)
+    );
+    if (draftAllowed) activeDraft = draftResponse(draftRow, groupId);
+  }
+  return { messages: page.messages, hasMore: page.hasMore, activeDraft };
+}
+
+export type RouterWindowMessage = {
   role: "user" | "assistant";
   body: string;
   sourceRefs: SourceRef[];
@@ -1203,10 +1425,18 @@ export async function loadRouterWindow(
   event?: AiAppEvent;
   proposal?: NonNullable<ReturnType<typeof proposalHistoryNote>>;
   hasReceipt?: boolean;
-}[]> {
-  const after = afterMessageId ?? 0;
-  const rows = await sql`
-    SELECT m.role, m.body, m.status, m.source_refs, m.ledger_check, m.app_event, COALESCE(m.evidence_links, '[]'::jsonb) AS evidence_links,
+};
+
+export function routerWindowQuery(
+  query: NeonQueryFunctionInTransaction<false, false>,
+  conversationId: number,
+  after: number,
+  currentUserMessageId: number,
+  limit: number,
+  viewerId: number,
+) {
+  return query`
+    SELECT m.role, m.body, m.status, m.id, m.source_refs, m.ledger_check, m.app_event, COALESCE(m.evidence_links, '[]'::jsonb) AS evidence_links,
       EXISTS (SELECT 1 FROM ai_chat_attachments a WHERE a.message_id = m.id) AS has_receipt,
       m.proposal_draft_id, (d.state) AS proposal_state, (d.draft_json) AS proposal_draft_json,
       (d.proposal) AS proposal_json, (d.confirmed_expense_id) AS proposal_expense_id,
@@ -1237,38 +1467,74 @@ export async function loadRouterWindow(
       AND m.id > ${after} AND m.id < ${currentUserMessageId}
     ORDER BY m.id DESC
     LIMIT ${limit}`;
-  const orderedRows = rows.reverse();
+}
+
+function prepareRouterWindowRows(
+  rows: Record<string, unknown>[],
+  groupId: number,
+  viewerId: number,
+  knownMemberGroupIds?: ReadonlySet<number>,
+) {
+  const orderedRows = [...rows].reverse();
   const sourceRefsByRow = orderedRows.map((row) => messageSourceRefs(
     { role: row.role as "user" | "assistant", source_refs: row.source_refs, evidence_links: row.evidence_links },
     groupId
   ));
-  const allowedByRow = await sourceRefsBatchAccessibleStrict(sourceRefsByRow, viewerId);
-  const messages: {
-    role: "user" | "assistant";
-    body: string;
-    sourceRefs: SourceRef[];
-    unverifiedFigures?: string[];
-    ledgerFacts?: string[];
-    ledgerExplanation?: string;
-    event?: AiAppEvent;
-    proposal?: NonNullable<ReturnType<typeof proposalHistoryNote>>;
-    hasReceipt?: boolean;
-  }[] = [];
+  const sourceInfosByRow = sourceRefsByRow.map((entry) =>
+    entry === null ? null : sourceRefsToRefInfos(entry)
+  );
+  const checksByRow = orderedRows.map((row) => storedCheck(row.ledger_check));
+  const subjectInfosByRow = orderedRows.map((row, index) => {
+    const role = row.role as "user" | "assistant";
+    if ((role === "assistant" && row.status === "mismatch") || sourceInfosByRow[index] === null) return [];
+    return subjectRefs(checksByRow[index]?.subjects ?? []).map((entry) =>
+      refInfo(entry.kind as RefKind, Number(entry.recordId), entry.label, entry.groupId)
+    );
+  });
+  const isKnownGroup = (info: RefInfo) =>
+    info.kind === "group" && info.recordId !== null && knownMemberGroupIds?.has(info.recordId) === true;
+  const unionMap = new Map<string, RefInfo>();
+  const addInfo = (info: RefInfo) => {
+    if (info.kind === "person" && info.recordId === viewerId) return;
+    if (isKnownGroup(info)) return;
+    unionMap.set(sourceRefKey({ ref: info.ref, groupId: info.groupId }), info);
+  };
+  for (const infos of sourceInfosByRow) {
+    for (const info of infos ?? []) addInfo(info);
+  }
+  for (const infos of subjectInfosByRow) {
+    for (const info of infos) addInfo(info);
+  }
+  return { orderedRows, sourceRefsByRow, sourceInfosByRow, checksByRow, subjectInfosByRow, unionInfos: [...unionMap.values()] };
+}
+
+function finishRouterWindowRows(
+  prepared: ReturnType<typeof prepareRouterWindowRows>,
+  groupId: number,
+  viewerId: number,
+  accessible: ReadonlySet<string>,
+  knownMemberGroupIds?: ReadonlySet<number>,
+): RouterWindowMessage[] {
+  const { orderedRows, sourceRefsByRow, sourceInfosByRow, checksByRow, subjectInfosByRow } = prepared;
+  const isKnownGroup = (info: RefInfo) =>
+    info.kind === "group" && info.recordId !== null && knownMemberGroupIds?.has(info.recordId) === true;
+  const isAccessibleInfo = (info: RefInfo) =>
+    isKnownGroup(info) || accessible.has(info.ref);
+  const messages: RouterWindowMessage[] = [];
   for (let index = 0; index < orderedRows.length; index++) {
     const row = orderedRows[index];
     const role = row.role as "user" | "assistant";
     if (role === "assistant" && row.status === "mismatch") continue;
     const sourceRefs = sourceRefsByRow[index];
-    if (sourceRefs === null || !allowedByRow[index]) continue;
+    const sourceInfos = sourceInfosByRow[index];
+    if (sourceRefs === null || sourceInfos === null || !sourceInfos.every(isAccessibleInfo)) continue;
     const event = storedEvent(row.app_event, groupId);
-    const proposal = proposalHistoryNote(proposalFromRow(row as Record<string, unknown>));
-    const check = storedCheck(row.ledger_check);
-    const subjectInfos = subjectRefs(check?.subjects ?? []).map((entry) =>
-      refInfo(entry.kind as RefKind, Number(entry.recordId), entry.label, entry.groupId)
-    );
-    const subjectAccess = subjectInfos.length > 0
-      ? await accessibleRefs(subjectInfos, viewerId)
-      : new Set<string>();
+    const proposal = proposalHistoryNote(proposalFromRow(row));
+    const check = checksByRow[index];
+    const subjectAccess = new Set<string>();
+    for (const info of subjectInfosByRow[index]) {
+      if (isAccessibleInfo(info)) subjectAccess.add(info.ref);
+    }
     const visibleSubjects = check?.subjects
       ? filterSubjectsForAccess(check.subjects, subjectAccess)
       : [];
@@ -1308,6 +1574,112 @@ export async function loadRouterWindow(
     });
   }
   return messages;
+}
+
+export async function loadRouterWindow(
+  conversationId: number,
+  afterMessageId: number | null,
+  currentUserMessageId: number,
+  limit: number,
+  viewerId: number,
+  groupId: number,
+  knownMemberGroupIds?: ReadonlySet<number>,
+): Promise<RouterWindowMessage[]> {
+  const after = afterMessageId ?? 0;
+  const rows = await routerWindowQuery(sql, conversationId, after, currentUserMessageId, limit, viewerId);
+  const prepared = prepareRouterWindowRows(rows as Record<string, unknown>[], groupId, viewerId, knownMemberGroupIds);
+  const accessible = prepared.unionInfos.length > 0
+    ? await accessibleRefs(prepared.unionInfos, viewerId)
+    : new Set<string>();
+  return finishRouterWindowRows(prepared, groupId, viewerId, accessible, knownMemberGroupIds);
+}
+
+export interface PreRouterState {
+  compaction: CompactionResult;
+  history: RouterWindowMessage[];
+  activeDraft: AiChatDraftResponse | null;
+}
+
+export async function loadPreRouterState(args: {
+  conversationId: number;
+  currentUserMessageId: number;
+  viewerId: number;
+  groupId: number;
+  groupName: string;
+  members: AiChatGroupContext["members"];
+}): Promise<PreRouterState> {
+  const startedAt = Date.now();
+  const config = compactionConfig();
+  const fetchLimit = Math.max(MAX_HISTORY_MESSAGES, config.recentWindow);
+  const [, compactionRows, uncompactedRows, windowRows, draftRows] = await sql.transaction((tx) => [
+    ...compactionReadQueries(tx, args.conversationId, args.currentUserMessageId),
+    routerWindowQuery(tx, args.conversationId, 0, args.currentUserMessageId, fetchLimit, args.viewerId),
+    activeDraftQuery(tx, args.conversationId, args.viewerId),
+  ]);
+
+  const knownGroups = new Set([args.groupId]);
+  const latestRow = compactionRows[0] as Record<string, unknown> | undefined;
+  const latest = mapCompactionRow(latestRow);
+  const latestInfos = latest ? sourceRefsToRefInfos(latest.sourceRefs) : null;
+
+  const draftRow = draftRows[0] as AiChatDraftRow | undefined;
+  const draftRefs = draftRow ? draftSourceRefs(draftRow, args.groupId) : null;
+  const draftInfos = draftRefs ? sourceRefsToRefInfos(draftRefs) : null;
+
+  const allWindowRows = windowRows as Record<string, unknown>[];
+  const preparedAllWindow = prepareRouterWindowRows(allWindowRows, args.groupId, args.viewerId, knownGroups);
+
+  const unionMap = new Map<string, RefInfo>(
+    preparedAllWindow.unionInfos.map((info) => [sourceRefKey({ ref: info.ref, groupId: info.groupId }), info])
+  );
+  const addInfo = (info: RefInfo) => {
+    if (info.kind === "person" && info.recordId === args.viewerId) return;
+    if (info.kind === "group" && info.recordId !== null && knownGroups.has(info.recordId)) return;
+    unionMap.set(sourceRefKey({ ref: info.ref, groupId: info.groupId }), info);
+  };
+  for (const info of latestInfos ?? []) addInfo(info);
+  for (const info of draftInfos ?? []) addInfo(info);
+
+  const union = [...unionMap.values()];
+  const accessible = union.length > 0
+    ? await accessibleRefs(union, args.viewerId)
+    : new Set<string>();
+
+  const isAccessibleInfo = (info: RefInfo) =>
+    (info.kind === "group" && info.recordId !== null && knownGroups.has(info.recordId)) ||
+    accessible.has(info.ref);
+
+  const visibleLatest = latest && latestInfos !== null && latestInfos.every(isAccessibleInfo)
+    ? latest
+    : null;
+
+  const compaction = await finishCompactionFromRows({
+    conversationId: args.conversationId,
+    viewerId: args.viewerId,
+    groupId: args.groupId,
+    members: args.members,
+    startedAt,
+    latestRow,
+    latest,
+    visibleLatest,
+    messageRows: uncompactedRows as Record<string, unknown>[],
+  });
+
+  const throughMessageId = compaction.latest?.throughMessageId ?? null;
+  const effectiveLimit = compaction.latest ? config.recentWindow : MAX_HISTORY_MESSAGES;
+  const filteredWindowRows = allWindowRows
+    .filter((row) => throughMessageId === null || Number(row.id) > throughMessageId)
+    .slice(0, effectiveLimit);
+  const preparedWindow = filteredWindowRows.length === allWindowRows.length
+    ? preparedAllWindow
+    : prepareRouterWindowRows(filteredWindowRows, args.groupId, args.viewerId, knownGroups);
+  const history = finishRouterWindowRows(preparedWindow, args.groupId, args.viewerId, accessible, knownGroups);
+
+  let activeDraft: AiChatDraftResponse | null = null;
+  if (draftRow && draftInfos !== null && draftInfos.every(isAccessibleInfo)) {
+    activeDraft = draftResponse(draftRow, args.groupId);
+  }
+  return { compaction, history, activeDraft };
 }
 
 export async function appendMessage(args: {
@@ -1590,6 +1962,125 @@ export async function finalizeAssistantReply(args: FinalizeReplyArgs): Promise<F
   return { won: messageId !== null, messageId, replyId };
 }
 
+export interface StartUserTurnResult {
+  conversationId: number;
+  userMessageId: number;
+  claimed: boolean;
+  retryAfterMs: number;
+  storedRequest: StoredRequest | null;
+}
+
+export async function startAiChatUserTurn(args: {
+  groupId: number;
+  userId: number;
+  body: string;
+  clientRequestId: string | null;
+  attemptToken: string | null;
+  receipts: { filename: string; mime: string; data: Buffer }[];
+  claimTtlMs?: number;
+}): Promise<StartUserTurnResult> {
+  const ttl = args.claimTtlMs ?? AI_CHAT_CLAIM_TTL_MS;
+  if (!args.clientRequestId) {
+    const [convRows, inserted] = await sql.transaction((tx) => [
+      tx`INSERT INTO ai_chat_conversations (group_id, user_id)
+        VALUES (${args.groupId}, ${args.userId})
+        ON CONFLICT (group_id, user_id) DO UPDATE SET updated_at = now()
+        RETURNING id`,
+      tx`INSERT INTO ai_chat_messages (conversation_id, role, body, status)
+        SELECT c.id, 'user', ${args.body}, 'complete'
+        FROM ai_chat_conversations c
+        WHERE c.group_id = ${args.groupId} AND c.user_id = ${args.userId}
+        RETURNING id`,
+    ]);
+    return {
+      conversationId: Number(convRows[0].id),
+      userMessageId: Number(inserted[0].id),
+      claimed: true,
+      retryAfterMs: ttl,
+      storedRequest: null,
+    };
+  }
+
+  const [convRows, existingRows, attachmentRows, insertedRows] = await sql.transaction((tx) => [
+    tx`INSERT INTO ai_chat_conversations (group_id, user_id)
+      VALUES (${args.groupId}, ${args.userId})
+      ON CONFLICT (group_id, user_id) DO UPDATE SET updated_at = now()
+      RETURNING id`,
+    tx`SELECT m.id, m.body
+      FROM ai_chat_messages m
+      WHERE m.conversation_id = (
+          SELECT c.id FROM ai_chat_conversations c WHERE c.group_id = ${args.groupId} AND c.user_id = ${args.userId}
+        )
+        AND m.role = 'user' AND m.client_request_id = ${args.clientRequestId}::uuid
+      ORDER BY m.id LIMIT 1`,
+    tx`SELECT a.filename, a.mime, a.size_bytes, a.data
+      FROM ai_chat_attachments a
+      WHERE a.message_id = (
+        SELECT m.id FROM ai_chat_messages m
+        WHERE m.conversation_id = (
+            SELECT c.id FROM ai_chat_conversations c WHERE c.group_id = ${args.groupId} AND c.user_id = ${args.userId}
+          )
+          AND m.role = 'user' AND m.client_request_id = ${args.clientRequestId}::uuid
+        ORDER BY m.id LIMIT 1
+      )
+      ORDER BY a.id`,
+    tx`INSERT INTO ai_chat_messages (conversation_id, role, body, status, client_request_id, attempt_token, claim_expires_at)
+      SELECT c.id, 'user', ${args.body}, 'complete', ${args.clientRequestId}::uuid,
+        ${args.attemptToken}::uuid, now() + ${ttl} * interval '1 millisecond'
+      FROM ai_chat_conversations c
+      WHERE c.group_id = ${args.groupId} AND c.user_id = ${args.userId}
+        AND NOT EXISTS (
+          SELECT 1 FROM ai_chat_messages m
+          WHERE m.conversation_id = c.id AND m.role = 'user' AND m.client_request_id = ${args.clientRequestId}::uuid
+        )
+      ON CONFLICT (conversation_id, client_request_id) WHERE role = 'user' AND client_request_id IS NOT NULL
+      DO NOTHING
+      RETURNING id`,
+  ]);
+
+  const conversationId = Number(convRows[0].id);
+  if (existingRows.length === 0 && insertedRows[0]) {
+    return {
+      conversationId,
+      userMessageId: Number(insertedRows[0].id),
+      claimed: true,
+      retryAfterMs: ttl,
+      storedRequest: null,
+    };
+  }
+
+  const storedRequest: StoredRequest | null = existingRows[0]
+    ? {
+      id: Number(existingRows[0].id),
+      body: String(existingRows[0].body),
+      attachments: (attachmentRows ?? []).map((row) => ({
+        filename: String(row.filename),
+        mime: String(row.mime),
+        sizeBytes: Number(row.size_bytes),
+        data: row.data as Buffer,
+      })),
+    }
+    : await loadStoredRequest(conversationId, args.clientRequestId);
+
+  if (storedRequest && !storedRequestMatches(storedRequest, args.body, args.receipts)) {
+    throw new DomainError("This request was already sent with different content.", 409);
+  }
+  const claim = await claimUserMessage({
+    conversationId,
+    body: args.body,
+    clientRequestId: args.clientRequestId,
+    attemptToken: args.attemptToken!,
+    claimTtlMs: ttl,
+  });
+  return {
+    conversationId,
+    userMessageId: claim.id,
+    claimed: claim.claimed,
+    retryAfterMs: claim.retryAfterMs,
+    storedRequest,
+  };
+}
+
 export async function insertChatAttachment(args: {
   conversationId: number;
   messageId: number;
@@ -1604,6 +2095,26 @@ export async function insertChatAttachment(args: {
     VALUES (${args.conversationId}, ${args.messageId}, ${args.groupId}, ${args.userId}, ${args.filename}, ${args.mime}, ${args.data.length}, ${args.data})
     RETURNING id`;
   return Number(rows[0].id);
+}
+
+export async function insertChatAttachments(
+  entries: {
+    conversationId: number;
+    messageId: number;
+    groupId: number;
+    userId: number;
+    filename: string;
+    mime: string;
+    data: Buffer;
+  }[]
+): Promise<number[]> {
+  if (entries.length === 0) return [];
+  if (entries.length === 1) return [await insertChatAttachment(entries[0])];
+  const results = await sql.transaction((tx) => entries.map((entry) => tx`
+    INSERT INTO ai_chat_attachments (conversation_id, message_id, group_id, user_id, filename, mime, size_bytes, data)
+    VALUES (${entry.conversationId}, ${entry.messageId}, ${entry.groupId}, ${entry.userId}, ${entry.filename}, ${entry.mime}, ${entry.data.length}, ${entry.data})
+    RETURNING id`));
+  return results.map((rows) => Number(rows[0].id));
 }
 
 export function activeDraftQuery(

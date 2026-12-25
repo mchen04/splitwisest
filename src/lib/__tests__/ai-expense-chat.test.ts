@@ -110,6 +110,10 @@ function baseDraft(overrides: Partial<AiDraftInput> = {}): AiDraftInput {
 beforeEach(() => {
   db.sql.mockReset();
   db.transaction.mockReset();
+  db.transaction.mockImplementation((run: unknown) => {
+    const queries = typeof run === "function" ? run(db.sql) : run;
+    return Promise.all(queries as Promise<unknown>[]);
+  });
 });
 
 describe("AI chat access control", () => {
@@ -580,6 +584,8 @@ describe("message source references", () => {
     db.sql.mockResolvedValueOnce([{ id: "7" }]);
     const page = await loadConversationMessages(4, 7, 1, 50);
     expect(page.messages).toHaveLength(2);
+    expect(db.transaction).toHaveBeenCalledTimes(1);
+    expect(db.transaction.mock.calls[0][1]).toEqual({ readOnly: true });
     expect(db.sql).toHaveBeenCalledTimes(3);
   });
 
@@ -597,9 +603,9 @@ describe("message source references", () => {
   it("keeps a legacy message whose linked expense was deleted while the viewer stays in the group", async () => {
     db.sql.mockResolvedValueOnce([assistantRow([expenseLink, balancesLink])]);
     db.sql.mockResolvedValueOnce([]);
+    db.sql.mockResolvedValueOnce([{ id: "7" }]);
     db.sql.mockResolvedValueOnce([]);
     db.sql.mockResolvedValueOnce([{ group_id: "7" }]);
-    db.sql.mockResolvedValueOnce([{ id: "7" }]);
     const page = await loadConversationMessages(4, 7, 1, 50);
     expect(page.messages[0].body).toBe("You owe Ben $5.00");
     expect(page.messages[0].links.map((link) => link.label)).toEqual(["Dinner", "Group balances"]);
@@ -619,9 +625,9 @@ describe("message source references", () => {
       { kind: "expense", label: "Home rent", href: "/groups/9?expense=5", recordId: 5 },
     ])]);
     db.sql.mockResolvedValueOnce([]);
-    db.sql.mockResolvedValueOnce([]);
-    db.sql.mockResolvedValueOnce([]);
     db.sql.mockResolvedValueOnce([{ id: "7" }]);
+    db.sql.mockResolvedValueOnce([]);
+    db.sql.mockResolvedValueOnce([]);
     const page = await loadConversationMessages(4, 7, 1, 50);
     expect(page.messages[0].body).toBe(WITHHELD_DEBT_BODY);
     expect(page.messages[0].links).toEqual([]);
@@ -841,23 +847,27 @@ describe("draft proposal", () => {
   });
 
   it("keeps a draft whose earlier-viewed expense was deleted while the viewer stays in the group", async () => {
-    db.sql.mockResolvedValueOnce([{
-      id: 9,
-      group_id: 7,
-      state: "draft",
-      draft_json: baseDraft(),
-      proposal: baseDraft(),
-      source_refs: [{ ref: "group:7", groupId: 7 }, { ref: "expense:5", groupId: 7 }],
-      revision: "rev-1",
-      confirm_request_id: null,
-      confirmed_expense_id: null,
-      created_at: "2026-12-05T00:00:00Z",
-      updated_at: "2026-12-05T00:00:00Z",
-    }]);
-    db.sql.mockResolvedValueOnce([]);
-    db.sql.mockResolvedValueOnce([]);
-    db.sql.mockResolvedValueOnce([{ group_id: "7" }]);
-    db.sql.mockResolvedValueOnce([{ id: "7" }]);
+    db.sql.mockImplementation((strings: TemplateStringsArray) => {
+      const text = strings.join("?");
+      if (text.includes("FROM ai_chat_drafts")) {
+        return Promise.resolve([{
+          id: 9,
+          group_id: 7,
+          state: "draft",
+          draft_json: baseDraft(),
+          proposal: baseDraft(),
+          source_refs: [{ ref: "group:7", groupId: 7 }, { ref: "expense:5", groupId: 7 }],
+          revision: "rev-1",
+          confirm_request_id: null,
+          confirmed_expense_id: null,
+          created_at: "2026-12-05T00:00:00Z",
+          updated_at: "2026-12-05T00:00:00Z",
+        }]);
+      }
+      if (text.includes("SELECT g.id FROM groups g")) return Promise.resolve([{ id: "7" }]);
+      if (text.includes("SELECT group_id FROM group_members")) return Promise.resolve([{ group_id: "7" }]);
+      return Promise.resolve([]);
+    });
     await expect(loadActiveDraft(4, 1, 7)).resolves.not.toBeNull();
   });
 
@@ -1353,38 +1363,43 @@ describe("draft proposal records", () => {
 
 describe("stored evidence access", () => {
   it("drops evidence links into a group the viewer can no longer read", async () => {
-    db.sql.mockResolvedValueOnce([{
-      id: 10,
-      role: "assistant",
-      body: "You owe Ben $5.00",
-      status: "complete",
-      created_at: "2026-12-05T00:00:00Z",
-      evidence_links: [{ kind: "expense", label: "Home rent", href: "/groups/9?expense=5", recordId: 5 }],
-      source_refs: [{ ref: "group:7", groupId: 7 }],
-      ledger_check: {
-        status: "checked",
-        facts: [{
-          text: "Home rent in Home: $5.00",
-          scope: "record",
-          groupId: 9,
-          groupName: "Home",
-          informational: false,
-          evidence: [{ kind: "expense", label: "Home rent", href: "/groups/9?expense=5", recordId: 5, groupId: 9, groupName: "Home" }],
-        }],
-        unverified: [],
-      },
-      app_event: null,
-      attachments: [],
-      proposal_draft_id: null,
-      proposal_state: null,
-      proposal_draft_json: null,
-      proposal_json: null,
-      proposal_expense_id: null,
-      proposal_superseded: null,
-      proposal_saved: null,
-    }]);
-    db.sql.mockResolvedValueOnce([{ id: "7" }]);
-    db.sql.mockResolvedValueOnce([]);
+    db.sql.mockImplementation((strings: TemplateStringsArray) => {
+      const text = strings.join("?");
+      if (text.includes("SELECT m.id, m.role")) {
+        return Promise.resolve([{
+          id: 10,
+          role: "assistant",
+          body: "You owe Ben $5.00",
+          status: "complete",
+          created_at: "2026-12-05T00:00:00Z",
+          evidence_links: [{ kind: "expense", label: "Home rent", href: "/groups/9?expense=5", recordId: 5 }],
+          source_refs: [{ ref: "group:7", groupId: 7 }],
+          ledger_check: {
+            status: "checked",
+            facts: [{
+              text: "Home rent in Home: $5.00",
+              scope: "record",
+              groupId: 9,
+              groupName: "Home",
+              informational: false,
+              evidence: [{ kind: "expense", label: "Home rent", href: "/groups/9?expense=5", recordId: 5, groupId: 9, groupName: "Home" }],
+            }],
+            unverified: [],
+          },
+          app_event: null,
+          attachments: [],
+          proposal_draft_id: null,
+          proposal_state: null,
+          proposal_draft_json: null,
+          proposal_json: null,
+          proposal_expense_id: null,
+          proposal_superseded: null,
+          proposal_saved: null,
+        }]);
+      }
+      if (text.includes("SELECT g.id FROM groups g")) return Promise.resolve([{ id: "7" }]);
+      return Promise.resolve([]);
+    });
     const page = await loadConversationMessages(4, 7, 1, 50);
     expect(page.messages[0].body).toBe("You owe Ben $5.00");
     expect(page.messages[0].links).toEqual([]);
@@ -2106,5 +2121,102 @@ describe("receipt answer reload parity", () => {
     }));
     const page = await loadConversationMessages(4, 7, 1, 50);
     expect(page.messages[0].body).toBe(`${note}\n\n${fact}`);
+  });
+});
+
+describe("batched router window and viewer display evidence", () => {
+  it("batches all 10 assistant turns and their subjects into one read-only access transaction in loadRouterWindow", async () => {
+    const rows = Array.from({ length: 10 }, (_, index) => {
+      const id = 20 - index;
+      const expId = 100 + index;
+      return {
+        id,
+        role: "assistant",
+        body: `Turn ${index + 1}`,
+        status: "complete",
+        source_refs: [{ ref: "group:7", groupId: 7 }, { ref: `expense:${expId}`, groupId: 7 }],
+        evidence_links: [],
+        ledger_check: {
+          version: 2,
+          subjects: [{
+            kind: "record",
+            id: `r${expId}`,
+            recordKind: "expense",
+            recordId: expId,
+            title: `Dinner ${index + 1}`,
+            date: "2026-12-04",
+            group: { id: 7, name: "Eaters" },
+            currency: "USD",
+            amountCents: 2000,
+            payer: { id: 1, name: "Mia", linkable: false },
+            shares: [{ person: { id: 1, name: "Mia", linkable: false }, cents: 1000 }],
+            href: `/groups/7?expense=${expId}`,
+            receiptHref: null,
+          }],
+          hiddenCount: 0,
+          unsupported: [],
+          explanation: "",
+        },
+        app_event: null,
+        has_receipt: false,
+        proposal_draft_id: null,
+        proposal_state: null,
+        proposal_draft_json: null,
+        proposal_json: null,
+        proposal_expense_id: null,
+        proposal_receipt_message_id: null,
+        proposal_superseded: null,
+        proposal_saved: null,
+      };
+    });
+    db.sql.mockImplementation((strings: TemplateStringsArray) => {
+      const text = strings.join("?");
+      if (text.includes("SELECT m.role")) return Promise.resolve(rows);
+      if (text.includes("SELECT e.id, e.group_id FROM expenses e")) {
+        return Promise.resolve(Array.from({ length: 10 }, (_, i) => ({ id: 100 + i, group_id: 7 })));
+      }
+      if (text.includes("SELECT g.id FROM groups g")) return Promise.resolve([{ id: 7 }]);
+      return Promise.resolve([]);
+    });
+    const window = await loadRouterWindow(4, null, 30, 10, 1, 7);
+    expect(window).toHaveLength(10);
+    expect(db.transaction).toHaveBeenCalledTimes(1);
+    expect(db.transaction.mock.calls[0][1]).toEqual({ readOnly: true });
+    expect(window[0].ledgerFacts?.[0]).toContain("Dinner 10, $20.00, paid by Mia");
+  });
+
+  it("skips querying users when display evidence only references the viewer's own person ref", async () => {
+    db.sql.mockImplementation((strings: TemplateStringsArray) => {
+      const text = strings.join("?");
+      if (text.includes("SELECT m.id, m.role")) {
+        return Promise.resolve([{
+          id: 10, role: "assistant", body: "Dinner", status: "complete", created_at: "2026-12-05T00:00:00Z",
+          evidence_links: [], evidence_refs: [{ ref: "expense:5", groupId: 7 }],
+          source_refs: [{ ref: "group:7", groupId: 7 }, { ref: "expense:5", groupId: 7 }],
+          ledger_check: {
+            version: 2,
+            subjects: [{
+              kind: "record", id: "r5", recordKind: "expense", recordId: 5, title: "Dinner",
+              date: "2026-12-04", group: { id: 7, name: "Eaters" }, currency: "USD", amountCents: 2000,
+              payer: { id: 1, name: "Mia", linkable: false },
+              shares: [{ person: { id: 1, name: "Mia", linkable: false }, cents: 2000 }],
+              href: "/groups/7?expense=5", receiptHref: null,
+            }],
+            hiddenCount: 0, unsupported: [], explanation: "",
+          },
+          app_event: null, attachments: [], proposal_draft_id: null, proposal_state: null,
+          proposal_draft_json: null, proposal_json: null, proposal_expense_id: null,
+          proposal_superseded: null, proposal_saved: null,
+        }]);
+      }
+      if (text.includes("SELECT e.id, e.group_id FROM expenses e")) return Promise.resolve([{ id: 5, group_id: 7 }]);
+      if (text.includes("SELECT g.id FROM groups g")) return Promise.resolve([{ id: 7 }]);
+      return Promise.resolve([]);
+    });
+    const page = await loadConversationMessages(4, 7, 1, 50);
+    expect(page.messages[0].check?.subjects).toHaveLength(1);
+    expect(db.transaction).toHaveBeenCalledTimes(1);
+    const statements = db.sql.mock.calls.map((call) => (call[0] as TemplateStringsArray).join("?"));
+    expect(statements.some((s) => s.includes("FROM users u"))).toBe(false);
   });
 });

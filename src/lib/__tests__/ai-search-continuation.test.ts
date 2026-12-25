@@ -1,8 +1,15 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const mocks = vi.hoisted(() => ({
-  sql: vi.fn(),
-}));
+const mocks = vi.hoisted(() => {
+  const sql = vi.fn();
+  const transaction = vi.fn(async (run: unknown, _opts?: unknown) => {
+    void _opts;
+    const queries = typeof run === "function" ? run(sql) : run;
+    return Promise.all(queries as Promise<unknown>[]);
+  });
+  Object.assign(sql, { transaction });
+  return { sql, transaction };
+});
 
 vi.mock("../db", () => ({ sql: mocks.sql }));
 
@@ -61,6 +68,11 @@ function call(id: string, args: Record<string, unknown>): RouterToolCall {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mocks.transaction.mockImplementation(async (run: unknown, _opts?: unknown) => {
+    void _opts;
+    const queries = typeof run === "function" ? run(mocks.sql) : run;
+    return Promise.all(queries as Promise<unknown>[]);
+  });
 });
 
 describe("search continuation through the tool loop", () => {
