@@ -461,7 +461,7 @@ const { sql, db, jar, setCalls, onAfterRecoverRead } = vi.hoisted(() => {
         : [];
     }
 
-    if (/group_balance_rows|FROM settlements WHERE group_id IS NULL/i.test(norm)) {
+    if (/group_balance_rows|(?:FROM settlements WHERE group_id IS NULL|JOIN settlements s ON s\.group_id IS NULL)/i.test(norm)) {
       return [];
     }
 
