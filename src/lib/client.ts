@@ -18,11 +18,22 @@ export async function api<T = unknown>(
   const startOwner = syncCacheOwner();
   const startEpoch = cacheEpoch;
   if (method !== "GET") clearEphemeralReads();
-  const res = await fetch(path, {
-    method,
-    headers: opts.body ? { "Content-Type": "application/json" } : undefined,
-    body: opts.form ?? (opts.body ? JSON.stringify(opts.body) : undefined),
-  });
+  let res: Response;
+  try {
+    res = await fetch(path, {
+      method,
+      headers: opts.body ? { "Content-Type": "application/json" } : undefined,
+      body: opts.form ?? (opts.body ? JSON.stringify(opts.body) : undefined),
+    });
+  } catch (err) {
+    if (method === "GET") {
+      const currentOwner = syncCacheOwner();
+      if (cacheEpoch !== startEpoch || currentOwner !== startOwner) {
+        throw new StaleCacheOwnerError();
+      }
+    }
+    throw err;
+  }
   if (res.status === 401) {
     const currentOwner = syncCacheOwner();
     if (cacheEpoch !== startEpoch || currentOwner !== startOwner) {
@@ -36,6 +47,12 @@ export async function api<T = unknown>(
     }
   }
   const json = await res.json().catch(() => ({}));
+  if (method === "GET") {
+    const currentOwner = syncCacheOwner();
+    if (cacheEpoch !== startEpoch || currentOwner !== startOwner) {
+      throw new StaleCacheOwnerError();
+    }
+  }
   if (!res.ok) throw new ApiClientError(json.error ?? "Request failed", res.status);
   if (method !== "GET") applyWriteResult(path, json, startOwner, startEpoch);
   const confirmedWrite = (json as { expense?: unknown; message?: unknown } | null);
@@ -183,7 +200,7 @@ function notifyCacheReset(event: CacheResetEvent) {
   for (const listener of [...cacheResetListeners]) listener(event);
 }
 
-function subscribeCacheReset(listener: (event: CacheResetEvent) => void) {
+export function subscribeCacheReset(listener: (event: CacheResetEvent) => void) {
   cacheResetListeners.add(listener);
   return () => { cacheResetListeners.delete(listener); };
 }
@@ -196,7 +213,7 @@ function onStorageEvent(event: StorageEvent) {
   const nextValue = event.newValue ?? null;
   if (nextValue === null) {
     resetInMemoryState(owner, false);
-    notifyCacheReset({ loggedOut: true });
+    notifyCacheReset({ loggedOut: owner === null });
     return;
   }
   let storedOwner: string | null = null;
@@ -208,7 +225,7 @@ function onStorageEvent(event: StorageEvent) {
   }
   if (storedOwner === null || storedOwner !== owner) {
     resetInMemoryState(owner, false);
-    notifyCacheReset({ loggedOut: true });
+    notifyCacheReset({ loggedOut: owner === null });
   }
 }
 
@@ -399,11 +416,13 @@ export function apiCached<T>(path: string, force = false): Promise<T> {
       return json;
     })
     .catch((err) => {
+      const currentOwner = syncCacheOwner();
+      if (cacheEpoch !== epoch || currentOwner !== owner) {
+        throw new StaleCacheOwnerError();
+      }
       if (
         err instanceof ApiClientError &&
-        (err.status === 403 || err.status === 404) &&
-        syncCacheOwner() === owner &&
-        cacheEpoch === epoch &&
+        (err.status === 401 || err.status === 403 || err.status === 404) &&
         requestGeneration.get(path) === generation &&
         (dataCache.has(path) || cacheGet(path) !== null)
       ) {
@@ -840,9 +859,6 @@ export function useApiData<T>(
         }
         const denyStaleFallback =
           err instanceof ApiClientError && (err.status === 401 || err.status === 403 || err.status === 404);
-        if (denyStaleFallback && (dataCache.has(requestedPath) || cacheGet<T>(requestedPath) !== null)) {
-          forgetReads([requestedPath]);
-        }
         const stale = denyStaleFallback ? null : cacheGet<T>(requestedPath);
         setState({
           path: requestedPath,
@@ -929,16 +945,18 @@ export function useApiData<T>(
   }), [path, enabled, fetchData]);
   useEffect(() => {
     if (!enabled || typeof window === "undefined" || typeof document === "undefined") return;
+    const doc = document;
+    const win = window;
     const onVisible = () => {
-      if (document.hidden || !reloadOnVisible.current) return;
+      if (doc.hidden || !reloadOnVisible.current) return;
       reloadOnVisible.current = false;
       fetchData(true);
     };
-    if (typeof document.addEventListener === "function") document.addEventListener("visibilitychange", onVisible);
-    if (typeof window.addEventListener === "function") window.addEventListener("focus", onVisible);
+    if (typeof doc.addEventListener === "function") doc.addEventListener("visibilitychange", onVisible);
+    if (typeof win.addEventListener === "function") win.addEventListener("focus", onVisible);
     return () => {
-      if (typeof document.removeEventListener === "function") document.removeEventListener("visibilitychange", onVisible);
-      if (typeof window.removeEventListener === "function") window.removeEventListener("focus", onVisible);
+      if (typeof doc.removeEventListener === "function") doc.removeEventListener("visibilitychange", onVisible);
+      if (typeof win.removeEventListener === "function") win.removeEventListener("focus", onVisible);
     };
   }, [enabled, fetchData]);
   const syncKeys =

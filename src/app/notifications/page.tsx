@@ -8,7 +8,7 @@ import {
 } from "lucide-react";
 import { AppShell } from "@/components/shell";
 import { Button, Card, EmptyState, ErrorNote, Segmented } from "@/components/ui";
-import { api, fmtTime, takeEphemeralRead, useSync } from "@/lib/client";
+import { api, fmtTime, subscribeCacheReset, takeEphemeralRead, useSync } from "@/lib/client";
 import type { NotificationItem } from "@/lib/notification-types";
 import {
   TARGET_ROW_CLASS,
@@ -47,6 +47,8 @@ function categoryBadge(category: NotificationItem["category"]) {
 export function useInbox(path: string) {
   const [revision, setRevision] = useState(0);
   const [state, setState] = useState<{ path: string; data: Inbox | null; error: string | null }>({ path, data: null, error: null });
+  const requestSeq = useRef(0);
+  const reloadOnVisible = useRef(false);
   const reload = useCallback(() => setRevision((n) => n + 1), []);
   const mutate = useCallback((updater: (current: Inbox) => Inbox) => {
     setState((current) => current.data && current.path === path ? { ...current, data: updater(current.data) } : current);
@@ -54,13 +56,48 @@ export function useInbox(path: string) {
   useSync((c, previous) => {
     if (c.notificationCursor !== previous.notificationCursor || c.unread?.notifications !== previous.unread?.notifications) reload();
   });
+  useEffect(() => subscribeCacheReset(({ loggedOut }) => {
+    requestSeq.current++;
+    setState({ path, data: null, error: null });
+    if (loggedOut) {
+      reloadOnVisible.current = false;
+      return;
+    }
+    if (typeof document !== "undefined" && document.hidden) {
+      reloadOnVisible.current = true;
+      return;
+    }
+    reloadOnVisible.current = false;
+    reload();
+  }), [path, reload]);
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof document === "undefined") return;
+    const doc = document;
+    const win = window;
+    const onVisible = () => {
+      if (doc.hidden || !reloadOnVisible.current) return;
+      reloadOnVisible.current = false;
+      reload();
+    };
+    if (typeof doc.addEventListener === "function") doc.addEventListener("visibilitychange", onVisible);
+    if (typeof win.addEventListener === "function") win.addEventListener("focus", onVisible);
+    return () => {
+      if (typeof doc.removeEventListener === "function") doc.removeEventListener("visibilitychange", onVisible);
+      if (typeof win.removeEventListener === "function") win.removeEventListener("focus", onVisible);
+    };
+  }, [reload]);
   useEffect(() => {
     let active = true;
+    const seq = ++requestSeq.current;
     const request = revision === 0
       ? takeEphemeralRead<Inbox>(path) ?? api<Inbox>(path)
       : api<Inbox>(path);
-    void request.then((data) => { if (active) setState({ path, data, error: null }); })
-      .catch(() => { if (active) setState({ path, data: null, error: "Could not load notifications. Check your connection and try again." }); });
+    void request.then((data) => { if (active && seq === requestSeq.current) setState({ path, data, error: null }); })
+      .catch(() => {
+        if (active && seq === requestSeq.current) {
+          setState({ path, data: null, error: "Could not load notifications. Check your connection and try again." });
+        }
+      });
     return () => { active = false; };
   }, [path, revision]);
   return { data: state.path === path ? state.data : null, error: state.path === path ? state.error : null, reload, mutate };

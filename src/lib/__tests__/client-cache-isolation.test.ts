@@ -325,8 +325,12 @@ describe("multi-tab cross-account cache isolation", () => {
 
   it("reacts to window storage events for READ_CACHE_KEY while ignoring unrelated keys", async () => {
     let releaseConv!: (body: unknown) => void;
+    let groupFetches = 0;
     vi.stubGlobal("fetch", vi.fn((path: string) => {
-      if (path === "/api/groups/13") return Promise.resolve(jsonResponse(ALICE_GROUP_DETAIL));
+      if (path === "/api/groups/13") {
+        groupFetches += 1;
+        return Promise.resolve(jsonResponse(ALICE_GROUP_DETAIL));
+      }
       if (path === "/api/conversations") {
         return new Promise((resolve) => {
           releaseConv = (body) => resolve(jsonResponse(body));
@@ -340,6 +344,7 @@ describe("multi-tab cross-account cache isolation", () => {
     await flushMicrotasks();
     let view = renderHook(() => client.useApiData<typeof ALICE_GROUP_DETAIL>("/api/groups/13", 0, { sync: false }));
     expect(view.data).toEqual(ALICE_GROUP_DETAIL);
+    expect(groupFetches).toBe(1);
 
     // Unrelated localStorage keys must leave Alice's cache intact.
     dispatchStorage("nav.groupsOpen", "0");
@@ -347,17 +352,63 @@ describe("multi-tab cross-account cache isolation", () => {
 
     const inflightConv = client.apiCached("/api/conversations");
 
-    // Another tab clears READ_CACHE_KEY (logout) even before document.cookie catches up.
+    // Another tab logs out (cookie cleared + READ_CACHE_KEY removed).
+    doc.cookie = "";
     store.delete(READ_CACHE_KEY);
     dispatchStorage(READ_CACHE_KEY, null);
 
     expect(client.cacheGet("/api/groups/13")).toBeNull();
     view = renderHook(() => client.useApiData<typeof ALICE_GROUP_DETAIL>("/api/groups/13", 0, { sync: false }));
     expect(view.data).toBeNull();
+    expect(groupFetches).toBe(1);
 
     releaseConv(ALICE_CHATS);
     await expect(inflightConv).rejects.toThrow("Cache owner changed");
     expect(client.cacheGet("/api/conversations")).toBeNull();
+  });
+
+  it("reloads same-account tabs instead of freezing when another tab clears READ_CACHE_KEY", async () => {
+    let groupFetches = 0;
+    const freshDetail = {
+      ...ALICE_GROUP_DETAIL,
+      group: { ...ALICE_GROUP_DETAIL.group, name: "Alice Private Retreat (Updated)" },
+    };
+    vi.stubGlobal("fetch", vi.fn(async (path: string) => {
+      if (path === "/api/groups/13") {
+        groupFetches += 1;
+        return jsonResponse(groupFetches === 1 ? ALICE_GROUP_DETAIL : freshDetail);
+      }
+      return jsonResponse({});
+    }));
+    const client: Client = await import("../client");
+
+    renderHook(() => client.useApiData<typeof ALICE_GROUP_DETAIL>("/api/groups/13", 0, { sync: false }));
+    await flushMicrotasks();
+    expect(groupFetches).toBe(1);
+
+    // Same-account tab removes READ_CACHE_KEY (for example on password change or build-ID mismatch).
+    store.delete(READ_CACHE_KEY);
+    dispatchStorage(READ_CACHE_KEY, null);
+    await flushMicrotasks();
+
+    expect(groupFetches).toBe(2);
+    let view = renderHook(() => client.useApiData<typeof ALICE_GROUP_DETAIL>("/api/groups/13", 0, { sync: false }));
+    expect(view.data).toEqual(freshDetail);
+
+    // Hidden same-account tab clears immediately and defers refetch until visible.
+    doc.hidden = true;
+    store.delete(READ_CACHE_KEY);
+    dispatchStorage(READ_CACHE_KEY, null);
+    expect(groupFetches).toBe(2);
+    view = renderHook(() => client.useApiData<typeof ALICE_GROUP_DETAIL>("/api/groups/13", 0, { sync: false }));
+    expect(view.data).toBeNull();
+
+    doc.hidden = false;
+    doc.dispatchEvent(new Event("visibilitychange"));
+    await flushMicrotasks();
+    expect(groupFetches).toBe(3);
+    view = renderHook(() => client.useApiData<typeof ALICE_GROUP_DETAIL>("/api/groups/13", 0, { sync: false }));
+    expect(view.data).toEqual(freshDetail);
   });
 });
 
@@ -463,6 +514,96 @@ describe("single-tab soft-nav logout/login inflight isolation", () => {
     pending[1](jsonResponse(BOB_GROUPS));
     await expect(bobReq).resolves.toEqual(BOB_GROUPS);
     expect(client.cacheGet("/api/groups")).toEqual(BOB_GROUPS);
+  });
+
+  it("rejects uncached GETs (notifications, warm reads, incremental chat) when the owner changes mid-flight", async () => {
+    const pending: Array<{ path: string; resolve: (resp: ReturnType<typeof jsonResponse>) => void }> = [];
+    vi.stubGlobal("fetch", vi.fn((path: string) => new Promise((resolve) => {
+      pending.push({ path, resolve });
+    })));
+    const client: Client = await import("../client");
+
+    const notifCached = client.apiCached("/api/notifications?unread=0");
+    const warmNotif = client.warmEphemeralRead("/api/notifications?unread=1");
+    const chatSince = client.api("/api/groups/13/messages?since=5");
+    expect(pending).toHaveLength(3);
+
+    doc.cookie = `sw_cache_owner=${BOB_OWNER}`;
+
+    pending[0].resolve(jsonResponse({ notifications: [{ id: 9, title: "Alice private alert" }], unreadCount: 1 }));
+    pending[1].resolve(jsonResponse({ notifications: [{ id: 10, title: "Alice warm alert" }], unreadCount: 1 }));
+    pending[2].resolve(jsonResponse({ messages: [{ id: 6, body: "Secret gate code 4821" }] }));
+
+    await expect(notifCached).rejects.toThrow("Cache owner changed");
+    await expect(warmNotif).rejects.toThrow("Cache owner changed");
+    await expect(chatSince).rejects.toThrow("Cache owner changed");
+  });
+
+  it.each([
+    ["HTTP 500", () => Promise.resolve(jsonResponse({ error: "Upstream failure" }, 500))],
+    ["network failure", () => Promise.reject(new TypeError("Failed to fetch"))],
+  ])("drops a stale-owner %s instead of overwriting the new account's load in useApiData", async (_label, makeFailure) => {
+    let releaseAlice!: () => void;
+    let releaseBob!: () => void;
+    let call = 0;
+    vi.stubGlobal("fetch", vi.fn(() => {
+      call += 1;
+      if (call === 1) {
+        return new Promise((resolve, reject) => {
+          releaseAlice = () => {
+            makeFailure().then(resolve, reject);
+          };
+        });
+      }
+      return new Promise((resolve) => {
+        releaseBob = () => resolve(jsonResponse(BOB_GROUPS));
+      });
+    }));
+    const client: Client = await import("../client");
+
+    renderHook(() => client.useApiData<typeof BOB_GROUPS>("/api/groups", 0, { sync: false }));
+    expect(call).toBe(1);
+
+    // Tab 2 switches to Bob before Alice's in-flight request fails.
+    doc.cookie = `sw_cache_owner=${BOB_OWNER}`;
+    releaseAlice();
+    await flushMicrotasks();
+
+    // While Bob's replacement request is still in flight, Alice's error must not appear.
+    let view = renderHook(() => client.useApiData<typeof BOB_GROUPS>("/api/groups", 0, { sync: false }));
+    expect(call).toBe(2);
+    expect(view.error).toBeNull();
+    expect(view.status).toBeNull();
+    expect(view.settled).toBe(false);
+
+    releaseBob();
+    await flushMicrotasks();
+
+    view = renderHook(() => client.useApiData<typeof BOB_GROUPS>("/api/groups", 0, { sync: false }));
+    expect(view.error).toBeNull();
+    expect(view.status).toBe(200);
+    expect(view.data).toEqual(BOB_GROUPS);
+  });
+
+  it("does not let an older 403/404 response evict a newer 200 payload from the read cache", async () => {
+    const pending: Array<(resp: ReturnType<typeof jsonResponse>) => void> = [];
+    vi.stubGlobal("fetch", vi.fn(() => new Promise((resolve) => { pending.push(resolve); })));
+    const client: Client = await import("../client");
+
+    // Mount useApiData (generation 1), then run a newer forced read (generation 2) that succeeds first.
+    renderHook(() => client.useApiData<typeof ALICE_GROUP_DETAIL>("/api/groups/13", 0, { sync: false }));
+    const newer = client.apiCached<typeof ALICE_GROUP_DETAIL>("/api/groups/13", true);
+    expect(pending).toHaveLength(2);
+
+    pending[1](jsonResponse(ALICE_GROUP_DETAIL, 200));
+    await expect(newer).resolves.toEqual(ALICE_GROUP_DETAIL);
+    flushIdleCallbacks();
+
+    pending[0](jsonResponse({ error: "Forbidden" }, 403));
+    await flushMicrotasks();
+
+    expect(client.cacheGet("/api/groups/13")).toEqual(ALICE_GROUP_DETAIL);
+    expect(readStoredCache()?.entries.map(([path]) => path)).toEqual(["/api/groups/13"]);
   });
 });
 
