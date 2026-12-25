@@ -20,9 +20,25 @@ const PatchBody = z.object({
     .regex(/^[a-z0-9_]+$/i, "Username can only contain letters, numbers, and underscores"),
 });
 
-function isUniqueViolation(err: unknown): boolean {
-  return err instanceof Error
-    && ("code" in err ? (err as { code?: unknown }).code === "23505" : /duplicate key/i.test(err.message));
+const USERNAME_UNIQUE_CONSTRAINTS = new Set([
+  "users_username_key",
+  "users_lower_username_idx",
+]);
+
+function isUsernameUniqueViolation(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const pgErr = err as { code?: unknown; constraint?: unknown };
+  if ("code" in pgErr && pgErr.code !== undefined) {
+    if (pgErr.code !== "23505") return false;
+  } else if (!/duplicate key/i.test(err.message)) {
+    return false;
+  }
+  if (typeof pgErr.constraint === "string" && pgErr.constraint.length > 0) {
+    return USERNAME_UNIQUE_CONSTRAINTS.has(pgErr.constraint);
+  }
+  // Neon HTTP proxy responses may omit the structured constraint field and only include it in the message.
+  const match = err.message.match(/unique constraint "([^"]+)"/i);
+  return match ? USERNAME_UNIQUE_CONSTRAINTS.has(match[1]) : false;
 }
 
 // Update the caller's display name and username (username uniqueness enforced).
@@ -58,7 +74,7 @@ export const PATCH = handler(async (req: NextRequest) => {
     if (rows[0]?.taken) badRequest("That username is taken");
     result = [user as Record<string, unknown>];
   } catch (err) {
-    if (isUniqueViolation(err)) badRequest("That username is taken");
+    if (isUsernameUniqueViolation(err)) badRequest("That username is taken");
     throw err;
   }
   const user = result[0];

@@ -694,10 +694,27 @@ export async function updateExpenseWithActivity(
         AND to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') = ${effectiveInput.expectedUpdatedAt}
       RETURNING id
     ),
+    shares_changed AS (
+      SELECT upd.id
+      FROM upd
+      WHERE EXISTS (
+        SELECT 1
+        FROM (
+          SELECT es.user_id, es.share_cents, es.raw_input
+          FROM expense_shares es
+          WHERE es.expense_id = upd.id
+        ) cur
+        FULL OUTER JOIN share_rows x ON x.user_id = cur.user_id
+        WHERE cur.user_id IS NULL
+           OR x.user_id IS NULL
+           OR cur.share_cents IS DISTINCT FROM x.share_cents
+           OR cur.raw_input IS DISTINCT FROM x.raw_input
+      )
+    ),
     del_s AS (
       DELETE FROM expense_shares es
-      USING upd
-      WHERE es.expense_id = upd.id
+      USING shares_changed sc
+      WHERE es.expense_id = sc.id
       RETURNING 1
     ),
     del_i AS (
@@ -708,8 +725,8 @@ export async function updateExpenseWithActivity(
     ),
     ins_s AS (
       INSERT INTO expense_shares (expense_id, user_id, share_cents, raw_input)
-      SELECT upd.id, x.user_id, x.share_cents, x.raw_input
-      FROM upd
+      SELECT sc.id, x.user_id, x.share_cents, x.raw_input
+      FROM shares_changed sc
       CROSS JOIN (SELECT count(*) FROM del_s) deleted
       CROSS JOIN share_rows x
       RETURNING 1

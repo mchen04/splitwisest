@@ -108,6 +108,16 @@ The guard snapshots `group_member_balance_cache` and `schema_migrations`; the ca
 The base migration creates the same table, functions, and triggers for new databases.
 To roll back, apply `20261205_group_balance_single_scan.sql` again; balance reads return to the canonical scan while the cache table and triggers remain.
 
+`20261225_group_balance_cache_lock.sql` serializes `refresh_group_balance_cache` with a dedicated two-argument transaction advisory lock (`174832, target_group_id`), replaces the delete-and-reinsert refresh with a diff upsert, orders multi-group trigger loops by `group_id`, skips custom-unit rows and non-balance column updates, and deduplicates multiple cache refreshes within a single modifying CTE statement.
+Apply it to an existing database that already has `20261208_group_balance_cache.sql`:
+
+```sh
+pnpm migrate:apply scripts/migrations/20261225_group_balance_cache_lock.sql
+```
+
+The guard snapshots only `schema_migrations`, because the migration only replaces functions and adds `BEFORE` statement dirty-marker triggers without modifying existing rows.
+To roll back, reapply `20261208_group_balance_cache.sql` (or drop the `group_balance_cache_*_dirty` triggers).
+
 The Splitsies rename changes the name in system-written activity and notification text.
 Apply it to an existing database after the rename deploys:
 

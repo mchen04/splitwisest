@@ -129,13 +129,30 @@ export async function updateGroupObligation(
         FROM members_ok WHERE id = ${id} AND group_id = ${groupId}
           AND to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') = ${input.expectedUpdatedAt}
         RETURNING id
+      ), allocations_changed AS (
+        SELECT updated.id
+        FROM updated
+        WHERE EXISTS (
+          SELECT 1
+          FROM (
+            SELECT a.side, a.user_id, a.share_cents, a.raw_input
+            FROM group_obligation_allocations a
+            WHERE a.obligation_id = updated.id
+          ) cur
+          FULL OUTER JOIN allocations x
+            ON x.side = cur.side AND x.user_id = cur.user_id
+          WHERE cur.user_id IS NULL
+             OR x.user_id IS NULL
+             OR cur.share_cents IS DISTINCT FROM x.share_cents
+             OR cur.raw_input IS DISTINCT FROM x.raw_input
+        )
       ), removed AS (
-        DELETE FROM group_obligation_allocations a USING updated
-        WHERE a.obligation_id = updated.id RETURNING 1
+        DELETE FROM group_obligation_allocations a USING allocations_changed ac
+        WHERE a.obligation_id = ac.id RETURNING 1
       ), added AS (
         INSERT INTO group_obligation_allocations (obligation_id, side, user_id, share_cents, raw_input)
-        SELECT updated.id, a.side, a.user_id, a.share_cents, a.raw_input
-        FROM updated CROSS JOIN (SELECT count(*) FROM removed) old_rows CROSS JOIN allocations a RETURNING 1
+        SELECT ac.id, a.side, a.user_id, a.share_cents, a.raw_input
+        FROM allocations_changed ac CROSS JOIN (SELECT count(*) FROM removed) old_rows CROSS JOIN allocations a RETURNING 1
       ), activity_row AS (
         INSERT INTO activity (group_id, actor_id, type, summary, data)
         SELECT ${groupId}, ${user.id}, 'group_balance.edited', ${user.displayName + " " + actionText},
