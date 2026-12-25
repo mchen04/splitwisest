@@ -49,26 +49,35 @@ export async function requestOrAcceptFriendship({
   const [, rows] = await sql.transaction((tx) => [
     tx`SELECT pg_advisory_xact_lock(LEAST(${actorId}::bigint, ${friendId}::bigint)::int, GREATEST(${actorId}::bigint, ${friendId}::bigint)::int)`,
     tx`
-    WITH existing_friendship AS (
+    WITH target_user AS (
+      SELECT id
+      FROM users
+      WHERE id = ${friendId} AND deleted_at IS NULL
+    ),
+    existing_friendship AS (
       SELECT 1
       FROM friendships
-      WHERE user_a = LEAST(${actorId}::bigint, ${friendId}::bigint) AND user_b = GREATEST(${actorId}::bigint, ${friendId}::bigint)
+      WHERE EXISTS (SELECT 1 FROM target_user)
+        AND user_a = LEAST(${actorId}::bigint, ${friendId}::bigint)
+        AND user_b = GREATEST(${actorId}::bigint, ${friendId}::bigint)
     ),
     accepted_request AS (
       DELETE FROM friend_requests
-      WHERE from_id = ${friendId} AND to_id = ${actorId}
+      WHERE EXISTS (SELECT 1 FROM target_user)
+        AND from_id = ${friendId} AND to_id = ${actorId}
         AND NOT EXISTS (SELECT 1 FROM existing_friendship)
       RETURNING from_id, to_id
     ),
     shared_group_ok AS (
       SELECT 1
-      WHERE ${requireSharedGroup}::boolean = false
-        OR EXISTS (
-          SELECT 1
-          FROM group_members me
-          JOIN group_members them ON them.group_id = me.group_id AND them.user_id = ${friendId}
-          WHERE me.user_id = ${actorId}
-        )
+      WHERE EXISTS (SELECT 1 FROM target_user)
+        AND (${requireSharedGroup}::boolean = false
+          OR EXISTS (
+            SELECT 1
+            FROM group_members me
+            JOIN group_members them ON them.group_id = me.group_id AND them.user_id = ${friendId}
+            WHERE me.user_id = ${actorId}
+          ))
     ),
     inserted_friendship AS (
       INSERT INTO friendships (user_a, user_b)
@@ -85,7 +94,8 @@ export async function requestOrAcceptFriendship({
     requested AS (
       INSERT INTO friend_requests (from_id, to_id)
       SELECT ${actorId}, ${friendId}
-      WHERE NOT EXISTS (SELECT 1 FROM existing_friendship)
+      WHERE EXISTS (SELECT 1 FROM target_user)
+        AND NOT EXISTS (SELECT 1 FROM existing_friendship)
         AND NOT EXISTS (SELECT 1 FROM accepted_request)
         AND EXISTS (SELECT 1 FROM shared_group_ok)
       ON CONFLICT (LEAST(from_id, to_id), GREATEST(from_id, to_id)) DO NOTHING
@@ -93,13 +103,16 @@ export async function requestOrAcceptFriendship({
     ),
     current_request AS (
       SELECT 1 FROM friend_requests
-      WHERE LEAST(from_id, to_id) = LEAST(${actorId}::bigint, ${friendId}::bigint)
+      WHERE EXISTS (SELECT 1 FROM target_user)
+        AND LEAST(from_id, to_id) = LEAST(${actorId}::bigint, ${friendId}::bigint)
         AND GREATEST(from_id, to_id) = GREATEST(${actorId}::bigint, ${friendId}::bigint)
     ),
     current_friendship AS (
       SELECT 1
       FROM friendships
-      WHERE user_a = LEAST(${actorId}::bigint, ${friendId}::bigint) AND user_b = GREATEST(${actorId}::bigint, ${friendId}::bigint)
+      WHERE EXISTS (SELECT 1 FROM target_user)
+        AND user_a = LEAST(${actorId}::bigint, ${friendId}::bigint)
+        AND user_b = GREATEST(${actorId}::bigint, ${friendId}::bigint)
     ),
     activity_row AS (
       INSERT INTO activity (group_id, actor_id, type, summary, data)
@@ -146,6 +159,7 @@ export async function acceptFriendRequestWithActivity({
     WITH accepted_request AS (
       DELETE FROM friend_requests
       WHERE id = ${requestId} AND to_id = ${actorId}
+        AND EXISTS (SELECT 1 FROM users u WHERE u.id = friend_requests.from_id AND u.deleted_at IS NULL)
       RETURNING from_id, to_id
     ),
     existing_friendship AS (
@@ -315,9 +329,10 @@ export async function joinGroupAndFriendMembers(groupId: number, user: { id: num
   const results = await sql.transaction((tx) => [
     tx`
     WITH RECURSIVE existing_members AS MATERIALIZED (
-      SELECT user_id, row_number() OVER (ORDER BY user_id) AS lock_order
-      FROM group_members
-      WHERE group_id = ${groupId} AND user_id <> ${user.id}
+      SELECT gm.user_id, row_number() OVER (ORDER BY gm.user_id) AS lock_order
+      FROM group_members gm
+      JOIN users u ON u.id = gm.user_id
+      WHERE gm.group_id = ${groupId} AND gm.user_id <> ${user.id} AND u.deleted_at IS NULL
     ),
     pair_locks(lock_order, user_id, locked) AS (
       SELECT lock_order, user_id,
@@ -334,9 +349,10 @@ export async function joinGroupAndFriendMembers(groupId: number, user: { id: num
     tx`SELECT pg_advisory_xact_lock(${groupId}::int)`,
     tx`
     WITH RECURSIVE existing_members AS MATERIALIZED (
-      SELECT user_id, row_number() OVER (ORDER BY user_id) AS lock_order
-      FROM group_members
-      WHERE group_id = ${groupId} AND user_id <> ${user.id}
+      SELECT gm.user_id, row_number() OVER (ORDER BY gm.user_id) AS lock_order
+      FROM group_members gm
+      JOIN users u ON u.id = gm.user_id
+      WHERE gm.group_id = ${groupId} AND gm.user_id <> ${user.id} AND u.deleted_at IS NULL
     ),
     pair_locks(lock_order, user_id, locked) AS (
       SELECT lock_order, user_id,
@@ -357,9 +373,10 @@ export async function joinGroupAndFriendMembers(groupId: number, user: { id: num
       WHERE id = ${groupId}
     ),
     existing_members AS (
-      SELECT user_id
-      FROM group_members
-      WHERE group_id = ${groupId} AND user_id <> ${user.id}
+      SELECT gm.user_id
+      FROM group_members gm
+      JOIN users u ON u.id = gm.user_id
+      WHERE gm.group_id = ${groupId} AND gm.user_id <> ${user.id} AND u.deleted_at IS NULL
     ),
     added_member AS (
       INSERT INTO group_members (group_id, user_id)
@@ -648,26 +665,35 @@ export async function requestOrAcceptFriendshipForViewer(
       FROM (${viewer}) v JOIN users u ON u.id = v.user_id`,
     tx`SELECT pg_advisory_xact_lock(LEAST(${viewer}::bigint, ${friendId}::bigint)::int, GREATEST(${viewer}::bigint, ${friendId}::bigint)::int)`,
     tx`
-    WITH existing_friendship AS (
+    WITH target_user AS (
+      SELECT id, display_name
+      FROM users
+      WHERE id = ${friendId} AND deleted_at IS NULL
+    ),
+    existing_friendship AS (
       SELECT 1
       FROM friendships
-      WHERE user_a = LEAST(${viewer}::bigint, ${friendId}::bigint) AND user_b = GREATEST(${viewer}::bigint, ${friendId}::bigint)
+      WHERE EXISTS (SELECT 1 FROM target_user)
+        AND user_a = LEAST(${viewer}::bigint, ${friendId}::bigint)
+        AND user_b = GREATEST(${viewer}::bigint, ${friendId}::bigint)
     ),
     accepted_request AS (
       DELETE FROM friend_requests
-      WHERE from_id = ${friendId} AND to_id = ${viewer}
+      WHERE EXISTS (SELECT 1 FROM target_user)
+        AND from_id = ${friendId} AND to_id = ${viewer}
         AND NOT EXISTS (SELECT 1 FROM existing_friendship)
       RETURNING from_id, to_id
     ),
     shared_group_ok AS (
       SELECT 1
-      WHERE ${requireSharedGroup}::boolean = false
-        OR (${viewer} <> ${friendId} AND EXISTS (
-          SELECT 1
-          FROM group_members me
-          JOIN group_members them ON them.group_id = me.group_id AND them.user_id = ${friendId}
-          WHERE me.user_id = ${viewer}
-        ))
+      WHERE EXISTS (SELECT 1 FROM target_user)
+        AND (${requireSharedGroup}::boolean = false
+          OR (${viewer} <> ${friendId} AND EXISTS (
+            SELECT 1
+            FROM group_members me
+            JOIN group_members them ON them.group_id = me.group_id AND them.user_id = ${friendId}
+            WHERE me.user_id = ${viewer}
+          )))
     ),
     inserted_friendship AS (
       INSERT INTO friendships (user_a, user_b)
@@ -684,7 +710,8 @@ export async function requestOrAcceptFriendshipForViewer(
     requested AS (
       INSERT INTO friend_requests (from_id, to_id)
       SELECT ${viewer}, ${friendId}
-      WHERE ${viewer} <> ${friendId}
+      WHERE EXISTS (SELECT 1 FROM target_user)
+        AND ${viewer} <> ${friendId}
         AND NOT EXISTS (SELECT 1 FROM existing_friendship)
         AND NOT EXISTS (SELECT 1 FROM accepted_request)
         AND EXISTS (SELECT 1 FROM shared_group_ok)
@@ -693,19 +720,22 @@ export async function requestOrAcceptFriendshipForViewer(
     ),
     current_request AS (
       SELECT 1 FROM friend_requests
-      WHERE LEAST(from_id, to_id) = LEAST(${viewer}::bigint, ${friendId}::bigint)
+      WHERE EXISTS (SELECT 1 FROM target_user)
+        AND LEAST(from_id, to_id) = LEAST(${viewer}::bigint, ${friendId}::bigint)
         AND GREATEST(from_id, to_id) = GREATEST(${viewer}::bigint, ${friendId}::bigint)
     ),
     current_friendship AS (
       SELECT 1
       FROM friendships
-      WHERE user_a = LEAST(${viewer}::bigint, ${friendId}::bigint) AND user_b = GREATEST(${viewer}::bigint, ${friendId}::bigint)
+      WHERE EXISTS (SELECT 1 FROM target_user)
+        AND user_a = LEAST(${viewer}::bigint, ${friendId}::bigint)
+        AND user_b = GREATEST(${viewer}::bigint, ${friendId}::bigint)
     ),
     activity_row AS (
       INSERT INTO activity (group_id, actor_id, type, summary, data)
       SELECT null, ${viewer}, 'friend.added',
         (SELECT display_name FROM users WHERE id = ${viewer}) || ' and ' ||
-          COALESCE((SELECT display_name FROM users WHERE id = ${friendId}), 'Someone') || ' are now friends',
+          COALESCE((SELECT display_name FROM target_user), 'Someone') || ' are now friends',
         jsonb_build_object('visibleUserIds', jsonb_build_array(${viewer}::text, ${friendId}::text))
       FROM inserted_friendship
       RETURNING 1
@@ -716,7 +746,7 @@ export async function requestOrAcceptFriendshipForViewer(
       (SELECT count(*) FROM shared_group_ok)::int AS shared_group_ok,
       (SELECT count(*) FROM current_request)::int AS current_request,
       (SELECT count(*) FROM current_friendship)::int AS current_friendship,
-      (SELECT display_name FROM users WHERE id = ${friendId}) AS friend_name`,
+      (SELECT display_name FROM target_user) AS friend_name`,
   ]);
   const user = users[0];
   if (!user) throw new AuthError();
@@ -889,6 +919,7 @@ export async function acceptFriendRequestForViewer(
     WITH accepted_request AS (
       DELETE FROM friend_requests
       WHERE id = ${requestId} AND to_id = ${viewer}
+        AND EXISTS (SELECT 1 FROM users u WHERE u.id = friend_requests.from_id AND u.deleted_at IS NULL)
       RETURNING from_id, to_id
     ),
     existing_friendship AS (
@@ -952,8 +983,8 @@ export async function requestOrAcceptFriendshipByCode(
 }> {
   const viewer = sql`(SELECT s.user_id FROM sessions s JOIN users u ON u.id = s.user_id
     WHERE s.token = ${token} AND s.expires_at > now() AND u.deleted_at IS NULL)`;
-  const friend = sql`(SELECT id FROM users WHERE invite_code = ${code})`;
-  const friendName = sql`(SELECT display_name FROM users WHERE invite_code = ${code})`;
+  const friend = sql`(SELECT id FROM users WHERE invite_code = ${code} AND deleted_at IS NULL)`;
+  const friendName = sql`(SELECT display_name FROM users WHERE invite_code = ${code} AND deleted_at IS NULL)`;
   const [users, , rows] = await sql.transaction((tx) => [
     tx`SELECT u.id, u.username, u.display_name, u.invite_code
       FROM (${viewer}) v JOIN users u ON u.id = v.user_id`,
@@ -962,7 +993,8 @@ export async function requestOrAcceptFriendshipByCode(
     WITH existing_friendship AS (
       SELECT 1
       FROM friendships
-      WHERE user_a = LEAST(${viewer}::bigint, ${friend}::bigint) AND user_b = GREATEST(${viewer}::bigint, ${friend}::bigint)
+      WHERE ${friend} IS NOT NULL
+        AND user_a = LEAST(${viewer}::bigint, ${friend}::bigint) AND user_b = GREATEST(${viewer}::bigint, ${friend}::bigint)
     ),
     accepted_request AS (
       DELETE FROM friend_requests
@@ -994,13 +1026,15 @@ export async function requestOrAcceptFriendshipByCode(
     ),
     current_request AS (
       SELECT 1 FROM friend_requests
-      WHERE LEAST(from_id, to_id) = LEAST(${viewer}::bigint, ${friend}::bigint)
+      WHERE ${friend} IS NOT NULL
+        AND LEAST(from_id, to_id) = LEAST(${viewer}::bigint, ${friend}::bigint)
         AND GREATEST(from_id, to_id) = GREATEST(${viewer}::bigint, ${friend}::bigint)
     ),
     current_friendship AS (
       SELECT 1
       FROM friendships
-      WHERE user_a = LEAST(${viewer}::bigint, ${friend}::bigint) AND user_b = GREATEST(${viewer}::bigint, ${friend}::bigint)
+      WHERE ${friend} IS NOT NULL
+        AND user_a = LEAST(${viewer}::bigint, ${friend}::bigint) AND user_b = GREATEST(${viewer}::bigint, ${friend}::bigint)
     ),
     cleared_rate_limit AS (
       DELETE FROM auth_rate_limits

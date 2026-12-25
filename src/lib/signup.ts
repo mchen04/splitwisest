@@ -22,9 +22,13 @@ export async function createSignupAccount({
     const rows = await sql`
       WITH RECURSIVE u AS (
         INSERT INTO users (username, display_name, password_hash, invite_code)
-        VALUES (${username.toLowerCase()}, ${displayName}, ${passwordHash}, ${inviteCode})
+        SELECT ${username.toLowerCase()}, ${displayName}, ${passwordHash}, ${inviteCode}
+        WHERE EXISTS (SELECT 1 FROM users WHERE id = ${inviterId} AND deleted_at IS NULL)
         ON CONFLICT (username) DO NOTHING
         RETURNING id
+      ),
+      inviter_state AS (
+        SELECT EXISTS (SELECT 1 FROM users WHERE id = ${inviterId} AND deleted_at IS NULL) AS inviter_active
       ),
       f AS (
         INSERT INTO friendships (user_a, user_b)
@@ -45,8 +49,9 @@ export async function createSignupAccount({
         FROM u
         RETURNING 1
       )
-      SELECT id FROM u`;
-    if (rows.length === 0) badRequest("That username is taken");
+      SELECT (SELECT id FROM u) AS id, (SELECT inviter_active FROM inviter_state) AS inviter_active`;
+    if (!rows[0]?.inviter_active) badRequest("Invalid invite code");
+    if (!rows[0]?.id) badRequest("That username is taken");
     return Number(rows[0].id);
   }
 
@@ -68,8 +73,9 @@ export async function createSignupAccount({
       existing_members AS MATERIALIZED (
         SELECT gm.user_id, row_number() OVER (ORDER BY gm.user_id) AS lock_order
         FROM group_members gm
+        JOIN users member_user ON member_user.id = gm.user_id
         JOIN u ON true
-        WHERE gm.group_id = ${joinGroupId} AND gm.user_id <> u.id
+        WHERE gm.group_id = ${joinGroupId} AND gm.user_id <> u.id AND member_user.deleted_at IS NULL
       ),
       pair_locks(lock_order, user_id, locked) AS (
         SELECT lock_order, user_id,

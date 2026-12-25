@@ -30,7 +30,7 @@ export const POST = handler(async (req: NextRequest) => {
   const [ipRows, accountRows, rows] = await sql.transaction((tx) => [
     tx`${limiter("login:ip", ipKey)}`,
     tx`${limiter("login:account", normalizedAccount)}`,
-    tx`SELECT id, password_hash FROM users WHERE lower(username) = lower(${username})`,
+    tx`SELECT id, password_hash FROM users WHERE lower(username) = lower(${username}) AND deleted_at IS NULL`,
   ]);
   if (Number(ipRows[0]?.attempts ?? 0) > 120 || Number(accountRows[0]?.attempts ?? 0) > 8) {
     badRequest("Too many attempts. Try again later.");

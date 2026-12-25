@@ -3,11 +3,12 @@ import { z } from "zod";
 import { sql } from "@/lib/db";
 import { handler, badRequest } from "@/lib/api";
 import {
+  getSessionToken,
   hashPassword,
   matchingRecoveryCodeId,
+  newToken,
   setSessionCookie,
 } from "@/lib/auth";
-import { newToken } from "@/lib/auth";
 import {
   assertAuthRateLimitAttempts,
   authRateLimitStatements,
@@ -23,10 +24,12 @@ export const POST = handler(async (req: NextRequest) => {
   const { username, code, newPassword } = Body.parse(await req.json());
   const [ipRows, accountRows, users, codes] = await sql.transaction((tx) => [
     ...authRateLimitStatements(tx, req, "recover", username),
-    tx`SELECT id FROM users WHERE lower(username) = lower(${username})`,
+    tx`SELECT id FROM users WHERE lower(username) = lower(${username}) AND deleted_at IS NULL`,
     tx`
       SELECT rc.id, rc.code_hash FROM recovery_codes rc
-      WHERE rc.user_id = (SELECT id FROM users WHERE lower(username) = lower(${username}))
+      WHERE rc.user_id = (
+        SELECT id FROM users WHERE lower(username) = lower(${username}) AND deleted_at IS NULL
+      )
         AND rc.used_at IS NULL`,
   ]);
   assertAuthRateLimitAttempts(
@@ -43,21 +46,29 @@ export const POST = handler(async (req: NextRequest) => {
 
   const passwordHash = hashPassword(newPassword);
   const token = newToken();
+  const previousToken = await getSessionToken();
   const accountKey = username.trim().toLowerCase() || "unknown";
-  const reset = await sql.transaction((tx) => [
-    tx`
+  // Single statement keeps code consumption, password reset, prior browser session
+  // revocation (cascading push_subscriptions), and new session creation atomic.
+  const reset = await sql`
     WITH consumed AS (
       UPDATE recovery_codes SET used_at = now()
       WHERE id = ${matchId} AND user_id = ${userId} AND used_at IS NULL
+        AND EXISTS (SELECT 1 FROM users WHERE id = ${userId} AND deleted_at IS NULL)
       RETURNING user_id
     ),
     reset_user AS (
       UPDATE users SET password_hash = ${passwordHash}
-      WHERE id = (SELECT user_id FROM consumed)
+      WHERE id = (SELECT user_id FROM consumed) AND deleted_at IS NULL
       RETURNING id
     ),
     deleted_sessions AS (
-      DELETE FROM sessions WHERE user_id = (SELECT id FROM reset_user)
+      DELETE FROM sessions
+      WHERE EXISTS (SELECT 1 FROM reset_user)
+        AND (
+          user_id = (SELECT id FROM reset_user)
+          OR (${previousToken}::text IS NOT NULL AND token = ${previousToken}::text)
+        )
     ),
     cleared_rate_limit AS (
       DELETE FROM auth_rate_limits
@@ -69,8 +80,7 @@ export const POST = handler(async (req: NextRequest) => {
       SELECT ${token}, id, now() + ${"30 days"}::interval FROM reset_user
       RETURNING token
     )
-    SELECT id, (SELECT token FROM created_session) AS token FROM reset_user`,
-  ]);
+    SELECT id, (SELECT token FROM created_session) AS token FROM reset_user`;
   if (reset.length === 0) badRequest("Invalid username or recovery code");
 
   await setSessionCookie(token, userId);
