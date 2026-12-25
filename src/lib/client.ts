@@ -15,21 +15,46 @@ export async function api<T = unknown>(
   opts: { method?: string; body?: unknown; form?: FormData; sync?: boolean } = {}
 ): Promise<T> {
   const method = opts.method ?? (opts.body || opts.form ? "POST" : "GET");
+  const startOwner = syncCacheOwner();
+  const startEpoch = cacheEpoch;
   if (method !== "GET") clearEphemeralReads();
-  const res = await fetch(path, {
-    method,
-    headers: opts.body ? { "Content-Type": "application/json" } : undefined,
-    body: opts.form ?? (opts.body ? JSON.stringify(opts.body) : undefined),
-  });
-  if (res.status === 401 && typeof window !== "undefined" && !location.pathname.startsWith("/login")) {
-    clearReadCache(true);
-    const next = /^\/notifications(?:\/\d+)?$/.test(location.pathname) ? `?next=${encodeURIComponent(location.pathname)}` : "";
-    location.href = `/login${next}`;
-    throw new ApiClientError("Not authenticated", 401);
+  let res: Response;
+  try {
+    res = await fetch(path, {
+      method,
+      headers: opts.body ? { "Content-Type": "application/json" } : undefined,
+      body: opts.form ?? (opts.body ? JSON.stringify(opts.body) : undefined),
+    });
+  } catch (err) {
+    if (method === "GET") {
+      const currentOwner = syncCacheOwner();
+      if (cacheEpoch !== startEpoch || currentOwner !== startOwner) {
+        throw new StaleCacheOwnerError();
+      }
+    }
+    throw err;
+  }
+  if (res.status === 401) {
+    const currentOwner = syncCacheOwner();
+    if (cacheEpoch !== startEpoch || currentOwner !== startOwner) {
+      throw new StaleCacheOwnerError();
+    }
+    if (typeof window !== "undefined" && !location.pathname.startsWith("/login")) {
+      clearReadCache(true);
+      const next = /^\/notifications(?:\/\d+)?$/.test(location.pathname) ? `?next=${encodeURIComponent(location.pathname)}` : "";
+      location.href = `/login${next}`;
+      throw new ApiClientError("Not authenticated", 401);
+    }
   }
   const json = await res.json().catch(() => ({}));
+  if (method === "GET") {
+    const currentOwner = syncCacheOwner();
+    if (cacheEpoch !== startEpoch || currentOwner !== startOwner) {
+      throw new StaleCacheOwnerError();
+    }
+  }
   if (!res.ok) throw new ApiClientError(json.error ?? "Request failed", res.status);
-  if (method !== "GET") applyWriteResult(path, json);
+  if (method !== "GET") applyWriteResult(path, json, startOwner, startEpoch);
   const confirmedWrite = (json as { expense?: unknown; message?: unknown } | null);
   const suppressesSync = opts.sync === false
     || (!!confirmedWrite?.expense && /^\/api\/groups\/\d+\/expenses$/.test(path))
@@ -38,21 +63,23 @@ export async function api<T = unknown>(
   // always fetches fresh — so mutations don't need to clear it (doing so made
   // remounting shells flash empty). Auth changes do clear it, so one account's
   // data never paints for another.
-  if (method !== "GET" && !suppressesSync) {
-    // Keep stale values available for paint, but force the next read to reach
-    // the server. Authentication changes must remove the previous owner data.
-    for (const key of cacheTimes.keys()) cacheTimes.set(key, 0);
+  if (method !== "GET") {
     if (path.startsWith("/api/auth")) {
-      clearReadCache(path.endsWith("/logout"));
-      lastSync = null;
-      syncAccountVersion++;
-      syncLoggedOut = path.endsWith("/logout");
-      if (syncLoggedOut) {
+      const loggedOut = path.endsWith("/logout");
+      clearReadCache(loggedOut);
+      if (loggedOut) {
         const { forgetPushDevice } = await import("./push-client");
         forgetPushDevice();
       }
+      if (!suppressesSync && !syncLoggedOut) requestSync(true);
+    } else if (!suppressesSync) {
+      // Keep stale values available for paint, but force the next read to reach
+      // the server. Only touch cacheTimes if the session owner did not switch mid-write.
+      if (syncCacheOwner() === startOwner && cacheEpoch === startEpoch) {
+        for (const key of cacheTimes.keys()) cacheTimes.set(key, 0);
+      }
+      if (!syncLoggedOut) requestSync(true);
     }
-    if (!syncLoggedOut) requestSync(true);
   }
   return json as T;
 }
@@ -60,14 +87,34 @@ export async function api<T = unknown>(
 // --- Read-side cache -------------------------------------------------------
 // GET responses are cached at module level (stale-while-revalidate): a
 // remounting hook renders the last known payload instantly while a fresh fetch
-// runs in the background. Identical concurrent GETs share one request.
+// runs in the background. Identical concurrent GETs share one request only
+// within the same account owner and cache epoch.
+class StaleCacheOwnerError extends Error {
+  constructor() {
+    super("Cache owner changed");
+    this.name = "StaleCacheOwnerError";
+  }
+}
+
+interface InflightEntry {
+  owner: string | null;
+  epoch: number;
+  promise: Promise<unknown>;
+}
+
+interface CacheResetEvent {
+  loggedOut: boolean;
+}
+
 const dataCache = new Map<string, unknown>();
 const cacheTimes = new Map<string, number>();
 const cacheStoredAt = new Map<string, number>();
-const inflight = new Map<string, Promise<unknown>>();
+const inflight = new Map<string, InflightEntry>();
 const requestGeneration = new Map<string, number>();
 const readUpdateListeners = new Set<(path: string) => void>();
+const cacheResetListeners = new Set<(event: CacheResetEvent) => void>();
 const ephemeralReads = new Map<string, { owner: string | null; at: number; promise: Promise<unknown> }>();
+let cacheOwnerId: string | null | undefined = undefined;
 let cacheEpoch = 0;
 const READ_CACHE_KEY = "splitwisest.read-cache.v1";
 const CACHE_OWNER_COOKIE = "sw_cache_owner";
@@ -79,6 +126,9 @@ const MAX_CACHE_ENTRIES = 80;
 const MAX_CACHE_BYTES = 3_500_000;
 let cacheHydrated = false;
 let persistScheduled = false;
+let persistToken = 0;
+let persistCancel: (() => void) | null = null;
+let storageListenerAttached = false;
 
 interface StoredReadCache {
   owner: string;
@@ -88,31 +138,139 @@ interface StoredReadCache {
 
 function cacheOwner(): string | null {
   if (typeof document === "undefined") return null;
-  const part = document.cookie.split("; ").find((item) => item.startsWith(`${CACHE_OWNER_COOKIE}=`));
-  return part ? decodeURIComponent(part.slice(CACHE_OWNER_COOKIE.length + 1)) : null;
+  const part = document.cookie
+    .split(";")
+    .map((item) => item.trim())
+    .find((item) => item.startsWith(`${CACHE_OWNER_COOKIE}=`));
+  if (!part) return null;
+  const raw = part.slice(CACHE_OWNER_COOKIE.length + 1);
+  if (!raw) return null;
+  try {
+    return decodeURIComponent(raw) || null;
+  } catch {
+    return raw || null;
+  }
 }
 
-function clearReadCache(clearOwnerCookie = false) {
+function cancelScheduledPersist() {
+  persistToken++;
+  persistScheduled = false;
+  if (persistCancel) {
+    const cancel = persistCancel;
+    persistCancel = null;
+    cancel();
+  }
+}
+
+function pruneStaleStoredCache(expectedOwner: string | null) {
+  if (typeof window === "undefined") return;
+  try {
+    if (!expectedOwner) {
+      localStorage.removeItem(READ_CACHE_KEY);
+      return;
+    }
+    const raw = localStorage.getItem(READ_CACHE_KEY);
+    if (!raw) return;
+    const stored = JSON.parse(raw) as Partial<StoredReadCache>;
+    if (stored.owner !== expectedOwner) {
+      localStorage.removeItem(READ_CACHE_KEY);
+    }
+  } catch {
+    try { localStorage.removeItem(READ_CACHE_KEY); } catch {}
+  }
+}
+
+function resetInMemoryState(nextOwner: string | null, hydrated: boolean) {
+  cancelScheduledPersist();
   cacheEpoch++;
   dataCache.clear();
   cacheTimes.clear();
   cacheStoredAt.clear();
+  inflight.clear();
   requestGeneration.clear();
   clearEphemeralReads();
+  lastSync = null;
   lastSyncAt = null;
-  cacheHydrated = true;
-  if (typeof window !== "undefined") {
-    try { localStorage.removeItem(READ_CACHE_KEY); } catch {}
-    if (clearOwnerCookie) {
-      document.cookie = `${CACHE_OWNER_COOKIE}=; Max-Age=0; Path=/; SameSite=Lax`;
-    }
+  syncAccountVersion++;
+  cacheOwnerId = nextOwner;
+  cacheHydrated = hydrated;
+}
+
+function notifyCacheReset(event: CacheResetEvent) {
+  for (const listener of [...cacheResetListeners]) listener(event);
+}
+
+export function subscribeCacheReset(listener: (event: CacheResetEvent) => void) {
+  cacheResetListeners.add(listener);
+  return () => { cacheResetListeners.delete(listener); };
+}
+
+function onStorageEvent(event: StorageEvent) {
+  if (event.key !== null && event.key !== READ_CACHE_KEY) return;
+  const prevEpoch = cacheEpoch;
+  const owner = syncCacheOwner();
+  if (cacheEpoch !== prevEpoch) return;
+  const nextValue = event.newValue ?? null;
+  if (nextValue === null) {
+    resetInMemoryState(owner, false);
+    notifyCacheReset({ loggedOut: owner === null });
+    return;
+  }
+  let storedOwner: string | null = null;
+  try {
+    const parsed = JSON.parse(nextValue) as Partial<StoredReadCache>;
+    storedOwner = typeof parsed.owner === "string" && parsed.owner ? parsed.owner : null;
+  } catch {
+    storedOwner = null;
+  }
+  if (storedOwner === null || storedOwner !== owner) {
+    resetInMemoryState(owner, false);
+    notifyCacheReset({ loggedOut: owner === null });
   }
 }
 
+function ensureStorageListener() {
+  if (storageListenerAttached || typeof window === "undefined" || typeof window.addEventListener !== "function") return;
+  storageListenerAttached = true;
+  window.addEventListener("storage", onStorageEvent);
+}
+
+ensureStorageListener();
+
+function syncCacheOwner(): string | null {
+  ensureStorageListener();
+  const owner = cacheOwner();
+  if (cacheOwnerId === undefined) {
+    cacheOwnerId = owner;
+    return owner;
+  }
+  if (owner === cacheOwnerId) return owner;
+  resetInMemoryState(owner, false);
+  if (owner !== null) syncLoggedOut = false;
+  // Prune stale localStorage before notifying hooks so an immediate re-hydration
+  // cannot read the prior account's persisted payload.
+  pruneStaleStoredCache(owner);
+  notifyCacheReset({ loggedOut: owner === null });
+  return owner;
+}
+
+function clearReadCache(clearOwnerCookie = false) {
+  if (clearOwnerCookie && typeof document !== "undefined") {
+    document.cookie = `${CACHE_OWNER_COOKIE}=; Max-Age=0; Path=/; SameSite=Lax`;
+  }
+  const nextOwner = clearOwnerCookie ? null : cacheOwner();
+  resetInMemoryState(nextOwner, true);
+  syncLoggedOut = clearOwnerCookie;
+  if (typeof window !== "undefined") {
+    try { localStorage.removeItem(READ_CACHE_KEY); } catch {}
+  }
+  notifyCacheReset({ loggedOut: clearOwnerCookie || nextOwner === null });
+}
+
 export function hydrateReadCache() {
+  const owner = syncCacheOwner();
   if (cacheHydrated || typeof window === "undefined") return;
   cacheHydrated = true;
-  const owner = cacheOwner();
   if (!owner) return;
   try {
     const raw = localStorage.getItem(READ_CACHE_KEY);
@@ -137,11 +295,12 @@ export function hydrateReadCache() {
   }
 }
 
-function persistReadCache() {
-  persistScheduled = false;
+function persistReadCache(expectedOwner: string | null = cacheOwnerId ?? null, expectedEpoch = cacheEpoch) {
   if (typeof window === "undefined") return;
-  const owner = cacheOwner();
-  if (!owner) return;
+  const owner = syncCacheOwner();
+  if (!owner || owner !== expectedOwner || cacheOwnerId !== expectedOwner || cacheEpoch !== expectedEpoch) {
+    return;
+  }
   const entries = [...dataCache.entries()]
     .filter(([path]) => !path.startsWith("/api/notifications"))
     .map(([path, value]) => [path, value, cacheStoredAt.get(path) ?? Date.now()] as [string, unknown, number])
@@ -160,12 +319,26 @@ function persistReadCache() {
 }
 
 function scheduleCachePersist() {
-  if (persistScheduled || typeof window === "undefined") return;
+  if (typeof window === "undefined") return;
+  const expectedOwner = syncCacheOwner();
+  if (!expectedOwner || persistScheduled) return;
+  const expectedEpoch = cacheEpoch;
+  const token = ++persistToken;
   persistScheduled = true;
-  if ("requestIdleCallback" in window) {
-    window.requestIdleCallback(persistReadCache, { timeout: 1000 });
+  const run = () => {
+    if (token !== persistToken) return;
+    persistScheduled = false;
+    persistCancel = null;
+    persistReadCache(expectedOwner, expectedEpoch);
+  };
+  if ("requestIdleCallback" in window && typeof window.requestIdleCallback === "function") {
+    const handle = window.requestIdleCallback(run, { timeout: 1000 });
+    persistCancel = typeof window.cancelIdleCallback === "function"
+      ? () => window.cancelIdleCallback(handle)
+      : null;
   } else {
-    globalThis.setTimeout(persistReadCache, 0);
+    const handle = globalThis.setTimeout(run, 0);
+    persistCancel = () => globalThis.clearTimeout(handle);
   }
 }
 
@@ -182,7 +355,7 @@ function clearEphemeralReads() {
 }
 
 export function warmEphemeralRead<T = unknown>(path: string): Promise<T> {
-  const owner = cacheOwner();
+  const owner = syncCacheOwner();
   for (const [key, entry] of ephemeralReads) {
     if (entry.owner !== owner || Date.now() - entry.at >= EPHEMERAL_READ_TTL_MS) ephemeralReads.delete(key);
   }
@@ -195,11 +368,12 @@ export function warmEphemeralRead<T = unknown>(path: string): Promise<T> {
 }
 
 export function takeEphemeralRead<T = unknown>(path: string): Promise<T> | null {
+  const owner = syncCacheOwner();
   const entry = ephemeralReads.get(path);
   if (!entry) return null;
   ephemeralReads.delete(path);
   if (Date.now() - entry.at >= EPHEMERAL_READ_TTL_MS) return null;
-  if (entry.owner !== cacheOwner()) {
+  if (entry.owner !== owner) {
     clearEphemeralReads();
     return null;
   }
@@ -207,9 +381,13 @@ export function takeEphemeralRead<T = unknown>(path: string): Promise<T> | null 
 }
 
 export function apiCached<T>(path: string, force = false): Promise<T> {
+  const owner = syncCacheOwner();
   if (path.startsWith("/api/notifications")) return api<T>(path);
+  const epoch = cacheEpoch;
   const pending = inflight.get(path);
-  if (!force && pending) return pending as Promise<T>;
+  if (!force && pending && pending.owner === owner && pending.epoch === epoch) {
+    return pending.promise as Promise<T>;
+  }
   const cached = dataCache.get(path);
   const cachedAt = cacheTimes.get(path) ?? 0;
   if (!force && cached !== undefined && Date.now() - cachedAt < FRESH_DEDUPE_MS) {
@@ -217,10 +395,18 @@ export function apiCached<T>(path: string, force = false): Promise<T> {
   }
   const generation = (requestGeneration.get(path) ?? 0) + 1;
   requestGeneration.set(path, generation);
-  const epoch = cacheEpoch;
+  const entry: InflightEntry = {
+    owner,
+    epoch,
+    promise: Promise.resolve(undefined),
+  };
   const p = api<T>(path)
     .then((json) => {
-      if (cacheEpoch === epoch && requestGeneration.get(path) === generation) {
+      const currentOwner = syncCacheOwner();
+      if (cacheEpoch !== epoch || currentOwner !== owner) {
+        throw new StaleCacheOwnerError();
+      }
+      if (requestGeneration.get(path) === generation) {
         dataCache.set(path, json);
         const now = Date.now();
         cacheTimes.set(path, now);
@@ -229,9 +415,25 @@ export function apiCached<T>(path: string, force = false): Promise<T> {
       }
       return json;
     })
-    .finally(() => { if (inflight.get(path) === p) inflight.delete(path); });
-  inflight.set(path, p);
-  return p as Promise<T>;
+    .catch((err) => {
+      const currentOwner = syncCacheOwner();
+      if (cacheEpoch !== epoch || currentOwner !== owner) {
+        throw new StaleCacheOwnerError();
+      }
+      if (
+        err instanceof ApiClientError &&
+        (err.status === 401 || err.status === 403 || err.status === 404) &&
+        requestGeneration.get(path) === generation &&
+        (dataCache.has(path) || cacheGet(path) !== null)
+      ) {
+        forgetReads([path]);
+      }
+      throw err;
+    })
+    .finally(() => { if (inflight.get(path) === entry) inflight.delete(path); });
+  entry.promise = p;
+  inflight.set(path, entry);
+  return p;
 }
 
 // Drops cached reads this client knows are wrong because it just changed or
@@ -239,7 +441,11 @@ export function apiCached<T>(path: string, force = false): Promise<T> {
 // after cannot paint them either. A read still in flight may predate the
 // change, so it is no longer shared and cannot write its result back.
 export function forgetReads(paths: string[]) {
+  const prevOwner = cacheOwnerId;
+  const owner = syncCacheOwner();
+  if (prevOwner !== undefined && prevOwner !== owner) return;
   hydrateReadCache();
+  const epoch = cacheEpoch;
   for (const path of paths) {
     dataCache.delete(path);
     cacheTimes.delete(path);
@@ -247,7 +453,7 @@ export function forgetReads(paths: string[]) {
     inflight.delete(path);
     requestGeneration.set(path, (requestGeneration.get(path) ?? 0) + 1);
   }
-  persistReadCache();
+  persistReadCache(owner, epoch);
 }
 
 function subscribeReadUpdates(listener: (path: string) => void) {
@@ -256,6 +462,7 @@ function subscribeReadUpdates(listener: (path: string) => void) {
 }
 
 export function patchReadCache<T>(path: string, updater: (current: T) => T): void {
+  syncCacheOwner();
   if (!dataCache.has(path)) return;
   const current = dataCache.get(path) as T;
   const next = updater(current);
@@ -267,7 +474,9 @@ export function patchReadCache<T>(path: string, updater: (current: T) => T): voi
   for (const listener of [...readUpdateListeners]) listener(path);
 }
 
-function applyWriteResult(path: string, json: unknown) {
+function applyWriteResult(path: string, json: unknown, expectedOwner: string | null, expectedEpoch: number) {
+  const owner = syncCacheOwner();
+  if (owner !== expectedOwner || cacheEpoch !== expectedEpoch) return;
   const match = /^\/api\/groups\/(\d+)\/expenses$/.exec(path);
   const expense = (json as { expense?: { id?: number } } | null)?.expense;
   if (!match || !expense?.id) return;
@@ -368,10 +577,13 @@ export interface SyncCursors {
   unread?: Unread;
 }
 
+const EMPTY_UNREAD: Unread = { messages: 0, activity: 0, nudges: 0, requests: 0, balances: 0, notifications: 0 };
+
 // Mark a read scope ('activity', 'msg:group:<id>', 'msg:dm:<friendId>') seen up
 // to lastId. Fire-and-forget — a failed mark just leaves the badge until the
 // next view.
 export function markRead(scope: string, lastId: number): Promise<void> {
+  syncCacheOwner();
   if (scope === "activity" && lastSync?.unread && lastSync.unread.activity > 0) {
     lastSync = { ...lastSync, unread: { ...lastSync.unread, activity: 0 } };
     if (!document.hidden) for (const listener of [...syncListeners]) listener(lastSync);
@@ -421,6 +633,7 @@ function hasRecentInput() {
 }
 
 export function requestSync(afterCurrent = false) {
+  syncCacheOwner();
   if (!syncLoopRunning || syncLoggedOut || syncInFlight && !afterCurrent) return;
   syncRequested = true;
   clearSyncTimer();
@@ -429,6 +642,7 @@ export function requestSync(afterCurrent = false) {
 
 async function pollSync() {
   clearSyncTimer();
+  const owner = syncCacheOwner();
   if (!syncLoopRunning || syncLoggedOut || syncInFlight || document.hidden) return;
   if (!syncRequested && !hasRecentInput()) return;
   syncRequested = false;
@@ -437,15 +651,20 @@ async function pollSync() {
   const accountVersion = syncAccountVersion;
   try {
     const c = await api<SyncCursors>("/api/sync");
-    if (accountVersion === syncAccountVersion && !syncLoggedOut) {
+    const currentOwner = syncCacheOwner();
+    if (accountVersion === syncAccountVersion && currentOwner === owner && !syncLoggedOut) {
       lastSync = c;
       if (!document.hidden) for (const listener of [...syncListeners]) listener(c);
+    } else if (currentOwner !== owner && currentOwner !== null && !syncLoggedOut) {
+      syncRequested = true;
     }
   } catch (error) {
     if (error instanceof ApiClientError && error.status === 401 && accountVersion === syncAccountVersion) {
       syncLoggedOut = true;
       lastSync = null;
       syncAccountVersion++;
+    } else if (error instanceof StaleCacheOwnerError && cacheOwner() !== null && !syncLoggedOut) {
+      syncRequested = true;
     }
   } finally {
     syncInFlight = false;
@@ -461,10 +680,13 @@ async function pollSync() {
 
 function onSyncInput() {
   if (document.hidden) return;
+  const prevOwner = cacheOwnerId;
+  const owner = syncCacheOwner();
+  const ownerChanged = prevOwner !== undefined && prevOwner !== owner;
   const wasActive = hasRecentInput();
   lastInputAt = Date.now();
-  if (wasActive) return;
-  if (syncInFlight || lastSyncAt !== null && Date.now() - lastSyncAt < SYNC_INTERVAL_MS) {
+  if (!ownerChanged && wasActive) return;
+  if (syncInFlight || !ownerChanged && lastSyncAt !== null && Date.now() - lastSyncAt < SYNC_INTERVAL_MS) {
     scheduleSyncPoll(SYNC_INTERVAL_MS - (lastSyncAt === null ? 0 : Date.now() - lastSyncAt));
     return;
   }
@@ -476,6 +698,7 @@ function onSyncResume() {
     clearSyncTimer();
     return;
   }
+  syncCacheOwner();
   lastInputAt = Date.now();
   requestSync();
 }
@@ -521,19 +744,32 @@ function subscribeSync(listener: (c: SyncCursors) => void): () => void {
 
 // Exposes the latest unread counts for nav badges via the shared sync poller.
 export function useUnread(): Unread {
-  const [unread, setUnread] = useState<Unread>(
-    () => lastSync?.unread ?? { messages: 0, activity: 0, nudges: 0, requests: 0, balances: 0, notifications: 0 }
-  );
-  useEffect(() => subscribeSync((c) => {
-    if (!c.unread) return;
-    const u = c.unread;
-    // Keep the previous object when counts are unchanged so the shell doesn't
-    // re-render (and repaint) on every poll tick.
-    setUnread((prev) =>
-      prev.messages === u.messages && prev.activity === u.activity && prev.nudges === u.nudges &&
-      prev.requests === u.requests && prev.balances === u.balances && prev.notifications === u.notifications ? prev : u
-    );
-  }), []);
+  const [unread, setUnread] = useState<Unread>(() => {
+    const ownerSynced = cacheOwnerId === undefined || cacheOwner() === cacheOwnerId;
+    return ownerSynced && lastSync?.unread ? lastSync.unread : EMPTY_UNREAD;
+  });
+  useEffect(() => {
+    const unsubReset = subscribeCacheReset(() => {
+      setUnread((prev) =>
+        prev.messages === 0 && prev.activity === 0 && prev.nudges === 0 &&
+        prev.requests === 0 && prev.balances === 0 && prev.notifications === 0 ? prev : EMPTY_UNREAD
+      );
+    });
+    const unsubSync = subscribeSync((c) => {
+      if (!c.unread) return;
+      const u = c.unread;
+      // Keep the previous object when counts are unchanged so the shell doesn't
+      // re-render (and repaint) on every poll tick.
+      setUnread((prev) =>
+        prev.messages === u.messages && prev.activity === u.activity && prev.nudges === u.nudges &&
+        prev.requests === u.requests && prev.balances === u.balances && prev.notifications === u.notifications ? prev : u
+      );
+    });
+    return () => {
+      unsubReset();
+      unsubSync();
+    };
+  }, []);
   return unread;
 }
 
@@ -549,7 +785,10 @@ export function useSync(onChange: ((c: SyncCursors, prev: SyncCursors) => void) 
   }, [onChange]);
   useEffect(() => {
     if (!enabled) return;
-    return subscribeSync((c) => {
+    const unsubReset = subscribeCacheReset(() => {
+      last.current = null;
+    });
+    const unsubSync = subscribeSync((c) => {
       const prev = last.current;
       last.current = c;
       if (everyResponse || prev && (
@@ -562,6 +801,10 @@ export function useSync(onChange: ((c: SyncCursors, prev: SyncCursors) => void) 
         cb.current?.(c, prev ?? c);
       }
     });
+    return () => {
+      unsubReset();
+      unsubSync();
+    };
   }, [enabled, everyResponse]);
 }
 
@@ -586,9 +829,10 @@ export function useApiData<T>(
   });
   const requestSeq = useRef(0);
   const active = useRef<{ path: string; queued: boolean } | null>(null);
+  const reloadOnVisible = useRef(false);
   const lastDebounceFireAt = useRef<number | null>(null);
   const debounceTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const fetchData = useCallback(function fetchData(force: boolean, coalesce = false): void {
+  const fetchData = useCallback(function fetchData(force: boolean, coalesce = false, retriedForOwner = false): void {
     const requestedPath = path;
     if (coalesce && active.current?.path === requestedPath) {
       active.current.queued = true;
@@ -604,7 +848,18 @@ export function useApiData<T>(
       })
       .catch((err) => {
         if (seq !== requestSeq.current) return;
-        const stale = cacheGet<T>(requestedPath);
+        if (err instanceof StaleCacheOwnerError) {
+          if (!retriedForOwner && cacheOwner() !== null && (typeof document === "undefined" || !document.hidden)) {
+            if (active.current === request) active.current = null;
+            fetchData(true, false, true);
+            return;
+          }
+          setState({ path: requestedPath, data: null, error: null, status: null, settled: false });
+          return;
+        }
+        const denyStaleFallback =
+          err instanceof ApiClientError && (err.status === 401 || err.status === 403 || err.status === 404);
+        const stale = denyStaleFallback ? null : cacheGet<T>(requestedPath);
         setState({
           path: requestedPath,
           data: stale,
@@ -673,6 +928,37 @@ export function useApiData<T>(
     const next = dataCache.get(path) as T | undefined;
     if (next !== undefined) setState({ path, data: next, error: null, status: 200, settled: true });
   }), [path]);
+  useEffect(() => subscribeCacheReset(({ loggedOut }) => {
+    requestSeq.current++;
+    if (active.current?.path === path) active.current = null;
+    setState({ path, data: null, error: null, status: null, settled: false });
+    if (!enabled || loggedOut) {
+      reloadOnVisible.current = false;
+      return;
+    }
+    if (typeof document !== "undefined" && document.hidden) {
+      reloadOnVisible.current = true;
+      return;
+    }
+    reloadOnVisible.current = false;
+    fetchData(true);
+  }), [path, enabled, fetchData]);
+  useEffect(() => {
+    if (!enabled || typeof window === "undefined" || typeof document === "undefined") return;
+    const doc = document;
+    const win = window;
+    const onVisible = () => {
+      if (doc.hidden || !reloadOnVisible.current) return;
+      reloadOnVisible.current = false;
+      fetchData(true);
+    };
+    if (typeof doc.addEventListener === "function") doc.addEventListener("visibilitychange", onVisible);
+    if (typeof win.addEventListener === "function") win.addEventListener("focus", onVisible);
+    return () => {
+      if (typeof doc.removeEventListener === "function") doc.removeEventListener("visibilitychange", onVisible);
+      if (typeof win.removeEventListener === "function") win.removeEventListener("focus", onVisible);
+    };
+  }, [enabled, fetchData]);
   const syncKeys =
     opts.sync === false ? null : Array.isArray(opts.sync) ? opts.sync : opts.sync ? [opts.sync] : null;
   useSync(
@@ -685,13 +971,21 @@ export function useApiData<T>(
         : reload
   );
   // While the fresh fetch is in flight (or after a path change), serve the
-  // last cached payload for this path so navigation renders instantly.
-  const cached = (dataCache.get(path) as T | undefined) ?? null;
+  // last cached payload for this path so navigation renders instantly. Once a
+  // fetch settles (for example with 403/404), keep state.data instead of
+  // falling back to cached entries, and never paint entries from another owner.
+  const ownerSynced = cacheOwnerId === undefined || cacheOwner() === cacheOwnerId;
+  const cached = ownerSynced ? ((dataCache.get(path) as T | undefined) ?? null) : null;
+  const samePath = state.path === path;
   return {
-    data: enabled ? state.path === path ? state.data ?? cached : cached : null,
-    error: enabled && state.path === path ? state.error : null,
-    status: enabled && state.path === path ? state.status : null,
-    settled: enabled && state.path === path && state.settled,
+    data: !enabled || !ownerSynced
+      ? null
+      : samePath
+        ? state.settled ? state.data : (state.data ?? cached)
+        : cached,
+    error: enabled && ownerSynced && samePath ? state.error : null,
+    status: enabled && ownerSynced && samePath ? state.status : null,
+    settled: enabled && ownerSynced && samePath && state.settled,
     reload,
     reloadFresh,
     reloadFreshCoalesced,

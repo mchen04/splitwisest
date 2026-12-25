@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const hooks = vi.hoisted(() => ({
   index: 0,
@@ -8,6 +8,7 @@ const hooks = vi.hoisted(() => ({
   deps: [] as Array<unknown[] | undefined>,
   cleanups: [] as Array<() => void>,
   syncHandler: null as null | ((current: { notificationCursor: number; unread?: { notifications: number } }, previous: { notificationCursor: number; unread?: { notifications: number } }) => void),
+  resetListeners: new Set<(event: { loggedOut: boolean }) => void>(),
 }));
 
 const depsChanged = (previous: unknown[] | undefined, next: unknown[] | undefined) =>
@@ -25,7 +26,11 @@ vi.mock("react", () => ({
     const cleanup = effect();
     hooks.cleanups[index] = typeof cleanup === "function" ? cleanup : () => {};
   },
-  useRef: (current: unknown) => ({ current }),
+  useRef: (current: unknown) => {
+    const index = hooks.index++;
+    if (!(index in hooks.values)) hooks.values[index] = { current };
+    return hooks.values[index] as { current: unknown };
+  },
   useState: (initial: unknown) => {
     const index = hooks.index++;
     if (!(index in hooks.values)) hooks.values[index] = typeof initial === "function" ? (initial as () => unknown)() : initial;
@@ -45,6 +50,10 @@ vi.mock("@/lib/client", () => ({
   takeEphemeralRead,
   fmtTime: () => "",
   useSync: (handler: typeof hooks.syncHandler) => { hooks.syncHandler = handler; },
+  subscribeCacheReset: (listener: (event: { loggedOut: boolean }) => void) => {
+    hooks.resetListeners.add(listener);
+    return () => { hooks.resetListeners.delete(listener); };
+  },
 }));
 
 vi.mock("next/navigation", () => ({ useSearchParams: () => new URLSearchParams() }));
@@ -101,10 +110,16 @@ function unmount() {
 beforeEach(() => {
   unmount();
   hooks.syncHandler = null;
+  hooks.resetListeners.clear();
   api.mockReset();
   takeEphemeralRead.mockReset();
   takeEphemeralRead.mockReturnValue(null);
   api.mockResolvedValue(INBOX);
+});
+
+afterEach(() => {
+  unmount();
+  vi.unstubAllGlobals();
 });
 
 describe("useInbox", () => {
@@ -147,5 +162,68 @@ describe("useInbox", () => {
     render();
     await vi.waitFor(() => expect(api).toHaveBeenCalledWith(PATH));
     expect(takeEphemeralRead).toHaveBeenCalledTimes(1);
+  });
+
+  it("clears prior notifications and reloads immediately on visible cache reset", async () => {
+    const doc = Object.assign(new EventTarget(), { hidden: false });
+    const win = new EventTarget();
+    vi.stubGlobal("document", doc);
+    vi.stubGlobal("window", win);
+    try {
+      const bobInbox = { notifications: [], unreadCount: 0, nextBefore: null };
+      api.mockResolvedValueOnce(INBOX).mockResolvedValueOnce(bobInbox);
+      render();
+      await vi.waitFor(() => expect(render().data).toEqual(INBOX));
+
+      for (const listener of hooks.resetListeners) listener({ loggedOut: false });
+      expect(render().data).toBeNull();
+      await vi.waitFor(() => expect(api).toHaveBeenCalledTimes(2));
+      await vi.waitFor(() => expect(render().data).toEqual(bobInbox));
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("defers inbox reload on cache reset while hidden until the tab becomes visible", async () => {
+    const doc = Object.assign(new EventTarget(), { hidden: false });
+    const win = new EventTarget();
+    vi.stubGlobal("document", doc);
+    vi.stubGlobal("window", win);
+    try {
+      const bobInbox = { notifications: [], unreadCount: 0, nextBefore: null };
+      api.mockResolvedValueOnce(INBOX).mockResolvedValueOnce(bobInbox);
+      render();
+      await vi.waitFor(() => expect(render().data).toEqual(INBOX));
+
+      doc.hidden = true;
+      for (const listener of hooks.resetListeners) listener({ loggedOut: false });
+      expect(render().data).toBeNull();
+      expect(api).toHaveBeenCalledTimes(1);
+
+      doc.hidden = false;
+      doc.dispatchEvent(new Event("visibilitychange"));
+      render();
+      await vi.waitFor(() => expect(api).toHaveBeenCalledTimes(2));
+      await vi.waitFor(() => expect(render().data).toEqual(bobInbox));
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("clears notifications without refetching on logout cache reset", async () => {
+    const doc = Object.assign(new EventTarget(), { hidden: false });
+    const win = new EventTarget();
+    vi.stubGlobal("document", doc);
+    vi.stubGlobal("window", win);
+    try {
+      render();
+      await vi.waitFor(() => expect(render().data).toEqual(INBOX));
+
+      for (const listener of hooks.resetListeners) listener({ loggedOut: true });
+      expect(render().data).toBeNull();
+      expect(api).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
