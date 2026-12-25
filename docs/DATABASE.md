@@ -116,7 +116,7 @@ pnpm migrate:apply scripts/migrations/20261225_group_balance_cache_lock.sql
 ```
 
 The guard snapshots only `schema_migrations`, because the migration only replaces functions and adds `BEFORE` statement dirty-marker triggers without modifying existing rows.
-To roll back, reapply `20261208_group_balance_cache.sql` (or drop the `group_balance_cache_*_dirty` triggers).
+To roll back completely, drop the eight `group_balance_cache_*_dirty` `BEFORE` triggers (and `group_balance_cache_mark_dirty()`) and reapply `20261208_group_balance_cache.sql` to restore the previous refresh and trigger functions.
 
 The Splitsies rename changes the name in system-written activity and notification text.
 Apply it to an existing database after the rename deploys:

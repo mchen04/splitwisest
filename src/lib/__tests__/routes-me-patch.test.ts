@@ -38,9 +38,6 @@ function pgError(message: string, fields: { code?: string; constraint?: string }
   return Object.assign(new Error(message), fields);
 }
 
-// Intent: SPLI-51 Goal (2) — PATCH /api/me maps only users username unique
-// violations to 400 "That username is taken" and lets unrelated 23505 errors
-// surface as 500 instead of misleading username-taken responses.
 describe("PATCH /api/me unique violation handling", () => {
   beforeEach(() => {
     transaction.mockClear();
