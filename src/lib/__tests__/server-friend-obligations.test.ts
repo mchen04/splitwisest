@@ -56,7 +56,7 @@ describe("friend obligations", () => {
     expect(await pairwiseFriendObligations(2, 1)).toEqual([
       { groupId: 9, groupName: "Trip", currency: "USD", netCents: -101 },
     ]);
-    expect(sql.mock.calls[0].slice(1)).toEqual([2, 1, 1]);
+    expect(sql.mock.calls[0].slice(1)).toEqual([2, 1]);
   });
 
   it("keeps third-party transfers out of the viewer's obligations", async () => {

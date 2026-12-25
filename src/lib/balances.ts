@@ -78,14 +78,21 @@ export function friendGroupRowsQuery(
   query: NeonQueryFunctionInTransaction<false, false> = sql
 ) {
   return query`
-    WITH groups_for_viewer AS MATERIALIZED (
+    WITH params AS (
+      SELECT ${userId}::bigint AS viewer_id, ${friendFilter}::bigint AS target_friend_id
+    ),
+    groups_for_viewer AS MATERIALIZED (
       SELECT g.id AS group_id, g.name AS group_name, g.currency, g.auto_reconcile_units,
         group_unit_data(g.id) AS unit_data
-      FROM groups g
-      JOIN group_members me ON me.group_id = g.id AND me.user_id = ${userId}
-      WHERE ${friendFilter}::bigint IS NULL OR EXISTS (
-        SELECT 1 FROM group_members them
-        WHERE them.group_id = g.id AND them.user_id = ${friendFilter}
+      FROM params p
+      JOIN group_members me ON me.user_id = p.viewer_id
+      JOIN groups g ON g.id = me.group_id
+      WHERE p.target_friend_id IS NULL OR (
+        p.viewer_id <> p.target_friend_id
+        AND EXISTS (
+          SELECT 1 FROM group_members them
+          WHERE them.group_id = g.id AND them.user_id = p.target_friend_id
+        )
       )
     )
     SELECT gf.group_id, gf.group_name, gf.currency, gf.auto_reconcile_units,
@@ -103,14 +110,21 @@ export function directSettlementsQuery(
   query: NeonQueryFunctionInTransaction<false, false> = sql
 ) {
   return query`
-    SELECT CASE WHEN payer_id = ${userId} THEN recipient_id ELSE payer_id END AS friend_id,
-      currency,
-      SUM(CASE WHEN payer_id = ${userId} THEN converted_cents ELSE -converted_cents END) AS net_cents
-    FROM settlements
-    WHERE group_id IS NULL
-      AND (payer_id = ${userId} OR recipient_id = ${userId})
-      AND (${friendFilter}::bigint IS NULL OR payer_id = ${friendFilter} OR recipient_id = ${friendFilter})
-    GROUP BY friend_id, currency`;
+    WITH params AS (
+      SELECT ${userId}::bigint AS viewer_id, ${friendFilter}::bigint AS target_friend_id
+    )
+    SELECT CASE WHEN s.payer_id = p.viewer_id THEN s.recipient_id ELSE s.payer_id END AS friend_id,
+      s.currency,
+      SUM(CASE WHEN s.payer_id = p.viewer_id THEN s.converted_cents ELSE -s.converted_cents END) AS net_cents
+    FROM params p
+    JOIN settlements s
+      ON s.group_id IS NULL
+     AND (s.payer_id = p.viewer_id OR s.recipient_id = p.viewer_id)
+    WHERE p.target_friend_id IS NULL OR (
+      p.viewer_id <> p.target_friend_id
+      AND (s.payer_id = p.target_friend_id OR s.recipient_id = p.target_friend_id)
+    )
+    GROUP BY friend_id, s.currency`;
 }
 
 function friendGroupRows(
