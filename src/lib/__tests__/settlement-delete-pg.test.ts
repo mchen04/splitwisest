@@ -152,20 +152,27 @@ describe.skipIf(!hasLocalDb)("settlement delete and history real-Postgres regres
     shares: { userId: number; shareCents: number }[];
   }) {
     const { sql } = await deps();
+    const userIds = args.shares.map((s) => s.userId);
+    const shareCents = args.shares.map((s) => s.shareCents);
+    // Insert expense and all shares in one statement so deferred trigger expense_shares_sum_check sees the complete sum.
     const rows = await sql`
-      INSERT INTO expenses (group_id, title, amount_cents, currency, converted_cents, fx_rate, unit_id, expense_date, payer_id, created_by, split_method)
-      VALUES (
-        ${args.groupId}, 'Fixture expense', ${args.amountCents}, 'USD',
-        ${args.amountCents}, 1, ${args.unitId ?? null}, CURRENT_DATE, ${args.payerId}, ${args.payerId}, 'exact'
-      )
-      RETURNING id`;
-    const expenseId = Number(rows[0].id);
-    for (const share of args.shares) {
-      await sql`
+      WITH exp AS (
+        INSERT INTO expenses (group_id, title, amount_cents, currency, converted_cents, fx_rate, unit_id, expense_date, payer_id, created_by, split_method)
+        VALUES (
+          ${args.groupId}, 'Fixture expense', ${args.amountCents}, 'USD',
+          ${args.amountCents}, 1, ${args.unitId ?? null}, CURRENT_DATE, ${args.payerId}, ${args.payerId}, 'exact'
+        )
+        RETURNING id
+      ),
+      ins_shares AS (
         INSERT INTO expense_shares (expense_id, user_id, share_cents)
-        VALUES (${expenseId}, ${share.userId}, ${share.shareCents})`;
-    }
-    return expenseId;
+        SELECT exp.id, u.user_id, u.share_cents
+        FROM exp
+        CROSS JOIN unnest(${userIds}::bigint[], ${shareCents}::bigint[]) AS u(user_id, share_cents)
+        RETURNING 1
+      )
+      SELECT id FROM exp`;
+    return Number(rows[0].id);
   }
 
   async function waitForAdvisoryLock(
@@ -206,7 +213,7 @@ describe.skipIf(!hasLocalDb)("settlement delete and history real-Postgres regres
     const carol = await createUser("gm_carol");
     const groupId = await createGroup(alice, [alice, bob, carol]);
 
-    // Carol pays $100 for Alice, Alice pays $50 for Bob, Bob pays Alice $50 -> Carol +$100, Alice $0, Bob $0.
+    // Carol pays $100 for Alice, Alice pays $50 for Bob, Bob pays Alice $50 -> Carol +$100, Alice -$100, Bob $0.
     await insertExpense({
       groupId,
       payerId: carol.id,
@@ -228,9 +235,14 @@ describe.skipIf(!hasLocalDb)("settlement delete and history real-Postgres regres
     });
 
     await sql`DELETE FROM group_members WHERE group_id = ${groupId} AND user_id = ${bob.id}`;
+    const expectedBalances = [
+      { user_id: alice.id, net_cents: -10000 },
+      { user_id: carol.id, net_cents: 10000 },
+    ].sort((a, b) => a.user_id - b.user_id);
     const balancesBefore = await sql`
       SELECT user_id::int AS user_id, net_cents::int AS net_cents
       FROM group_balance_rows(${groupId}) ORDER BY user_id`;
+    expect(balancesBefore).toEqual(expectedBalances);
 
     actAs(alice);
     const response = await settlementItem.DELETE(
@@ -251,7 +263,7 @@ describe.skipIf(!hasLocalDb)("settlement delete and history real-Postgres regres
     const balancesAfter = await sql`
       SELECT user_id::int AS user_id, net_cents::int AS net_cents
       FROM group_balance_rows(${groupId}) ORDER BY user_id`;
-    expect(balancesAfter).toEqual(balancesBefore);
+    expect(balancesAfter).toEqual(expectedBalances);
 
     const deleteActivity = await sql`
       SELECT id FROM activity WHERE group_id = ${groupId} AND type = 'settlement.deleted'`;
