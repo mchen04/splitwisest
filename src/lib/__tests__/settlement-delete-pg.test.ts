@@ -109,8 +109,8 @@ describe.skipIf(!hasLocalDb)("settlement delete and history real-Postgres regres
     createdGroupIds.push(groupId);
     for (const member of members) {
       await sql`
-        INSERT INTO group_members (group_id, user_id, role)
-        VALUES (${groupId}, ${member.id}, ${member.id === owner.id ? "owner" : "member"})`;
+        INSERT INTO group_members (group_id, user_id)
+        VALUES (${groupId}, ${member.id})`;
     }
     return groupId;
   }
