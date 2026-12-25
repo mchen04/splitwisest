@@ -10,7 +10,8 @@ const state = vi.hoisted(() => {
     calls: [] as string[],
   };
   const tx = (strings: TemplateStringsArray, ...values: unknown[]) => ({ text: strings.join("?"), values });
-  const transaction = vi.fn(async (run: unknown) => {
+  const transaction = vi.fn(async (run: unknown, _opts?: unknown) => {
+    void _opts;
     const entries = typeof run === "function" ? run(tx) : run;
     return results.shift() ?? (entries as unknown[]).map(() => []);
   });
@@ -38,6 +39,7 @@ const draftRoute = await import("@/app/api/groups/[id]/ai-chat/draft/route");
 const confirmRoute = await import("@/app/api/groups/[id]/ai-chat/draft/confirm/route");
 const sourcesRoute = await import("@/app/api/groups/[id]/ai-chat/messages/[messageId]/sources/route");
 const pushRoute = await import("@/app/api/push/test/route");
+const aiChatLib = await import("@/lib/ai-expense-chat");
 
 const token = "a".repeat(64);
 const user = { id: "1", username: "mia", display_name: "Mia", invite_code: "invite" };
@@ -233,18 +235,18 @@ describe("folded message sources", () => {
     expect(state.transaction).toHaveBeenCalledOnce();
   });
 
-  it("runs detail lookups in one transaction", async () => {
+  it("runs access and detail lookups in one transaction each", async () => {
     queue([user], [group], [{ id: "4" }], [{
       id: "10", role: "assistant", source_refs: [{ ref: "group:7", groupId: 7 }],
       evidence_refs: [{ ref: "expense:5", groupId: 7 }], ledger_check: null, evidence_links: [],
     }]);
-    state.direct.expenseRows = [{ id: "5", group_id: "7" }];
+    queue([{ id: "5", group_id: "7" }]);
     queue([{ id: "5", title: "Lunch", date: "2026-12-01", amount_cents: 1000, currency: "USD" }]);
     const response = await sourcesRoute.GET(
       new NextRequest("http://localhost/api/groups/7/ai-chat/messages/10/sources"), context);
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({ total: 1, items: [{ ref: "expense:5", label: "Lunch" }] });
-    expect(state.transaction).toHaveBeenCalledTimes(2);
+    expect(state.transaction).toHaveBeenCalledTimes(3);
   });
 });
 
@@ -286,5 +288,117 @@ describe("folded push test delivery", () => {
     state.jar.clear();
     state.results.length = 0;
     expect((await pushRoute.POST(post("/api/push/test", pushBody))).status).toBe(401);
+  });
+});
+
+describe("folded AI chat message turn helpers", () => {
+  it("loads user, group, members, and categories in one read-only transaction", async () => {
+    queue([user], [group], members, categories);
+    const entry = await aiChatLib.loadAiChatTurnEntryForToken(token, 7);
+    expect(entry.user).toMatchObject({ id: 1, username: "mia", displayName: "Mia" });
+    expect(entry.group).toEqual({ id: 7, name: "Eaters", currency: "USD" });
+    expect(entry.context.members).toEqual([{ id: 1, displayName: "Mia", username: "mia" }]);
+    expect(entry.context.categories).toEqual([{ id: 3, name: "Food", icon: "utensils" }]);
+    expect(state.transaction).toHaveBeenCalledOnce();
+    expect(state.transaction.mock.calls[0][1]).toEqual({ readOnly: true });
+  });
+
+  it("ensures conversation and claims a fresh clientRequestId in one transaction and rejects mismatched retries with 409", async () => {
+    const reqId = "11111111-1111-4111-8111-111111111111";
+    queue([{ id: "4" }], [], [], [{ id: "10" }]);
+    const started = await aiChatLib.startAiChatUserTurn({
+      groupId: 7,
+      userId: 1,
+      body: "coffee",
+      clientRequestId: reqId,
+      attemptToken: "22222222-2222-4222-8222-222222222222",
+      receipts: [],
+    });
+    expect(started).toMatchObject({ conversationId: 4, userMessageId: 10, claimed: true, storedRequest: null });
+    expect(state.transaction).toHaveBeenCalledOnce();
+
+    state.results.length = 0;
+    queue([{ id: "4" }], [{ id: "10", body: "coffee" }], [], []);
+    await expect(aiChatLib.startAiChatUserTurn({
+      groupId: 7,
+      userId: 1,
+      body: "tea",
+      clientRequestId: reqId,
+      attemptToken: "33333333-3333-4333-8333-333333333333",
+      receipts: [],
+    })).rejects.toMatchObject({ status: 409 });
+  });
+
+  it("folds compaction, router window, and active draft into one read transaction plus one batched access check", async () => {
+    const windowRow = {
+      id: "9",
+      role: "assistant",
+      body: "Dinner was $20.00",
+      status: "complete",
+      source_refs: [{ ref: "group:7", groupId: 7 }, { ref: "expense:5", groupId: 7 }],
+      evidence_links: [],
+      ledger_check: null,
+      app_event: null,
+      has_receipt: false,
+      proposal_draft_id: null,
+      proposal_state: null,
+      proposal_draft_json: null,
+      proposal_json: null,
+      proposal_expense_id: null,
+      proposal_receipt_message_id: null,
+      proposal_superseded: null,
+      proposal_saved: null,
+    };
+    queue([], [], [], [windowRow], [draftRow]);
+    queue([{ id: "5", group_id: "7" }]);
+    const pre = await aiChatLib.loadPreRouterState({
+      conversationId: 4,
+      currentUserMessageId: 10,
+      viewerId: 1,
+      groupId: 7,
+      groupName: "Eaters",
+      members: [{ id: 1, displayName: "Mia", username: "mia" }],
+    });
+    expect(pre.history).toHaveLength(1);
+    expect(pre.history[0].body).toBe("Dinner was $20.00");
+    expect(pre.activeDraft?.id).toBe(9);
+    expect(state.transaction).toHaveBeenCalledTimes(2);
+    expect(state.transaction.mock.calls[1][1]).toEqual({ readOnly: true });
+  });
+
+  it("folds turn response messages and active draft into one read-only transaction plus one access transaction", async () => {
+    const msgRow = {
+      id: "10",
+      role: "assistant",
+      body: "Dinner was $20.00",
+      status: "complete",
+      created_at: "2026-12-06T00:00:00Z",
+      client_request_id: null,
+      claim_expires_at: null,
+      request_state: null,
+      source_refs: [{ ref: "group:7", groupId: 7 }, { ref: "expense:5", groupId: 7 }],
+      evidence_refs: [{ ref: "expense:5", groupId: 7 }],
+      evidence_links: [],
+      ledger_check: null,
+      app_event: null,
+      attachments: [],
+      proposal_draft_id: null,
+      proposal_state: null,
+      proposal_draft_json: null,
+      proposal_json: null,
+      proposal_expense_id: null,
+      proposal_receipt_message_id: null,
+      proposal_superseded: null,
+      proposal_saved: null,
+    };
+    queue([msgRow], [draftRow]);
+    queue([{ id: "5", group_id: "7" }]);
+    const turn = await aiChatLib.loadTurnResponse(4, 7, 1, 50);
+    expect(turn.messages).toHaveLength(1);
+    expect(turn.messages[0].sourceCount).toBe(1);
+    expect(turn.activeDraft?.id).toBe(9);
+    expect(state.transaction).toHaveBeenCalledTimes(2);
+    expect(state.transaction.mock.calls[0][1]).toEqual({ readOnly: true });
+    expect(state.transaction.mock.calls[1][1]).toEqual({ readOnly: true });
   });
 });

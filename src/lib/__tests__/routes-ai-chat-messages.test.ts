@@ -1,35 +1,52 @@
 import { NextRequest } from "next/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const mocks = vi.hoisted(() => ({
-  requireUser: vi.fn(),
-  requireAiChatGroup: vi.fn(),
-  ensureConversation: vi.fn(),
-  appendMessage: vi.fn(),
-  insertChatAttachment: vi.fn(),
-  loadAiChatContext: vi.fn(),
-  loadRouterWindow: vi.fn(),
-  claimUserMessage: vi.fn(),
-  findClientRequestReply: vi.fn(),
-  loadStoredRequest: vi.fn(),
-  storedRequestMatches: vi.fn(),
-  finalizeAssistantReply: vi.fn(),
-  cancelDraftById: vi.fn(),
-  loadActiveDraft: vi.fn(),
-  loadConversationMessages: vi.fn(),
-  callRouter: vi.fn(),
-  runToolLoop: vi.fn(),
-  executeTool: vi.fn(),
-  accessibleRefs: vi.fn(),
-  sourceRefsAccessible: vi.fn(),
-  compactionConfig: vi.fn(),
-  maybeCompactConversation: vi.fn(),
-}));
+const mocks = vi.hoisted(() => {
+  const sql = vi.fn();
+  const transaction = vi.fn(async (run: unknown, _opts?: unknown) => {
+    void _opts;
+    const queries = typeof run === "function" ? run(sql) : run;
+    return Promise.all(queries as Promise<unknown>[]);
+  });
+  Object.assign(sql, { transaction });
+  return {
+    sql,
+    transaction,
+    requireSessionToken: vi.fn(),
+    requireUser: vi.fn(),
+    requireAiChatGroup: vi.fn(),
+    ensureConversation: vi.fn(),
+    appendMessage: vi.fn(),
+    insertChatAttachment: vi.fn(),
+    insertChatAttachments: vi.fn(),
+    loadActiveDraft: vi.fn(),
+    loadAiChatContext: vi.fn(),
+    loadAiChatTurnEntryForToken: vi.fn(),
+    loadConversationMessages: vi.fn(),
+    loadPreRouterState: vi.fn(),
+    loadRouterWindow: vi.fn(),
+    loadTurnResponse: vi.fn(),
+    startAiChatUserTurn: vi.fn(),
+    claimUserMessage: vi.fn(),
+    findClientRequestReply: vi.fn(),
+    loadStoredRequest: vi.fn(),
+    storedRequestMatches: vi.fn(),
+    finalizeAssistantReply: vi.fn(),
+    cancelDraftById: vi.fn(),
+    callRouter: vi.fn(),
+    runToolLoop: vi.fn(),
+    executeTool: vi.fn(),
+    accessibleRefs: vi.fn(),
+    sourceRefsAccessible: vi.fn(),
+    compactionConfig: vi.fn(),
+    maybeCompactConversation: vi.fn(),
+  };
+});
 
-vi.mock("@/lib/db", () => ({ sql: vi.fn() }));
+vi.mock("@/lib/db", () => ({ sql: mocks.sql }));
 vi.mock("@/lib/auth", async (original) => {
   const real = await original<typeof import("@/lib/auth")>();
-  return { ...real, requireUser: mocks.requireUser };
+  return { ...real, requireSessionToken: mocks.requireSessionToken, requireUser: mocks.requireUser };
 });
 vi.mock("@/lib/ai-router", () => ({
   callRouter: mocks.callRouter,
@@ -41,10 +58,15 @@ vi.mock("@/lib/ai-expense-chat", () => ({
   appendMessage: mocks.appendMessage,
   ensureConversation: mocks.ensureConversation,
   insertChatAttachment: mocks.insertChatAttachment,
+  insertChatAttachments: mocks.insertChatAttachments,
   loadActiveDraft: mocks.loadActiveDraft,
   loadAiChatContext: mocks.loadAiChatContext,
+  loadAiChatTurnEntryForToken: mocks.loadAiChatTurnEntryForToken,
   loadConversationMessages: mocks.loadConversationMessages,
+  loadPreRouterState: mocks.loadPreRouterState,
   loadRouterWindow: mocks.loadRouterWindow,
+  loadTurnResponse: mocks.loadTurnResponse,
+  startAiChatUserTurn: mocks.startAiChatUserTurn,
   claimUserMessage: mocks.claimUserMessage,
   findClientRequestReply: mocks.findClientRequestReply,
   loadStoredRequest: mocks.loadStoredRequest,
@@ -120,7 +142,16 @@ const context = { params: Promise.resolve({ id: "7" }) };
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mocks.sql.mockReset();
+  mocks.sql.mockResolvedValue([]);
+  mocks.transaction.mockReset();
+  mocks.transaction.mockImplementation(async (run: unknown, _opts?: unknown) => {
+    void _opts;
+    const queries = typeof run === "function" ? run(mocks.sql) : run;
+    return Promise.all(queries as Promise<unknown>[]);
+  });
   vi.stubEnv("MROUTER_PASSWORD", "test-password");
+  mocks.requireSessionToken.mockResolvedValue("a".repeat(64));
   mocks.requireUser.mockResolvedValue({ id: 1, displayName: "Mia" });
   mocks.requireAiChatGroup.mockResolvedValue(group);
   mocks.ensureConversation.mockResolvedValue(4);
@@ -133,11 +164,83 @@ beforeEach(() => {
   mocks.loadAiChatContext.mockResolvedValue({
     groupId: 7, groupName: "Eaters", currency: "USD", members, categories: [],
   });
+  mocks.loadAiChatTurnEntryForToken.mockImplementation(async (_token: string, groupId: number) => {
+    const user = await mocks.requireUser();
+    const resolvedGroup = await mocks.requireAiChatGroup(groupId, user.id);
+    const loadedContext = await mocks.loadAiChatContext(groupId, user.id, resolvedGroup.name, resolvedGroup.currency);
+    return { user, group: resolvedGroup, context: loadedContext };
+  });
+  mocks.startAiChatUserTurn.mockImplementation(async (args: {
+    groupId: number;
+    userId: number;
+    body: string;
+    clientRequestId: string | null;
+    attemptToken: string | null;
+    receipts: { filename: string; mime: string; data: Buffer }[];
+    claimTtlMs?: number;
+  }) => {
+    const conversationId = await mocks.ensureConversation(args.groupId, args.userId);
+    if (args.clientRequestId) {
+      const storedRequest = await mocks.loadStoredRequest(conversationId, args.clientRequestId);
+      if (storedRequest && !mocks.storedRequestMatches(storedRequest, args.body, args.receipts)) {
+        const { DomainError } = await import("@/lib/errors");
+        throw new DomainError("This request was already sent with different content.", 409);
+      }
+      const claim = await mocks.claimUserMessage({
+        conversationId,
+        body: args.body,
+        clientRequestId: args.clientRequestId,
+        attemptToken: args.attemptToken,
+        claimTtlMs: args.claimTtlMs,
+      });
+      return {
+        conversationId,
+        userMessageId: claim.id,
+        claimed: claim.claimed,
+        retryAfterMs: claim.retryAfterMs,
+        storedRequest,
+      };
+    }
+    const userMessageId = await mocks.appendMessage({ conversationId, role: "user", body: args.body });
+    return { conversationId, userMessageId, claimed: true, retryAfterMs: 120_000, storedRequest: null };
+  });
+  mocks.insertChatAttachments.mockImplementation(async (entries: unknown[]) => {
+    const ids: number[] = [];
+    for (const entry of entries) ids.push(await mocks.insertChatAttachment(entry));
+    return ids;
+  });
   mocks.loadRouterWindow.mockResolvedValue([]);
   mocks.compactionConfig.mockReturnValue({ triggerChars: 4000, minMessages: 8, recentWindow: 4 });
   mocks.maybeCompactConversation.mockResolvedValue({ latest: null, compactedThisTurn: false, overheadMs: 0 });
   mocks.loadActiveDraft.mockResolvedValue(null);
+  mocks.loadPreRouterState.mockImplementation(async (args: {
+    conversationId: number;
+    currentUserMessageId: number;
+    viewerId: number;
+    groupId: number;
+    groupName: string;
+    members: typeof members;
+  }) => {
+    const config = mocks.compactionConfig();
+    const compaction = await mocks.maybeCompactConversation(args);
+    const throughMessageId = compaction.latest?.throughMessageId ?? null;
+    const history = await mocks.loadRouterWindow(
+      args.conversationId,
+      throughMessageId,
+      args.currentUserMessageId,
+      compaction.latest ? config.recentWindow : 20,
+      args.viewerId,
+      args.groupId,
+    );
+    const activeDraft = await mocks.loadActiveDraft(args.conversationId, args.viewerId, args.groupId);
+    return { compaction, history, activeDraft };
+  });
   mocks.loadConversationMessages.mockResolvedValue({ messages: [], hasMore: false });
+  mocks.loadTurnResponse.mockImplementation(async (conversationId: number, groupId: number, userId: number, limit: number) => {
+    const page = await mocks.loadConversationMessages(conversationId, groupId, userId, limit);
+    const activeDraft = await mocks.loadActiveDraft(conversationId, userId, groupId);
+    return { messages: page.messages, hasMore: page.hasMore, activeDraft };
+  });
   mocks.executeTool.mockResolvedValue({ ok: true, result: {}, refs: [], rowCount: 0, error: null, facts: [] });
   mocks.runToolLoop.mockResolvedValue({
     content: "You owe Ben 700 cents in Eaters. [[person:2]]",
@@ -1806,5 +1909,37 @@ describe("composed answers stay data-backed and access-safe", () => {
     expect(assistant.body).not.toContain("$35.00");
     expect(assistant.ledgerCheck.subjects).toEqual([]);
     expect(assistant.ledgerCheck.hiddenCount).toBeGreaterThan(0);
+  });
+
+  it("batches multiple person source refs into one accessibleRefs call instead of an N+1 loop", async () => {
+    mocks.loadRouterWindow.mockResolvedValue([
+      { role: "assistant", body: "Turn 1", sourceRefs: [{ ref: "person:2", groupId: null }] },
+      { role: "assistant", body: "Turn 2", sourceRefs: [{ ref: "person:3", groupId: null }] },
+      { role: "assistant", body: "Turn 3", sourceRefs: [{ ref: "person:4", groupId: null }] },
+    ]);
+    mocks.runToolLoop.mockResolvedValue({
+      content: "Got it.",
+      meta,
+      toolCalls: [],
+      refs: new Map(),
+      subjects: [],
+      rounds: 1,
+      durationMs: 3,
+    });
+    mocks.accessibleRefs.mockResolvedValue(new Set(["person:2", "person:4"]));
+    const response = await POST(request("thanks"), context);
+    expect(response.status).toBe(200);
+    expect(mocks.accessibleRefs).toHaveBeenCalledTimes(1);
+    const checkedRefs = (mocks.accessibleRefs.mock.calls[0][0] as { ref: string }[]).map((r) => r.ref).sort();
+    expect(checkedRefs).toEqual(["person:2", "person:3", "person:4"]);
+    const assistant = mocks.finalizeAssistantReply.mock.calls.at(-1)![0];
+    expect(assistant.sourceRefs).toEqual(expect.arrayContaining([
+      { ref: "group:7", groupId: 7 },
+      { ref: "person:2", groupId: null },
+      { ref: "person:4", groupId: null },
+    ]));
+    expect(assistant.sourceRefs).not.toEqual(expect.arrayContaining([
+      expect.objectContaining({ ref: "person:3" }),
+    ]));
   });
 });

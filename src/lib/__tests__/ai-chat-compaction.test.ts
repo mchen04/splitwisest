@@ -291,9 +291,9 @@ describe("automatic compaction", () => {
       ],
       [],
       [compactionRow(1, 3, {}, { source_refs: [{ ref: "message:9", groupId: 7 }, { ref: "comment:10", groupId: 7 }] })],
+      [{ id: "10", group_id: "7" }],
+      [{ id: "9", channel: "group", group_id: "7" }],
     ]);
-    db.sql.mockResolvedValueOnce([{ id: "10", group_id: "7" }]);
-    db.sql.mockResolvedValueOnce([{ id: "9", channel: "group", group_id: "7" }]);
     const result = await maybeCompactConversation({
       conversationId: 4,
       currentUserMessageId: 6,

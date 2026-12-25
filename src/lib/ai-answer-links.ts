@@ -1,4 +1,5 @@
 import { sql } from "./db";
+import type { NeonQueryFunctionInTransaction, NeonQueryInTransaction } from "@neondatabase/serverless";
 import type { DebtEvidenceLink } from "./ai-debt-explanation";
 
 export interface EvidenceItem {
@@ -353,258 +354,407 @@ export function storedLinkRef(link: { kind: string; href: string; recordId: numb
   return null;
 }
 
-function idsBy(items: { id: number; groupId: number | null }[]) {
-  return items.map((item) => item.id);
+type QueryRow = Record<string, unknown>;
+type PlannedRead = {
+  query: (tx: NeonQueryFunctionInTransaction<false, false>) => NeonQueryInTransaction;
+  apply: (rows: QueryRow[]) => void;
+};
+
+async function runReadBatch(planned: PlannedRead[]): Promise<void> {
+  if (planned.length === 0) return;
+  const results = await sql.transaction(
+    (tx) => planned.map((entry) => entry.query(tx)),
+    { readOnly: true }
+  ) as QueryRow[][];
+  results.forEach((rows, index) => planned[index].apply(rows ?? []));
 }
 
-async function storedGroupMemberships(viewerId: number, groupIds: number[]): Promise<Set<number>> {
-  if (groupIds.length === 0) return new Set();
-  const rows = (await sql`
-    SELECT group_id FROM group_members
-    WHERE user_id = ${viewerId} AND group_id = ANY(${groupIds}::bigint[])`) ?? [];
-  return new Set(rows.map((row) => Number(row.group_id)));
+function uniqueIds(ids: number[]): number[] {
+  return [...new Set(ids)];
 }
 
 export async function accessibleRefs(refs: RefInfo[], viewerId: number): Promise<Set<string>> {
   const accessible = new Set<string>();
-  const expenses = refs.filter((ref) => ref.kind === "expense" && ref.recordId !== null)
-    .map((ref) => ({ id: Number(ref.recordId), groupId: ref.groupId }));
-  if (expenses.length > 0) {
-    const rows = (await sql`
-      SELECT e.id, e.group_id FROM expenses e
-      WHERE e.id = ANY(${idsBy(expenses)}::bigint[])
-        AND EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = e.group_id AND gm.user_id = ${viewerId})`) ?? [];
-    const found = new Map(rows.map((row) => [Number(row.id), Number(row.group_id)]));
-    for (const item of expenses) {
-      if (found.get(item.id) === item.groupId) accessible.add(`expense:${item.id}`);
-    }
-    const unresolved = expenses.filter((item) => found.get(item.id) !== item.groupId);
-    if (unresolved.length > 0) {
-      const unresolvedIds = [...new Set(unresolved.map((item) => item.id))];
-      const existingRows = (await sql`
-        SELECT id, group_id FROM expenses WHERE id = ANY(${unresolvedIds}::bigint[])`) ?? [];
-      const existing = new Map(existingRows.map((row) => [Number(row.id), Number(row.group_id)]));
-      const storedIds = [...new Set(unresolved.map((item) => item.groupId).filter((id): id is number => id !== null))];
-      const memberStored = await storedGroupMemberships(viewerId, storedIds);
-      for (const item of unresolved) {
-        if (item.groupId === null || !memberStored.has(item.groupId)) continue;
-        const actual = existing.get(item.id);
-        if (actual === undefined || actual === item.groupId || found.has(item.id)) {
-          accessible.add(`expense:${item.id}`);
-        }
-      }
-    }
-  }
-  const payments = refs.filter((ref) => ref.kind === "payment" && ref.recordId !== null)
-    .map((ref) => Number(ref.recordId));
-  if (payments.length > 0) {
-    const rows = (await sql`
-      SELECT s.id, s.group_id FROM settlements s
-      WHERE s.id = ANY(${payments}::bigint[])
-        AND (
-          (s.group_id IS NOT NULL AND EXISTS (
-            SELECT 1 FROM group_members gm WHERE gm.group_id = s.group_id AND gm.user_id = ${viewerId}
-          ))
-          OR (s.group_id IS NULL AND (s.payer_id = ${viewerId} OR s.recipient_id = ${viewerId}))
-        )`) ?? [];
-    const found = new Map(rows.map((row) => [Number(row.id), row.group_id === null ? null : Number(row.group_id)]));
-    for (const ref of refs.filter((entry) => entry.kind === "payment" && entry.recordId !== null)) {
-      if (found.get(Number(ref.recordId)) === ref.groupId) accessible.add(`payment:${ref.recordId}`);
-    }
-    const unresolved = refs.filter((entry) =>
-      entry.kind === "payment" && entry.recordId !== null && entry.groupId !== null && !accessible.has(`payment:${entry.recordId}`)
-    );
-    if (unresolved.length > 0) {
-      const unresolvedIds = [...new Set(unresolved.map((ref) => Number(ref.recordId)))];
-      const existingRows = (await sql`
-        SELECT id, group_id FROM settlements WHERE id = ANY(${unresolvedIds}::bigint[])`) ?? [];
-      const existing = new Map(existingRows.map((row) => [
-        Number(row.id),
-        row.group_id === null ? null : Number(row.group_id),
-      ]));
-      const storedIds = [...new Set(unresolved.map((ref) => ref.groupId).filter((id): id is number => id !== null))];
-      const memberStored = await storedGroupMemberships(viewerId, storedIds);
-      for (const ref of unresolved) {
-        if (ref.groupId === null || !memberStored.has(ref.groupId)) continue;
-        const actual = existing.get(Number(ref.recordId));
-        if (actual === undefined || actual === ref.groupId || found.has(Number(ref.recordId))) {
-          accessible.add(`payment:${ref.recordId}`);
-        }
-      }
-    }
-  }
-  const adjustments = refs.filter((ref) => ref.kind === "adjustment" && ref.recordId !== null)
-    .map((ref) => Number(ref.recordId));
-  if (adjustments.length > 0) {
-    const rows = (await sql`
-      SELECT go.id, go.group_id FROM group_obligations go
-      WHERE go.id = ANY(${adjustments}::bigint[])
-        AND EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = go.group_id AND gm.user_id = ${viewerId})`) ?? [];
-    const found = new Map(rows.map((row) => [Number(row.id), Number(row.group_id)]));
-    for (const ref of refs.filter((entry) => entry.kind === "adjustment" && entry.recordId !== null)) {
-      if (found.get(Number(ref.recordId)) === ref.groupId) accessible.add(`adjustment:${ref.recordId}`);
-    }
-    const unresolved = refs.filter((entry) =>
-      entry.kind === "adjustment" && entry.recordId !== null && !accessible.has(`adjustment:${entry.recordId}`)
-    );
-    if (unresolved.length > 0) {
-      const unresolvedIds = [...new Set(unresolved.map((ref) => Number(ref.recordId)))];
-      const existingRows = (await sql`
-        SELECT id, group_id FROM group_obligations WHERE id = ANY(${unresolvedIds}::bigint[])`) ?? [];
-      const existing = new Map(existingRows.map((row) => [Number(row.id), Number(row.group_id)]));
-      const storedIds = [...new Set(unresolved.map((ref) => ref.groupId).filter((id): id is number => id !== null))];
-      const memberStored = await storedGroupMemberships(viewerId, storedIds);
-      for (const ref of unresolved) {
-        if (ref.groupId === null || !memberStored.has(ref.groupId)) continue;
-        const actual = existing.get(Number(ref.recordId));
-        if (actual === undefined || actual === ref.groupId || found.has(Number(ref.recordId))) {
-          accessible.add(`adjustment:${ref.recordId}`);
-        }
-      }
-    }
-  }
-  const groups = refs.filter((ref) => ref.kind === "group" && ref.recordId !== null)
-    .map((ref) => Number(ref.recordId));
-  if (groups.length > 0) {
-    const rows = (await sql`
-      SELECT g.id FROM groups g
-      WHERE g.id = ANY(${groups}::bigint[])
-        AND EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = g.id AND gm.user_id = ${viewerId})`) ?? [];
-    const found = new Set(rows.map((row) => Number(row.id)));
-    for (const id of groups) if (found.has(id)) accessible.add(`group:${id}`);
-  }
-  const people = refs.filter((ref) => ref.kind === "person" && ref.recordId !== null)
-    .map((ref) => Number(ref.recordId));
-  if (people.length > 0) {
-    const rows = (await sql`
-      SELECT u.id FROM users u
-      WHERE u.id = ANY(${people}::bigint[]) AND u.deleted_at IS NULL AND u.id <> ${viewerId}
-        AND (
-          EXISTS (
-            SELECT 1 FROM group_members mine
-            JOIN group_members theirs ON theirs.group_id = mine.group_id AND theirs.user_id = u.id
-            WHERE mine.user_id = ${viewerId}
-          )
-          OR EXISTS (
-            SELECT 1 FROM friendships f
-            WHERE f.user_a = LEAST(${viewerId}, u.id) AND f.user_b = GREATEST(${viewerId}, u.id)
-          )
-        )`) ?? [];
-    const found = new Set(rows.map((row) => Number(row.id)));
-    for (const id of people) if (found.has(id)) accessible.add(`person:${id}`);
-  }
-  const groupOf = (kind: RefKind) => refs
+  const itemsOf = (kind: RefKind) => refs
     .filter((ref) => ref.kind === kind && ref.recordId !== null)
     .map((ref) => ({ id: Number(ref.recordId), groupId: ref.groupId }));
 
-  const comments = groupOf("comment");
+  const primary: PlannedRead[] = [];
+  const expenses = itemsOf("expense");
+  let expenseFound = new Map<number, number>();
+  let unresolvedExpenses: { id: number; groupId: number | null }[] = [];
+  if (expenses.length > 0) {
+    const ids = uniqueIds(expenses.map((item) => item.id));
+    primary.push({
+      query: (tx) => tx`
+        SELECT e.id, e.group_id FROM expenses e
+        WHERE e.id = ANY(${ids}::bigint[])
+          AND EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = e.group_id AND gm.user_id = ${viewerId})`,
+      apply: (rows) => {
+        expenseFound = new Map(rows.map((row) => [Number(row.id), Number(row.group_id)]));
+        for (const item of expenses) {
+          if (expenseFound.get(item.id) === item.groupId) {
+            accessible.add(`expense:${item.id}`);
+          }
+        }
+        unresolvedExpenses = expenses.filter((item) =>
+          item.groupId !== null && expenseFound.get(item.id) !== item.groupId
+        );
+      },
+    });
+  }
+
+  const payments = itemsOf("payment");
+  let paymentFound = new Map<number, number | null>();
+  let unresolvedPayments: { id: number; groupId: number | null }[] = [];
+  if (payments.length > 0) {
+    const ids = uniqueIds(payments.map((item) => item.id));
+    primary.push({
+      query: (tx) => tx`
+        SELECT s.id, s.group_id FROM settlements s
+        WHERE s.id = ANY(${ids}::bigint[])
+          AND (
+            (s.group_id IS NOT NULL AND EXISTS (
+              SELECT 1 FROM group_members gm WHERE gm.group_id = s.group_id AND gm.user_id = ${viewerId}
+            ))
+            OR (s.group_id IS NULL AND (s.payer_id = ${viewerId} OR s.recipient_id = ${viewerId}))
+          )`,
+      apply: (rows) => {
+        paymentFound = new Map(rows.map((row) => [Number(row.id), row.group_id === null ? null : Number(row.group_id)]));
+        for (const item of payments) {
+          if (paymentFound.has(item.id) && paymentFound.get(item.id) === item.groupId) {
+            accessible.add(`payment:${item.id}`);
+          }
+        }
+        unresolvedPayments = payments.filter((item) =>
+          item.groupId !== null && !accessible.has(`payment:${item.id}`)
+        );
+      },
+    });
+  }
+
+  const adjustments = itemsOf("adjustment");
+  let adjustmentFound = new Map<number, number>();
+  let unresolvedAdjustments: { id: number; groupId: number | null }[] = [];
+  if (adjustments.length > 0) {
+    const ids = uniqueIds(adjustments.map((item) => item.id));
+    primary.push({
+      query: (tx) => tx`
+        SELECT go.id, go.group_id FROM group_obligations go
+        WHERE go.id = ANY(${ids}::bigint[])
+          AND EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = go.group_id AND gm.user_id = ${viewerId})`,
+      apply: (rows) => {
+        adjustmentFound = new Map(rows.map((row) => [Number(row.id), Number(row.group_id)]));
+        for (const item of adjustments) {
+          if (adjustmentFound.get(item.id) === item.groupId) {
+            accessible.add(`adjustment:${item.id}`);
+          }
+        }
+        unresolvedAdjustments = adjustments.filter((item) =>
+          item.groupId !== null && !accessible.has(`adjustment:${item.id}`)
+        );
+      },
+    });
+  }
+
+  const groups = itemsOf("group");
+  if (groups.length > 0) {
+    const ids = uniqueIds(groups.map((item) => item.id));
+    primary.push({
+      query: (tx) => tx`
+        SELECT g.id FROM groups g
+        WHERE g.id = ANY(${ids}::bigint[])
+          AND EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = g.id AND gm.user_id = ${viewerId})`,
+      apply: (rows) => {
+        const found = new Set(rows.map((row) => Number(row.id)));
+        for (const item of groups) {
+          if (found.has(item.id)) accessible.add(`group:${item.id}`);
+        }
+      },
+    });
+  }
+
+  const people = itemsOf("person").filter((item) => item.id !== viewerId);
+  if (people.length > 0) {
+    const ids = uniqueIds(people.map((item) => item.id));
+    primary.push({
+      query: (tx) => tx`
+        SELECT u.id FROM users u
+        WHERE u.id = ANY(${ids}::bigint[]) AND u.deleted_at IS NULL AND u.id <> ${viewerId}
+          AND (
+            EXISTS (
+              SELECT 1 FROM group_members mine
+              JOIN group_members theirs ON theirs.group_id = mine.group_id AND theirs.user_id = u.id
+              WHERE mine.user_id = ${viewerId}
+            )
+            OR EXISTS (
+              SELECT 1 FROM friendships f
+              WHERE f.user_a = LEAST(${viewerId}, u.id) AND f.user_b = GREATEST(${viewerId}, u.id)
+            )
+          )`,
+      apply: (rows) => {
+        const found = new Set(rows.map((row) => Number(row.id)));
+        for (const item of people) {
+          if (found.has(item.id)) accessible.add(`person:${item.id}`);
+        }
+      },
+    });
+  }
+
+  const comments = itemsOf("comment");
   if (comments.length > 0) {
-    const rows = (await sql`
-      SELECT ec.id, e.group_id FROM expense_comments ec
-      JOIN expenses e ON e.id = ec.expense_id
-      WHERE ec.id = ANY(${idsBy(comments)}::bigint[])
-        AND EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = e.group_id AND gm.user_id = ${viewerId})`) ?? [];
-    const found = new Map(rows.map((row) => [Number(row.id), Number(row.group_id)]));
-    for (const item of comments) if (found.get(item.id) === item.groupId) accessible.add(`comment:${item.id}`);
+    const ids = uniqueIds(comments.map((item) => item.id));
+    primary.push({
+      query: (tx) => tx`
+        SELECT ec.id, e.group_id FROM expense_comments ec
+        JOIN expenses e ON e.id = ec.expense_id
+        WHERE ec.id = ANY(${ids}::bigint[])
+          AND EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = e.group_id AND gm.user_id = ${viewerId})`,
+      apply: (rows) => {
+        const found = new Map(rows.map((row) => [Number(row.id), Number(row.group_id)]));
+        for (const item of comments) {
+          if (found.get(item.id) === item.groupId) accessible.add(`comment:${item.id}`);
+        }
+      },
+    });
   }
 
-  const receipts = groupOf("receipt");
+  const receipts = itemsOf("receipt");
   if (receipts.length > 0) {
-    const rows = (await sql`
-      SELECT a.id, e.group_id FROM attachments a
-      JOIN expenses e ON e.id = a.expense_id
-      WHERE a.id = ANY(${idsBy(receipts)}::bigint[])
-        AND EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = e.group_id AND gm.user_id = ${viewerId})`) ?? [];
-    const found = new Map(rows.map((row) => [Number(row.id), Number(row.group_id)]));
-    for (const item of receipts) if (found.get(item.id) === item.groupId) accessible.add(`receipt:${item.id}`);
+    const ids = uniqueIds(receipts.map((item) => item.id));
+    primary.push({
+      query: (tx) => tx`
+        SELECT a.id, e.group_id FROM attachments a
+        JOIN expenses e ON e.id = a.expense_id
+        WHERE a.id = ANY(${ids}::bigint[])
+          AND EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = e.group_id AND gm.user_id = ${viewerId})`,
+      apply: (rows) => {
+        const found = new Map(rows.map((row) => [Number(row.id), Number(row.group_id)]));
+        for (const item of receipts) {
+          if (found.get(item.id) === item.groupId) accessible.add(`receipt:${item.id}`);
+        }
+      },
+    });
   }
 
-  const messages = groupOf("message");
+  const messages = itemsOf("message");
   if (messages.length > 0) {
-    const rows = (await sql`
-      SELECT m.id, m.channel, m.group_id FROM messages m
-      WHERE m.id = ANY(${idsBy(messages)}::bigint[])
-        AND (
-          (m.channel = 'group' AND EXISTS (
-            SELECT 1 FROM group_members gm WHERE gm.group_id = m.group_id AND gm.user_id = ${viewerId}
-          ))
-          OR (m.channel = 'dm' AND (m.dm_a = ${viewerId} OR m.dm_b = ${viewerId})
-            AND EXISTS (SELECT 1 FROM friendships f WHERE f.user_a = m.dm_a AND f.user_b = m.dm_b))
-        )`) ?? [];
-    const found = new Map(rows.map((row) => [
-      Number(row.id),
-      row.channel === "dm" ? null : Number(row.group_id),
-    ]));
-    for (const item of messages) {
-      if (found.has(item.id) && found.get(item.id) === item.groupId) accessible.add(`message:${item.id}`);
-    }
+    const ids = uniqueIds(messages.map((item) => item.id));
+    primary.push({
+      query: (tx) => tx`
+        SELECT m.id, m.channel, m.group_id FROM messages m
+        WHERE m.id = ANY(${ids}::bigint[])
+          AND (
+            (m.channel = 'group' AND EXISTS (
+              SELECT 1 FROM group_members gm WHERE gm.group_id = m.group_id AND gm.user_id = ${viewerId}
+            ))
+            OR (m.channel = 'dm' AND (m.dm_a = ${viewerId} OR m.dm_b = ${viewerId})
+              AND EXISTS (SELECT 1 FROM friendships f WHERE f.user_a = m.dm_a AND f.user_b = m.dm_b))
+          )`,
+      apply: (rows) => {
+        const found = new Map(rows.map((row) => [
+          Number(row.id),
+          row.channel === "dm" ? null : Number(row.group_id),
+        ]));
+        for (const item of messages) {
+          if (found.has(item.id) && found.get(item.id) === item.groupId) {
+            accessible.add(`message:${item.id}`);
+          }
+        }
+      },
+    });
   }
 
-  const recurring = groupOf("recurring");
+  const recurring = itemsOf("recurring");
   if (recurring.length > 0) {
-    const rows = (await sql`
-      SELECT r.id, r.group_id FROM recurring_expenses r
-      WHERE r.id = ANY(${idsBy(recurring)}::bigint[])
-        AND EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = r.group_id AND gm.user_id = ${viewerId})`) ?? [];
-    const found = new Map(rows.map((row) => [Number(row.id), Number(row.group_id)]));
-    for (const item of recurring) if (found.get(item.id) === item.groupId) accessible.add(`recurring:${item.id}`);
+    const ids = uniqueIds(recurring.map((item) => item.id));
+    primary.push({
+      query: (tx) => tx`
+        SELECT r.id, r.group_id FROM recurring_expenses r
+        WHERE r.id = ANY(${ids}::bigint[])
+          AND EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = r.group_id AND gm.user_id = ${viewerId})`,
+      apply: (rows) => {
+        const found = new Map(rows.map((row) => [Number(row.id), Number(row.group_id)]));
+        for (const item of recurring) {
+          if (found.get(item.id) === item.groupId) accessible.add(`recurring:${item.id}`);
+        }
+      },
+    });
   }
 
-  const units = groupOf("unit");
+  const units = itemsOf("unit");
   if (units.length > 0) {
-    const rows = (await sql`
-      SELECT u.id, u.group_id FROM group_units u
-      WHERE u.id = ANY(${idsBy(units)}::bigint[])
-        AND EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = u.group_id AND gm.user_id = ${viewerId})`) ?? [];
-    const found = new Map(rows.map((row) => [Number(row.id), Number(row.group_id)]));
-    for (const item of units) if (found.get(item.id) === item.groupId) accessible.add(`unit:${item.id}`);
+    const ids = uniqueIds(units.map((item) => item.id));
+    primary.push({
+      query: (tx) => tx`
+        SELECT u.id, u.group_id FROM group_units u
+        WHERE u.id = ANY(${ids}::bigint[])
+          AND EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = u.group_id AND gm.user_id = ${viewerId})`,
+      apply: (rows) => {
+        const found = new Map(rows.map((row) => [Number(row.id), Number(row.group_id)]));
+        for (const item of units) {
+          if (found.get(item.id) === item.groupId) accessible.add(`unit:${item.id}`);
+        }
+      },
+    });
   }
 
-  const activity = groupOf("activity");
+  const activity = itemsOf("activity");
   if (activity.length > 0) {
-    const rows = (await sql`
-      SELECT a.id, a.group_id FROM activity a
-      WHERE a.id = ANY(${idsBy(activity)}::bigint[])
-        AND (
-          (a.group_id IS NOT NULL AND EXISTS (
-            SELECT 1 FROM group_members gm WHERE gm.group_id = a.group_id AND gm.user_id = ${viewerId}
-          ))
-          OR (a.group_id IS NULL AND (a.actor_id = ${viewerId} OR a.data->'visibleUserIds' ? ${viewerId}::text))
-        )`) ?? [];
-    const found = new Map(rows.map((row) => [
-      Number(row.id),
-      row.group_id === null ? null : Number(row.group_id),
-    ]));
-    for (const item of activity) {
-      if (found.has(item.id) && found.get(item.id) === item.groupId) accessible.add(`activity:${item.id}`);
+    const ids = uniqueIds(activity.map((item) => item.id));
+    primary.push({
+      query: (tx) => tx`
+        SELECT a.id, a.group_id FROM activity a
+        WHERE a.id = ANY(${ids}::bigint[])
+          AND (
+            (a.group_id IS NOT NULL AND EXISTS (
+              SELECT 1 FROM group_members gm WHERE gm.group_id = a.group_id AND gm.user_id = ${viewerId}
+            ))
+            OR (a.group_id IS NULL AND (a.actor_id = ${viewerId} OR a.data->'visibleUserIds' ? ${viewerId}::text))
+          )`,
+      apply: (rows) => {
+        const found = new Map(rows.map((row) => [
+          Number(row.id),
+          row.group_id === null ? null : Number(row.group_id),
+        ]));
+        for (const item of activity) {
+          if (found.has(item.id) && found.get(item.id) === item.groupId) {
+            accessible.add(`activity:${item.id}`);
+          }
+        }
+      },
+    });
+  }
+
+  const notifications = itemsOf("notification");
+  if (notifications.length > 0) {
+    const ids = uniqueIds(notifications.map((item) => item.id));
+    primary.push({
+      query: (tx) => tx`
+        SELECT n.id FROM notifications n
+        WHERE n.id = ANY(${ids}::bigint[]) AND n.user_id = ${viewerId} AND notification_visible(n)`,
+      apply: (rows) => {
+        const found = new Set(rows.map((row) => Number(row.id)));
+        for (const item of notifications) {
+          if (found.has(item.id)) accessible.add(`notification:${item.id}`);
+        }
+      },
+    });
+  }
+
+  const nudges = itemsOf("nudge");
+  if (nudges.length > 0) {
+    const ids = uniqueIds(nudges.map((item) => item.id));
+    primary.push({
+      query: (tx) => tx`
+        SELECT n.id FROM nudges n WHERE n.id = ANY(${ids}::bigint[]) AND n.to_id = ${viewerId}`,
+      apply: (rows) => {
+        const found = new Set(rows.map((row) => Number(row.id)));
+        for (const item of nudges) {
+          if (found.has(item.id)) accessible.add(`nudge:${item.id}`);
+        }
+      },
+    });
+  }
+
+  const friendRequests = itemsOf("friend_request");
+  if (friendRequests.length > 0) {
+    const ids = uniqueIds(friendRequests.map((item) => item.id));
+    primary.push({
+      query: (tx) => tx`
+        SELECT fr.id FROM friend_requests fr
+        WHERE fr.id = ANY(${ids}::bigint[])
+          AND (fr.from_id = ${viewerId} OR fr.to_id = ${viewerId})`,
+      apply: (rows) => {
+        const found = new Set(rows.map((row) => Number(row.id)));
+        for (const item of friendRequests) {
+          if (found.has(item.id)) accessible.add(`friend_request:${item.id}`);
+        }
+      },
+    });
+  }
+
+  await runReadBatch(primary);
+
+  const storedGroupIds = uniqueIds([
+    ...unresolvedExpenses,
+    ...unresolvedPayments,
+    ...unresolvedAdjustments,
+  ].map((item) => item.groupId).filter((id): id is number => id !== null));
+
+  if (unresolvedExpenses.length > 0 || unresolvedPayments.length > 0 || unresolvedAdjustments.length > 0) {
+    const fallback: PlannedRead[] = [];
+    let existingExpenses = new Map<number, number>();
+    let existingPayments = new Map<number, number | null>();
+    let existingAdjustments = new Map<number, number>();
+    let memberStored = new Set<number>();
+
+    if (unresolvedExpenses.length > 0) {
+      const ids = uniqueIds(unresolvedExpenses.map((item) => item.id));
+      fallback.push({
+        query: (tx) => tx`SELECT id, group_id FROM expenses WHERE id = ANY(${ids}::bigint[])`,
+        apply: (rows) => {
+          existingExpenses = new Map(rows.map((row) => [Number(row.id), Number(row.group_id)]));
+        },
+      });
+    }
+    if (unresolvedPayments.length > 0) {
+      const ids = uniqueIds(unresolvedPayments.map((item) => item.id));
+      fallback.push({
+        query: (tx) => tx`SELECT id, group_id FROM settlements WHERE id = ANY(${ids}::bigint[])`,
+        apply: (rows) => {
+          existingPayments = new Map(rows.map((row) => [
+            Number(row.id),
+            row.group_id === null ? null : Number(row.group_id),
+          ]));
+        },
+      });
+    }
+    if (unresolvedAdjustments.length > 0) {
+      const ids = uniqueIds(unresolvedAdjustments.map((item) => item.id));
+      fallback.push({
+        query: (tx) => tx`SELECT id, group_id FROM group_obligations WHERE id = ANY(${ids}::bigint[])`,
+        apply: (rows) => {
+          existingAdjustments = new Map(rows.map((row) => [Number(row.id), Number(row.group_id)]));
+        },
+      });
+    }
+    if (storedGroupIds.length > 0) {
+      fallback.push({
+        query: (tx) => tx`
+          SELECT group_id FROM group_members
+          WHERE user_id = ${viewerId} AND group_id = ANY(${storedGroupIds}::bigint[])`,
+        apply: (rows) => {
+          memberStored = new Set(rows.map((row) => Number(row.group_id)));
+        },
+      });
+    }
+
+    await runReadBatch(fallback);
+
+    for (const item of unresolvedExpenses) {
+      if (item.groupId === null || !memberStored.has(item.groupId)) continue;
+      const actual = existingExpenses.get(item.id);
+      if (actual === undefined || actual === item.groupId || expenseFound.has(item.id)) {
+        accessible.add(`expense:${item.id}`);
+      }
+    }
+    for (const item of unresolvedPayments) {
+      if (item.groupId === null || !memberStored.has(item.groupId)) continue;
+      const actual = existingPayments.get(item.id);
+      if (actual === undefined || actual === item.groupId || paymentFound.has(item.id)) {
+        accessible.add(`payment:${item.id}`);
+      }
+    }
+    for (const item of unresolvedAdjustments) {
+      if (item.groupId === null || !memberStored.has(item.groupId)) continue;
+      const actual = existingAdjustments.get(item.id);
+      if (actual === undefined || actual === item.groupId || adjustmentFound.has(item.id)) {
+        accessible.add(`adjustment:${item.id}`);
+      }
     }
   }
 
-  const notifications = refs.filter((ref) => ref.kind === "notification" && ref.recordId !== null)
-    .map((ref) => Number(ref.recordId));
-  if (notifications.length > 0) {
-    const rows = (await sql`
-      SELECT n.id FROM notifications n
-      WHERE n.id = ANY(${notifications}::bigint[]) AND n.user_id = ${viewerId} AND notification_visible(n)`) ?? [];
-    for (const row of rows) accessible.add(`notification:${Number(row.id)}`);
-  }
-
-  const nudges = refs.filter((ref) => ref.kind === "nudge" && ref.recordId !== null)
-    .map((ref) => Number(ref.recordId));
-  if (nudges.length > 0) {
-    const rows = (await sql`
-      SELECT n.id FROM nudges n WHERE n.id = ANY(${nudges}::bigint[]) AND n.to_id = ${viewerId}`) ?? [];
-    for (const row of rows) accessible.add(`nudge:${Number(row.id)}`);
-  }
-  const friendRequests = refs.filter((ref) => ref.kind === "friend_request" && ref.recordId !== null)
-    .map((ref) => Number(ref.recordId));
-  if (friendRequests.length > 0) {
-    const rows = (await sql`
-      SELECT fr.id FROM friend_requests fr
-      WHERE fr.id = ANY(${friendRequests}::bigint[])
-        AND (fr.from_id = ${viewerId} OR fr.to_id = ${viewerId})`) ?? [];
-    for (const row of rows) accessible.add(`friend_request:${Number(row.id)}`);
-  }
   return accessible;
 }
 
@@ -636,121 +786,155 @@ export async function resolveStoredSourceRefs(
     groupsFor.set(parsed.kind, ids);
   }
   const resolved = new Map<string, { groupId: number | null; groupName: string | null }>();
-  const neededExpenses = groupsFor.get("expense") ?? [];
+  const planned: PlannedRead[] = [];
+  const neededExpenses = uniqueIds(groupsFor.get("expense") ?? []);
   if (neededExpenses.length > 0) {
-    const rows = (await sql`
-      SELECT e.id, e.group_id, g.name AS group_name
-      FROM expenses e
-      JOIN groups g ON g.id = e.group_id
-      JOIN group_members gm ON gm.group_id = e.group_id AND gm.user_id = ${viewerId}
-      WHERE e.id = ANY(${neededExpenses}::bigint[])`) ?? [];
-    for (const row of rows) {
-      resolved.set(`expense:${Number(row.id)}`, { groupId: Number(row.group_id), groupName: String(row.group_name) });
-    }
+    planned.push({
+      query: (tx) => tx`
+        SELECT e.id, e.group_id, g.name AS group_name
+        FROM expenses e
+        JOIN groups g ON g.id = e.group_id
+        JOIN group_members gm ON gm.group_id = e.group_id AND gm.user_id = ${viewerId}
+        WHERE e.id = ANY(${neededExpenses}::bigint[])`,
+      apply: (rows) => {
+        for (const row of rows) {
+          resolved.set(`expense:${Number(row.id)}`, { groupId: Number(row.group_id), groupName: String(row.group_name) });
+        }
+      },
+    });
   }
-  const neededAdjustments = groupsFor.get("adjustment") ?? [];
+  const neededAdjustments = uniqueIds(groupsFor.get("adjustment") ?? []);
   if (neededAdjustments.length > 0) {
-    const rows = (await sql`
-      SELECT go.id, go.group_id, g.name AS group_name
-      FROM group_obligations go
-      JOIN groups g ON g.id = go.group_id
-      JOIN group_members gm ON gm.group_id = go.group_id AND gm.user_id = ${viewerId}
-      WHERE go.id = ANY(${neededAdjustments}::bigint[])`) ?? [];
-    for (const row of rows) {
-      resolved.set(`adjustment:${Number(row.id)}`, { groupId: Number(row.group_id), groupName: String(row.group_name) });
-    }
+    planned.push({
+      query: (tx) => tx`
+        SELECT go.id, go.group_id, g.name AS group_name
+        FROM group_obligations go
+        JOIN groups g ON g.id = go.group_id
+        JOIN group_members gm ON gm.group_id = go.group_id AND gm.user_id = ${viewerId}
+        WHERE go.id = ANY(${neededAdjustments}::bigint[])`,
+      apply: (rows) => {
+        for (const row of rows) {
+          resolved.set(`adjustment:${Number(row.id)}`, { groupId: Number(row.group_id), groupName: String(row.group_name) });
+        }
+      },
+    });
   }
-  const neededComments = groupsFor.get("comment") ?? [];
+  const neededComments = uniqueIds(groupsFor.get("comment") ?? []);
   if (neededComments.length > 0) {
-    const rows = (await sql`
-      SELECT ec.id, e.group_id, g.name AS group_name
-      FROM expense_comments ec
-      JOIN expenses e ON e.id = ec.expense_id
-      JOIN groups g ON g.id = e.group_id
-      JOIN group_members gm ON gm.group_id = e.group_id AND gm.user_id = ${viewerId}
-      WHERE ec.id = ANY(${neededComments}::bigint[])`) ?? [];
-    for (const row of rows) {
-      resolved.set(`comment:${Number(row.id)}`, { groupId: Number(row.group_id), groupName: String(row.group_name) });
-    }
+    planned.push({
+      query: (tx) => tx`
+        SELECT ec.id, e.group_id, g.name AS group_name
+        FROM expense_comments ec
+        JOIN expenses e ON e.id = ec.expense_id
+        JOIN groups g ON g.id = e.group_id
+        JOIN group_members gm ON gm.group_id = e.group_id AND gm.user_id = ${viewerId}
+        WHERE ec.id = ANY(${neededComments}::bigint[])`,
+      apply: (rows) => {
+        for (const row of rows) {
+          resolved.set(`comment:${Number(row.id)}`, { groupId: Number(row.group_id), groupName: String(row.group_name) });
+        }
+      },
+    });
   }
-  const neededReceipts = groupsFor.get("receipt") ?? [];
+  const neededReceipts = uniqueIds(groupsFor.get("receipt") ?? []);
   if (neededReceipts.length > 0) {
-    const rows = (await sql`
-      SELECT a.id, e.group_id, g.name AS group_name
-      FROM attachments a
-      JOIN expenses e ON e.id = a.expense_id
-      JOIN groups g ON g.id = e.group_id
-      JOIN group_members gm ON gm.group_id = e.group_id AND gm.user_id = ${viewerId}
-      WHERE a.id = ANY(${neededReceipts}::bigint[])`) ?? [];
-    for (const row of rows) {
-      resolved.set(`receipt:${Number(row.id)}`, { groupId: Number(row.group_id), groupName: String(row.group_name) });
-    }
+    planned.push({
+      query: (tx) => tx`
+        SELECT a.id, e.group_id, g.name AS group_name
+        FROM attachments a
+        JOIN expenses e ON e.id = a.expense_id
+        JOIN groups g ON g.id = e.group_id
+        JOIN group_members gm ON gm.group_id = e.group_id AND gm.user_id = ${viewerId}
+        WHERE a.id = ANY(${neededReceipts}::bigint[])`,
+      apply: (rows) => {
+        for (const row of rows) {
+          resolved.set(`receipt:${Number(row.id)}`, { groupId: Number(row.group_id), groupName: String(row.group_name) });
+        }
+      },
+    });
   }
-  const neededRecurring = groupsFor.get("recurring") ?? [];
+  const neededRecurring = uniqueIds(groupsFor.get("recurring") ?? []);
   if (neededRecurring.length > 0) {
-    const rows = (await sql`
-      SELECT r.id, r.group_id, g.name AS group_name
-      FROM recurring_expenses r
-      JOIN groups g ON g.id = r.group_id
-      JOIN group_members gm ON gm.group_id = r.group_id AND gm.user_id = ${viewerId}
-      WHERE r.id = ANY(${neededRecurring}::bigint[])`) ?? [];
-    for (const row of rows) {
-      resolved.set(`recurring:${Number(row.id)}`, { groupId: Number(row.group_id), groupName: String(row.group_name) });
-    }
+    planned.push({
+      query: (tx) => tx`
+        SELECT r.id, r.group_id, g.name AS group_name
+        FROM recurring_expenses r
+        JOIN groups g ON g.id = r.group_id
+        JOIN group_members gm ON gm.group_id = r.group_id AND gm.user_id = ${viewerId}
+        WHERE r.id = ANY(${neededRecurring}::bigint[])`,
+      apply: (rows) => {
+        for (const row of rows) {
+          resolved.set(`recurring:${Number(row.id)}`, { groupId: Number(row.group_id), groupName: String(row.group_name) });
+        }
+      },
+    });
   }
-  const neededUnits = groupsFor.get("unit") ?? [];
+  const neededUnits = uniqueIds(groupsFor.get("unit") ?? []);
   if (neededUnits.length > 0) {
-    const rows = (await sql`
-      SELECT u.id, u.group_id, g.name AS group_name
-      FROM group_units u
-      JOIN groups g ON g.id = u.group_id
-      JOIN group_members gm ON gm.group_id = u.group_id AND gm.user_id = ${viewerId}
-      WHERE u.id = ANY(${neededUnits}::bigint[])`) ?? [];
-    for (const row of rows) {
-      resolved.set(`unit:${Number(row.id)}`, { groupId: Number(row.group_id), groupName: String(row.group_name) });
-    }
+    planned.push({
+      query: (tx) => tx`
+        SELECT u.id, u.group_id, g.name AS group_name
+        FROM group_units u
+        JOIN groups g ON g.id = u.group_id
+        JOIN group_members gm ON gm.group_id = u.group_id AND gm.user_id = ${viewerId}
+        WHERE u.id = ANY(${neededUnits}::bigint[])`,
+      apply: (rows) => {
+        for (const row of rows) {
+          resolved.set(`unit:${Number(row.id)}`, { groupId: Number(row.group_id), groupName: String(row.group_name) });
+        }
+      },
+    });
   }
-  const neededMessages = groupsFor.get("message") ?? [];
+  const neededMessages = uniqueIds(groupsFor.get("message") ?? []);
   if (neededMessages.length > 0) {
-    const rows = (await sql`
-      SELECT m.id, m.group_id, g.name AS group_name
-      FROM messages m
-      LEFT JOIN groups g ON g.id = m.group_id
-      WHERE m.id = ANY(${neededMessages}::bigint[])
-        AND (
-          (m.channel = 'group' AND EXISTS (
-            SELECT 1 FROM group_members gm WHERE gm.group_id = m.group_id AND gm.user_id = ${viewerId}
-          ))
-          OR (m.channel = 'dm' AND (m.dm_a = ${viewerId} OR m.dm_b = ${viewerId})
-            AND EXISTS (SELECT 1 FROM friendships f WHERE f.user_a = m.dm_a AND f.user_b = m.dm_b))
-        )`) ?? [];
-    for (const row of rows) {
-      resolved.set(`message:${Number(row.id)}`, {
-        groupId: row.group_id === null ? null : Number(row.group_id),
-        groupName: row.group_name === null ? null : String(row.group_name),
-      });
-    }
+    planned.push({
+      query: (tx) => tx`
+        SELECT m.id, m.group_id, g.name AS group_name
+        FROM messages m
+        LEFT JOIN groups g ON g.id = m.group_id
+        WHERE m.id = ANY(${neededMessages}::bigint[])
+          AND (
+            (m.channel = 'group' AND EXISTS (
+              SELECT 1 FROM group_members gm WHERE gm.group_id = m.group_id AND gm.user_id = ${viewerId}
+            ))
+            OR (m.channel = 'dm' AND (m.dm_a = ${viewerId} OR m.dm_b = ${viewerId})
+              AND EXISTS (SELECT 1 FROM friendships f WHERE f.user_a = m.dm_a AND f.user_b = m.dm_b))
+          )`,
+      apply: (rows) => {
+        for (const row of rows) {
+          resolved.set(`message:${Number(row.id)}`, {
+            groupId: row.group_id === null ? null : Number(row.group_id),
+            groupName: row.group_name === null ? null : String(row.group_name),
+          });
+        }
+      },
+    });
   }
-  const neededActivity = groupsFor.get("activity") ?? [];
+  const neededActivity = uniqueIds(groupsFor.get("activity") ?? []);
   if (neededActivity.length > 0) {
-    const rows = (await sql`
-      SELECT a.id, a.group_id, g.name AS group_name
-      FROM activity a
-      LEFT JOIN groups g ON g.id = a.group_id
-      WHERE a.id = ANY(${neededActivity}::bigint[])
-        AND (
-          (a.group_id IS NOT NULL AND EXISTS (
-            SELECT 1 FROM group_members gm WHERE gm.group_id = a.group_id AND gm.user_id = ${viewerId}
-          ))
-          OR (a.group_id IS NULL AND (a.actor_id = ${viewerId} OR a.data->'visibleUserIds' ? ${viewerId}::text))
-        )`) ?? [];
-    for (const row of rows) {
-      resolved.set(`activity:${Number(row.id)}`, {
-        groupId: row.group_id === null ? null : Number(row.group_id),
-        groupName: row.group_name === null ? null : String(row.group_name),
-      });
-    }
+    planned.push({
+      query: (tx) => tx`
+        SELECT a.id, a.group_id, g.name AS group_name
+        FROM activity a
+        LEFT JOIN groups g ON g.id = a.group_id
+        WHERE a.id = ANY(${neededActivity}::bigint[])
+          AND (
+            (a.group_id IS NOT NULL AND EXISTS (
+              SELECT 1 FROM group_members gm WHERE gm.group_id = a.group_id AND gm.user_id = ${viewerId}
+            ))
+            OR (a.group_id IS NULL AND (a.actor_id = ${viewerId} OR a.data->'visibleUserIds' ? ${viewerId}::text))
+          )`,
+      apply: (rows) => {
+        for (const row of rows) {
+          resolved.set(`activity:${Number(row.id)}`, {
+            groupId: row.group_id === null ? null : Number(row.group_id),
+            groupName: row.group_name === null ? null : String(row.group_name),
+          });
+        }
+      },
+    });
   }
+  await runReadBatch(planned);
   const out: SourceRef[] = [];
   for (const source of refs) {
     const parsed = parseRef(source.ref);
@@ -803,12 +987,18 @@ export async function sourceRefsBatchAccessible(
 
 export async function sourceRefsBatchAccessibleStrict(
   entries: (SourceRef[] | null)[],
-  viewerId: number
+  viewerId: number,
+  knownMemberGroupIds?: ReadonlySet<number>
 ): Promise<boolean[]> {
   const infosByEntry = entries.map((entry) => entry === null ? null : sourceRefsToRefInfos(entry));
-  const union = infosByEntry.flatMap((infos) => infos ?? []);
+  const isKnownMemberGroup = (info: RefInfo) =>
+    info.kind === "group" && info.recordId !== null && knownMemberGroupIds?.has(info.recordId) === true;
+  const union = infosByEntry
+    .flatMap((infos) => infos ?? [])
+    .filter((info) => !isKnownMemberGroup(info));
   const accessible = union.length > 0 ? await accessibleRefs(union, viewerId) : new Set<string>();
-  return infosByEntry.map((infos) => infos !== null && infos.every((info) => accessible.has(info.ref)));
+  return infosByEntry.map((infos) => infos !== null && infos.every((info) =>
+    isKnownMemberGroup(info) || accessible.has(info.ref)));
 }
 
 function recordTitle(label: string): string {
