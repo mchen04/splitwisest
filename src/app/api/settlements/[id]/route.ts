@@ -49,7 +49,7 @@ export const DELETE = handler(async (req: NextRequest, { params }: Ctx) => {
   if (!result.existed) notFound();
   if (!result.authorized) forbidden("You can't edit this settlement");
   if (!parsedVersion.success) throw parsedVersion.error;
-  if (!result.deleted && result.stale) badRequest("Settlement changed, refresh and try again");
+  if (!result.deleted && result.membersOk && result.stale) badRequest("Settlement changed, refresh and try again");
   if (!result.deleted && result.group_id === null) forbidden("You are not friends with this user");
   if (!result.deleted) badRequest("This settlement involves someone who has left the group");
   return NextResponse.json({ ok: true });

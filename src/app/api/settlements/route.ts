@@ -22,9 +22,22 @@ export const GET = privateHandler(async (req: NextRequest) => {
     JOIN users p ON p.id = s.payer_id JOIN users r ON r.id = s.recipient_id
     WHERE (s.payer_id = ${userId} OR s.recipient_id = ${userId})
       AND (${friendId}::bigint IS NULL OR s.payer_id = ${friendId} OR s.recipient_id = ${friendId})
-      AND (s.group_id IS NULL OR EXISTS (
-        SELECT 1 FROM group_members gm WHERE gm.group_id = s.group_id AND gm.user_id = ${userId}
-      ))
+      AND (
+        (
+          s.group_id IS NULL
+          AND EXISTS (
+            SELECT 1 FROM friendships f
+            WHERE f.user_a = LEAST(s.payer_id, s.recipient_id)
+              AND f.user_b = GREATEST(s.payer_id, s.recipient_id)
+          )
+        )
+        OR (
+          s.group_id IS NOT NULL
+          AND EXISTS (
+            SELECT 1 FROM group_members gm WHERE gm.group_id = s.group_id AND gm.user_id = ${userId}
+          )
+        )
+      )
     ORDER BY s.settled_date DESC, s.id DESC LIMIT 200`]);
   return privateJson(req, {
     settlements: rows.map((s) => ({

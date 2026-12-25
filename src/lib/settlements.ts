@@ -902,18 +902,29 @@ export async function deleteSettlementForViewer(
   id: number,
   expectedUpdatedAt: string,
 ) {
+  const settlementId = Number.isSafeInteger(id) && id > 0 ? id : -1;
   const viewer = sql`(SELECT s.user_id FROM sessions s JOIN users u ON u.id = s.user_id
     WHERE s.token = ${token} AND s.expires_at > now() AND u.deleted_at IS NULL)`;
-  const [users, rows] = await sql.transaction((tx) => [
+  const [users, , rows] = await sql.transaction((tx) => [
     tx`SELECT u.id, u.username, u.display_name, u.invite_code
       FROM (${viewer}) v JOIN users u ON u.id = v.user_id`,
+    // Lock in its own statement so the DELETE statement reads a post-lock READ COMMITTED snapshot.
+    // Restrict to immutable party/creator columns so strangers cannot contend on another group's lock.
+    tx`SELECT CASE WHEN group_id IS NULL
+        THEN pg_advisory_xact_lock(LEAST(payer_id, recipient_id)::int, GREATEST(payer_id, recipient_id)::int)
+        ELSE pg_advisory_xact_lock(group_id::int)
+      END
+      FROM settlements
+      WHERE id = ${settlementId}
+        AND (payer_id = ${viewer} OR recipient_id = ${viewer} OR (group_id IS NOT NULL AND created_by = ${viewer}))`,
     tx`
     WITH settlement_row AS (
       SELECT id, group_id, payer_id, recipient_id, created_by, unit_id
-      FROM settlements WHERE id = ${Number.isInteger(id) ? id : -1}
+      FROM settlements WHERE id = ${settlementId}
     ),
     authorized AS (
-      SELECT 1 FROM settlement_row s
+      SELECT s.id, s.group_id, s.payer_id, s.recipient_id, s.unit_id
+      FROM settlement_row s
       WHERE CASE WHEN s.group_id IS NULL THEN
           (s.payer_id = ${viewer} OR s.recipient_id = ${viewer})
         ELSE
@@ -921,29 +932,91 @@ export async function deleteSettlementForViewer(
           AND EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = s.group_id AND gm.user_id = ${viewer})
         END
     ),
+    existing_members_ok AS (
+      SELECT 1
+      FROM authorized s
+      WHERE (
+          s.group_id IS NULL
+          AND EXISTS (
+            SELECT 1 FROM friendships f
+            WHERE f.user_a = LEAST(s.payer_id, s.recipient_id)
+              AND f.user_b = GREATEST(s.payer_id, s.recipient_id)
+          )
+        )
+        OR (
+          s.group_id IS NOT NULL
+          AND EXISTS (
+            SELECT 1 FROM group_members gm
+            WHERE gm.group_id = s.group_id AND gm.user_id = ${viewer}
+          )
+          AND (
+            (
+              EXISTS (
+                SELECT 1 FROM group_members gm
+                WHERE gm.group_id = s.group_id AND gm.user_id = s.payer_id
+              )
+              AND EXISTS (
+                SELECT 1 FROM group_members gm
+                WHERE gm.group_id = s.group_id AND gm.user_id = s.recipient_id
+              )
+            )
+            OR (
+              s.unit_id IS NOT NULL
+              AND NOT EXISTS (
+                SELECT 1 FROM groups g
+                WHERE g.id = s.group_id AND g.auto_reconcile_units
+              )
+              AND (
+                (
+                  ${viewer} = s.payer_id
+                  AND NOT EXISTS (
+                    SELECT 1 FROM group_members gm
+                    WHERE gm.group_id = s.group_id AND gm.user_id = s.recipient_id
+                  )
+                )
+                OR (
+                  ${viewer} = s.recipient_id
+                  AND NOT EXISTS (
+                    SELECT 1 FROM group_members gm
+                    WHERE gm.group_id = s.group_id AND gm.user_id = s.payer_id
+                  )
+                )
+              )
+            )
+          )
+        )
+    ),
     del AS (
       DELETE FROM settlements
-      USING authorized
-      WHERE id = (SELECT id FROM settlement_row)
-        AND to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') = ${expectedUpdatedAt}
-      RETURNING id, group_id, payer_id, recipient_id
+      USING existing_members_ok
+      WHERE settlements.id = (SELECT id FROM settlement_row)
+        AND to_char(settlements.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') = ${expectedUpdatedAt}
+      RETURNING settlements.id, settlements.group_id, settlements.payer_id, settlements.recipient_id
     ),
     a AS (
       INSERT INTO activity (group_id, actor_id, type, summary, data)
       SELECT del.group_id, ${viewer}, 'settlement.deleted',
         (SELECT display_name FROM users WHERE id = ${viewer}) || ' deleted a recorded payment',
-        ${activityData({}, "deleted a recorded payment")}::jsonb
+        CASE WHEN del.group_id IS NULL THEN
+          jsonb_build_object(
+            'visibleUserIds', jsonb_build_array(del.payer_id::text, del.recipient_id::text),
+            'actionText', 'deleted a recorded payment'
+          )
+        ELSE
+          ${activityData({}, "deleted a recorded payment")}::jsonb
+        END
       FROM del
       RETURNING 1
     ),
     stale AS (
       SELECT 1 FROM settlements
-      WHERE id = ${Number.isInteger(id) ? id : -1}
+      WHERE id = ${settlementId}
         AND to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') <> ${expectedUpdatedAt}
     )
     SELECT
       EXISTS (SELECT 1 FROM settlement_row) AS existed,
       EXISTS (SELECT 1 FROM authorized) AS authorized,
+      EXISTS (SELECT 1 FROM existing_members_ok) AS members_ok,
       EXISTS (SELECT 1 FROM del) AS deleted,
       EXISTS (SELECT 1 FROM stale) AS stale,
       (SELECT group_id FROM settlement_row) AS group_id`,
@@ -956,6 +1029,7 @@ export async function deleteSettlementForViewer(
     user: { id: Number(user.id) },
     existed: Boolean(row.existed),
     authorized: Boolean(row.authorized),
+    membersOk: Boolean(row.members_ok),
     deleted: Boolean(row.deleted),
     stale: Boolean(row.stale),
     group_id: row.group_id === null || row.group_id === undefined ? null : Number(row.group_id),
