@@ -49,26 +49,35 @@ export async function requestOrAcceptFriendship({
   const [, rows] = await sql.transaction((tx) => [
     tx`SELECT pg_advisory_xact_lock(LEAST(${actorId}::bigint, ${friendId}::bigint)::int, GREATEST(${actorId}::bigint, ${friendId}::bigint)::int)`,
     tx`
-    WITH existing_friendship AS (
+    WITH target_user AS (
+      SELECT id
+      FROM users
+      WHERE id = ${friendId} AND deleted_at IS NULL
+    ),
+    existing_friendship AS (
       SELECT 1
       FROM friendships
-      WHERE user_a = LEAST(${actorId}::bigint, ${friendId}::bigint) AND user_b = GREATEST(${actorId}::bigint, ${friendId}::bigint)
+      WHERE EXISTS (SELECT 1 FROM target_user)
+        AND user_a = LEAST(${actorId}::bigint, ${friendId}::bigint)
+        AND user_b = GREATEST(${actorId}::bigint, ${friendId}::bigint)
     ),
     accepted_request AS (
       DELETE FROM friend_requests
-      WHERE from_id = ${friendId} AND to_id = ${actorId}
+      WHERE EXISTS (SELECT 1 FROM target_user)
+        AND from_id = ${friendId} AND to_id = ${actorId}
         AND NOT EXISTS (SELECT 1 FROM existing_friendship)
       RETURNING from_id, to_id
     ),
     shared_group_ok AS (
       SELECT 1
-      WHERE ${requireSharedGroup}::boolean = false
-        OR EXISTS (
-          SELECT 1
-          FROM group_members me
-          JOIN group_members them ON them.group_id = me.group_id AND them.user_id = ${friendId}
-          WHERE me.user_id = ${actorId}
-        )
+      WHERE EXISTS (SELECT 1 FROM target_user)
+        AND (${requireSharedGroup}::boolean = false
+          OR EXISTS (
+            SELECT 1
+            FROM group_members me
+            JOIN group_members them ON them.group_id = me.group_id AND them.user_id = ${friendId}
+            WHERE me.user_id = ${actorId}
+          ))
     ),
     inserted_friendship AS (
       INSERT INTO friendships (user_a, user_b)
@@ -85,7 +94,8 @@ export async function requestOrAcceptFriendship({
     requested AS (
       INSERT INTO friend_requests (from_id, to_id)
       SELECT ${actorId}, ${friendId}
-      WHERE NOT EXISTS (SELECT 1 FROM existing_friendship)
+      WHERE EXISTS (SELECT 1 FROM target_user)
+        AND NOT EXISTS (SELECT 1 FROM existing_friendship)
         AND NOT EXISTS (SELECT 1 FROM accepted_request)
         AND EXISTS (SELECT 1 FROM shared_group_ok)
       ON CONFLICT (LEAST(from_id, to_id), GREATEST(from_id, to_id)) DO NOTHING
@@ -93,13 +103,16 @@ export async function requestOrAcceptFriendship({
     ),
     current_request AS (
       SELECT 1 FROM friend_requests
-      WHERE LEAST(from_id, to_id) = LEAST(${actorId}::bigint, ${friendId}::bigint)
+      WHERE EXISTS (SELECT 1 FROM target_user)
+        AND LEAST(from_id, to_id) = LEAST(${actorId}::bigint, ${friendId}::bigint)
         AND GREATEST(from_id, to_id) = GREATEST(${actorId}::bigint, ${friendId}::bigint)
     ),
     current_friendship AS (
       SELECT 1
       FROM friendships
-      WHERE user_a = LEAST(${actorId}::bigint, ${friendId}::bigint) AND user_b = GREATEST(${actorId}::bigint, ${friendId}::bigint)
+      WHERE EXISTS (SELECT 1 FROM target_user)
+        AND user_a = LEAST(${actorId}::bigint, ${friendId}::bigint)
+        AND user_b = GREATEST(${actorId}::bigint, ${friendId}::bigint)
     ),
     activity_row AS (
       INSERT INTO activity (group_id, actor_id, type, summary, data)
@@ -146,6 +159,7 @@ export async function acceptFriendRequestWithActivity({
     WITH accepted_request AS (
       DELETE FROM friend_requests
       WHERE id = ${requestId} AND to_id = ${actorId}
+        AND EXISTS (SELECT 1 FROM users u WHERE u.id = friend_requests.from_id AND u.deleted_at IS NULL)
       RETURNING from_id, to_id
     ),
     existing_friendship AS (
@@ -315,9 +329,10 @@ export async function joinGroupAndFriendMembers(groupId: number, user: { id: num
   const results = await sql.transaction((tx) => [
     tx`
     WITH RECURSIVE existing_members AS MATERIALIZED (
-      SELECT user_id, row_number() OVER (ORDER BY user_id) AS lock_order
-      FROM group_members
-      WHERE group_id = ${groupId} AND user_id <> ${user.id}
+      SELECT gm.user_id, row_number() OVER (ORDER BY gm.user_id) AS lock_order
+      FROM group_members gm
+      JOIN users u ON u.id = gm.user_id
+      WHERE gm.group_id = ${groupId} AND gm.user_id <> ${user.id} AND u.deleted_at IS NULL
     ),
     pair_locks(lock_order, user_id, locked) AS (
       SELECT lock_order, user_id,
@@ -334,9 +349,10 @@ export async function joinGroupAndFriendMembers(groupId: number, user: { id: num
     tx`SELECT pg_advisory_xact_lock(${groupId}::int)`,
     tx`
     WITH RECURSIVE existing_members AS MATERIALIZED (
-      SELECT user_id, row_number() OVER (ORDER BY user_id) AS lock_order
-      FROM group_members
-      WHERE group_id = ${groupId} AND user_id <> ${user.id}
+      SELECT gm.user_id, row_number() OVER (ORDER BY gm.user_id) AS lock_order
+      FROM group_members gm
+      JOIN users u ON u.id = gm.user_id
+      WHERE gm.group_id = ${groupId} AND gm.user_id <> ${user.id} AND u.deleted_at IS NULL
     ),
     pair_locks(lock_order, user_id, locked) AS (
       SELECT lock_order, user_id,
@@ -357,9 +373,10 @@ export async function joinGroupAndFriendMembers(groupId: number, user: { id: num
       WHERE id = ${groupId}
     ),
     existing_members AS (
-      SELECT user_id
-      FROM group_members
-      WHERE group_id = ${groupId} AND user_id <> ${user.id}
+      SELECT gm.user_id
+      FROM group_members gm
+      JOIN users u ON u.id = gm.user_id
+      WHERE gm.group_id = ${groupId} AND gm.user_id <> ${user.id} AND u.deleted_at IS NULL
     ),
     added_member AS (
       INSERT INTO group_members (group_id, user_id)
@@ -902,6 +919,7 @@ export async function acceptFriendRequestForViewer(
     WITH accepted_request AS (
       DELETE FROM friend_requests
       WHERE id = ${requestId} AND to_id = ${viewer}
+        AND EXISTS (SELECT 1 FROM users u WHERE u.id = friend_requests.from_id AND u.deleted_at IS NULL)
       RETURNING from_id, to_id
     ),
     existing_friendship AS (
