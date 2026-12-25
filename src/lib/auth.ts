@@ -138,12 +138,17 @@ export async function getSessionUser(): Promise<SessionUser | null> {
   };
 }
 
+export async function getSessionToken(): Promise<string | null> {
+  const token = (await cookies()).get(SESSION_COOKIE)?.value;
+  return isSessionToken(token) ? token : null;
+}
+
 // Polling routes fold the session check (same token, expiry, and deleted-user
 // rules as getSessionUser) into their own statement. They read the token here,
 // fail with 401 when it is missing, and call markSessionOwner on success.
 export async function requireSessionToken(): Promise<string> {
-  const token = (await cookies()).get(SESSION_COOKIE)?.value;
-  if (!isSessionToken(token)) throw new AuthError();
+  const token = await getSessionToken();
+  if (!token) throw new AuthError();
   return token;
 }
 

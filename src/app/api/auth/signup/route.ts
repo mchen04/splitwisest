@@ -28,7 +28,7 @@ export const POST = handler(async (req: NextRequest) => {
   let joinGroupId: number | null = null;
   if (inviteCode && inviteCode !== process.env.SIGNUP_CODE) {
     await assertAuthRateLimit(req, "invite", inviteCode);
-    const inviter = await sql`SELECT id FROM users WHERE invite_code = ${inviteCode}`;
+    const inviter = await sql`SELECT id FROM users WHERE invite_code = ${inviteCode} AND deleted_at IS NULL`;
     if (inviter.length > 0) {
       inviterId = Number(inviter[0].id);
     } else {
