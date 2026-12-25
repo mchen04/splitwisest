@@ -27,6 +27,11 @@ function localSql() {
 type PlanNode = {
   "Node Type": string;
   "Index Name"?: string;
+  "Relation Name"?: string;
+  "Function Name"?: string;
+  "Actual Loops"?: number;
+  "Shared Hit Blocks"?: number;
+  "Shared Read Blocks"?: number;
   Plans?: PlanNode[];
 };
 
@@ -75,6 +80,31 @@ describe("hot query index migrations", () => {
       const cacheRows = await sql`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT * FROM group_balance_rows(21)`;
       const cacheNodes = planNodes(cacheRows[0]["QUERY PLAN"][0].Plan);
       expect(cacheNodes.some((node) => node["Index Name"] === "group_member_balance_cache_pkey")).toBe(true);
+    });
+
+    it("reads custom-unit totals, viewer summaries, directed obligations, and unit data from caches without scanning expenses", async () => {
+      const sql = localSql();
+      const forbiddenTables = new Set(["expenses", "expense_shares", "settlements"]);
+
+      const totalsRows = await sql`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT * FROM group_unit_totals(21)`;
+      const totalsNodes = planNodes(totalsRows[0]["QUERY PLAN"][0].Plan);
+      expect(totalsNodes.some((node) => node["Relation Name"] === "group_unit_totals_cache")).toBe(true);
+      expect(totalsNodes.some((node) => forbiddenTables.has(node["Relation Name"] ?? ""))).toBe(false);
+
+      const viewerRows = await sql`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT * FROM group_unit_viewer_rows(21, 1)`;
+      const viewerNodes = planNodes(viewerRows[0]["QUERY PLAN"][0].Plan);
+      expect(viewerNodes.some((node) => node["Relation Name"] === "group_unit_viewer_cache")).toBe(true);
+      expect(viewerNodes.some((node) => forbiddenTables.has(node["Relation Name"] ?? ""))).toBe(false);
+
+      const directedRows = await sql`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT * FROM group_unit_directed(21)`;
+      const directedNodes = planNodes(directedRows[0]["QUERY PLAN"][0].Plan);
+      expect(directedNodes.some((node) => node["Relation Name"] === "group_unit_directed_cache")).toBe(true);
+      expect(directedNodes.some((node) => node["Function Name"] === "group_unit_directed_core" && (node["Actual Loops"] ?? 0) > 0)).toBe(false);
+      expect(directedNodes.some((node) => forbiddenTables.has(node["Relation Name"] ?? ""))).toBe(false);
+
+      const dataRows = await sql`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT group_unit_data(21)`;
+      const dataPlan = dataRows[0]["QUERY PLAN"][0].Plan as PlanNode;
+      expect((dataPlan["Shared Hit Blocks"] ?? 0) + (dataPlan["Shared Read Blocks"] ?? 0)).toBeLessThanOrEqual(10);
     });
 
     it("indexes messages addressed to either participant", async () => {

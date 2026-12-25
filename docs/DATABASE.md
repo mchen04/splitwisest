@@ -118,6 +118,19 @@ pnpm migrate:apply scripts/migrations/20261225_group_balance_cache_lock.sql
 The guard snapshots `group_member_balance_cache` and `schema_migrations`, verifying no existing cache rows change while dropping the cache foreign keys, replacing functions, and adding the `BEFORE` dirty-marker triggers and `group_balance_cache_groups_delete`.
 To roll back completely, drop the eight `group_balance_cache_*_dirty` `BEFORE` triggers (and `group_balance_cache_mark_dirty()`), drop `group_balance_cache_groups_delete` (trigger and function), re-add the `group_id` and `user_id` `ON DELETE CASCADE` foreign keys on `group_member_balance_cache`, and reapply `20261208_group_balance_cache.sql` to restore the previous refresh and trigger functions.
 
+`20261225_group_unit_cache.sql` replaces custom-unit reads (`group_unit_data`, `group_unit_viewer_rows`, `group_unit_viewer_json`, `group_unit_member_unsettled`, `group_unit_totals`, `group_unit_directed`, and `unit_directed_obligation` without `exclude_settlement_id`) with primary-key lookups over `group_unit_totals_cache`, `group_unit_directed_cache`, `group_unit_viewer_cache`, and `group_unit_data_cache`.
+Statement-level triggers on custom-unit rows in `expenses`, `expense_shares`, and `settlements` (plus `group_units`, `group_members` in groups with units, and former-member `users.display_name` changes) keep the cache equal to `group_unit_totals_compute` and `group_unit_directed_core` under a dedicated two-argument advisory lock, while money-only writes skip refresh work.
+The migration backfills every existing group with custom units in the same transaction.
+Apply it to an existing database:
+
+```sh
+pnpm migrate:apply scripts/migrations/20261225_group_unit_cache.sql
+```
+
+The guard snapshots the four new unit cache tables and `schema_migrations`; the cache tables are new, so no existing rows change.
+The base migration creates the same tables, functions, and triggers for new databases.
+To roll back, reapply `20261114_group_units.sql`, `20261115_units_member_unsettled.sql`, `20261115_units_obligation_sum.sql`, and `20261115_group_unit_people.sql`; custom-unit reads return to live scans while the cache tables and triggers remain.
+
 The Splitsies rename changes the name in system-written activity and notification text.
 Apply it to an existing database after the rename deploys:
 

@@ -19,6 +19,13 @@ describe("migration row guard", () => {
     ["migrations/20261205_ai_expense_chat.sql", ["groups", "schema_migrations"]],
     ["migrations/20261208_group_balance_cache.sql", ["group_member_balance_cache", "schema_migrations"]],
     ["migrations/20261225_group_balance_cache_lock.sql", ["group_member_balance_cache", "schema_migrations"]],
+    ["migrations/20261225_group_unit_cache.sql", [
+      "group_unit_data_cache",
+      "group_unit_directed_cache",
+      "group_unit_totals_cache",
+      "group_unit_viewer_cache",
+      "schema_migrations",
+    ]],
   ])("plans %s", (name, guarded) => {
     const plan = planMigration(file(name));
     expect(plan.guarded).toEqual(guarded);
