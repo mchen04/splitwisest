@@ -39,7 +39,7 @@ export const GET = handler(async (_req: NextRequest, { params }: Ctx) => {
     headers: {
       "Content-Type": a.mime,
       "Content-Disposition": attachmentContentDisposition(a.filename),
-      "Cache-Control": "private, max-age=3600",
+      "Cache-Control": "private, no-store",
       "X-Content-Type-Options": "nosniff",
     },
   });

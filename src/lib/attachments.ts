@@ -1,4 +1,5 @@
 const FALLBACK_FILENAME = "receipt";
+const SAFE_ASCII_EXT = /(\.[A-Za-z0-9]{1,10})$/;
 
 export function safeAttachmentFilename(value: unknown): string {
   const raw = typeof value === "string" ? value : "";
@@ -10,9 +11,35 @@ export function safeAttachmentFilename(value: unknown): string {
   return filename || FALLBACK_FILENAME;
 }
 
+function asciiFallbackFilename(safe: string): string {
+  const extMatch = SAFE_ASCII_EXT.exec(safe);
+  const ext = extMatch ? extMatch[1] : "";
+  const rawStem = ext ? safe.slice(0, -ext.length) : safe;
+  // Fetch Headers require ByteStrings, so keep the quoted fallback printable ASCII
+  // (0x20-0x7E without quotes or backslashes) while preserving any safe ASCII extension.
+  const stem = rawStem
+    .toWellFormed()
+    .normalize("NFD")
+    .replace(/\p{M}/gu, "")
+    .replace(/\p{Zs}/gu, " ")
+    .replace(/[^\x20-\x7e]|["\\]/gu, "_")
+    .trim();
+  const base = /[A-Za-z0-9]/.test(stem) ? stem : FALLBACK_FILENAME;
+  return `${base}${ext}`;
+}
+
+function encodeRfc5987(value: string): string {
+  // RFC 5987 attr-char forbids ' ( ) *, which encodeURIComponent leaves unencoded.
+  return encodeURIComponent(value.toWellFormed()).replace(
+    /['()*]/g,
+    (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+}
+
 export function attachmentContentDisposition(filename: unknown): string {
   const safe = safeAttachmentFilename(filename);
-  return `inline; filename="${safe}"; filename*=UTF-8''${encodeURIComponent(safe)}`;
+  const fallback = asciiFallbackFilename(safe);
+  return `inline; filename="${fallback}"; filename*=UTF-8''${encodeRfc5987(safe)}`;
 }
 
 // Verify the upload's leading "magic" bytes actually match its declared MIME, so
